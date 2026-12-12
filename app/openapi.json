@@ -1,0 +1,2943 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Graphview HTTP API",
+    "version": "1.0.0",
+    "description": "The versioned HTTP API of a Graphview server: the project-scoped graph, run, Architect and library routes under /api/v1/projects/{projectId}, plus the server-level health and OpenAPI endpoints.\n\nAuthentication: send `Authorization: Bearer <token>` (a token minted with `graphview token create`). A request from the local machine may omit it unless the server sets GRAPHVIEW_REQUIRE_API_TOKEN=1. Tokens carry the scopes `read`, `run` and `admin`, optionally limited to a set of project ids.\n\nErrors: every non-2xx JSON response is `{error:{code,message,details?}}`. Codes are `validation`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `engine_unavailable` and `error`.\n\nVersioning: changes within v1 are additive; a breaking change gets /api/v2 and v1 stays for at least one major release.\n\nPayload schemas are intentionally loose where the server returns its internal JSON documents: those objects are described by the TypeScript types in app/src/shared (types.ts, runstate.ts, skills.ts, library.ts, automations.ts)."
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "The running Graphview server"
+    }
+  ],
+  "tags": [
+    {
+      "name": "server",
+      "description": "Health and API metadata"
+    },
+    {
+      "name": "graphs",
+      "description": "Graph definitions and their files"
+    },
+    {
+      "name": "architect",
+      "description": "The Architect conversation that drafts graphs"
+    },
+    {
+      "name": "proposals",
+      "description": "Pending graph changes from the Architect"
+    },
+    {
+      "name": "runs",
+      "description": "Run lifecycle and live state"
+    },
+    {
+      "name": "nodes",
+      "description": "Per-node control during a run"
+    },
+    {
+      "name": "containers",
+      "description": "Lane containers"
+    },
+    {
+      "name": "export",
+      "description": "Run export bundles"
+    },
+    {
+      "name": "uploads",
+      "description": "Screenshot uploads"
+    },
+    {
+      "name": "files",
+      "description": "Node output files for previews"
+    },
+    {
+      "name": "skills",
+      "description": "Skills and skill proposals"
+    },
+    {
+      "name": "library",
+      "description": "Reusable templates and parts"
+    },
+    {
+      "name": "automations",
+      "description": "Scheduled graph runs"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/api/v1/projects/{projectId}/graphs": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "List the project's graphs with sidebar status and counts",
+        "responses": {
+          "200": {
+            "description": "Array of graph summaries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/GraphSummary"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Create a graph and start its Architect",
+        "responses": {
+          "201": {
+            "description": "The new graph",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphCreated"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "$ref": "#/components/requestBodies/GraphCreate"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/sample": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Create the built-in sample graph",
+        "responses": {
+          "201": {
+            "description": "The new sample graph",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "sample": {
+                      "const": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Read one graph with its live state, pending proposal and Architect status",
+        "responses": {
+          "200": {
+            "description": "Graph detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphDetail"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Save graph.json, replacing the graph definition",
+        "responses": {
+          "200": {
+            "description": "The saved graph",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Graph"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/GraphBody"
+        }
+      },
+      "delete": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Delete a graph and its runtime state",
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/duplicate": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Duplicate a graph under a new name",
+        "responses": {
+          "201": {
+            "description": "The copy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphCreated"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/continue": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Continue a finished graph as a new draft",
+        "responses": {
+          "201": {
+            "description": "The continued graph",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphCreated"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/import": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Import a graph from a JSON body",
+        "responses": {
+          "201": {
+            "description": "The imported graph",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphCreated"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/import/url": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Import a graph from a URL",
+        "responses": {
+          "201": {
+            "description": "The imported graph",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphCreated"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/restore": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Restore a previous version of a graph",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Json"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/meta": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "put": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Update sidebar metadata (title, pin, snooze, lineage)",
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/title": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "put": {
+        "tags": [
+          "graphs"
+        ],
+        "summary": "Set a graph's title",
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/architect/model": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "architect"
+        ],
+        "summary": "Set the Architect model for this graph",
+        "responses": {
+          "200": {
+            "description": "The Architect's model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "model": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/architect/messages": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "architect"
+        ],
+        "summary": "Send a message to the Architect",
+        "responses": {
+          "200": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/ArchitectMessage"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/architect/state": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "architect"
+        ],
+        "summary": "Architect conversation state",
+        "responses": {
+          "200": {
+            "description": "Busy flag and the last item kind",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "busy": {
+                      "type": "boolean"
+                    },
+                    "last": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/architect/stream": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "architect"
+        ],
+        "summary": "Server-sent stream of Architect events",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Stream"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/proposal/approve": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "proposals"
+        ],
+        "summary": "Apply the pending proposal to graph.json",
+        "responses": {
+          "200": {
+            "description": "Applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/proposal/discard": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "proposals"
+        ],
+        "summary": "Discard the pending proposal",
+        "responses": {
+          "200": {
+            "description": "Discarded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/nodes/{node}/model": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "put": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Set a node's model",
+        "responses": {
+          "200": {
+            "description": "Saved with the updated graph",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "graph": {
+                      "$ref": "#/components/schemas/Graph"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/NodeId"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      },
+      "post": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Set a node's model",
+        "responses": {
+          "200": {
+            "description": "Saved with the updated graph",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "graph": {
+                      "$ref": "#/components/schemas/Graph"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/NodeId"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/nodes/{node}/diff": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Live diff of a node's lane against its parent branch",
+        "responses": {
+          "200": {
+            "description": "Diff",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Diff"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/NodeId"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/nodes/{node}/stream": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Server-sent stream of one node's conversation",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Stream"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/NodeId"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/nodes/{node}/answer": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Answer a needs-user question",
+        "responses": {
+          "200": {
+            "description": "Answered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/NodeId"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/nodes/{node}/messages": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Steer a running node",
+        "responses": {
+          "200": {
+            "description": "Sent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/NodeId"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/nodes/{node}/held": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Hold or release a node",
+        "responses": {
+          "200": {
+            "description": "Changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/NodeId"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/nodes/{node}/retry": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Retry a failed node",
+        "responses": {
+          "200": {
+            "description": "Retried",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/NodeId"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/nodes/{node}/run-from-here": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Start the graph from this node",
+        "responses": {
+          "200": {
+            "description": "Started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/NodeId"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/nodes/{node}/rewind": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Rewind the graph to this node's workspace state",
+        "responses": {
+          "200": {
+            "description": "Rewound",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/NodeId"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/run": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Start the run",
+        "responses": {
+          "200": {
+            "description": "The run started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/run/pause": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Pause the run",
+        "responses": {
+          "200": {
+            "description": "Paused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/run/stop": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Stop the run",
+        "responses": {
+          "200": {
+            "description": "Stopped",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/run/reset": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Reset the run state",
+        "responses": {
+          "200": {
+            "description": "Reset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/run/stream": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Server-sent stream of run events",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Stream"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/run/actions": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "List the run's recorded actions",
+        "responses": {
+          "200": {
+            "description": "Actions, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "actions"
+                  ],
+                  "properties": {
+                    "actions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/RunAction"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/finish": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Finish the run",
+        "responses": {
+          "200": {
+            "description": "Finished",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/reopen": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Reopen a finished run",
+        "responses": {
+          "200": {
+            "description": "Reopened",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/containers": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "containers"
+        ],
+        "summary": "List the run's lane containers",
+        "responses": {
+          "200": {
+            "description": "Containers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "containers"
+                  ],
+                  "properties": {
+                    "containers": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Container"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/containers/{lane}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "containers"
+        ],
+        "summary": "Read one lane's container",
+        "responses": {
+          "200": {
+            "description": "Container",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "container"
+                  ],
+                  "properties": {
+                    "container": {
+                      "$ref": "#/components/schemas/Container"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/Lane"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/export": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "export"
+        ],
+        "summary": "Export the graph, live state and node transcripts",
+        "responses": {
+          "200": {
+            "description": "Export bundle as a JSON attachment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportBundle"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/uploads": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Upload an image as the raw request body",
+        "responses": {
+          "201": {
+            "description": "Stored upload with its URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Upload"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "description": "The raw image bytes (png, jpeg, webp or gif) with a matching Content-Type.",
+          "content": {
+            "image/png": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/jpeg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/webp": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/gif": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/uploads/{id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Read an uploaded image",
+        "responses": {
+          "200": {
+            "description": "The image bytes",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/gif": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/files/{path}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Read a node output file for the embedded HTML preview",
+        "responses": {
+          "200": {
+            "description": "The file",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/FilePath"
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Node whose workspace the file is resolved in."
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/skills": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "List merged skills (global and project)",
+        "responses": {
+          "200": {
+            "description": "Skills",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Skill"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/skills/project": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "List the project's own skills",
+        "responses": {
+          "200": {
+            "description": "Skills",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Skill"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/skills/{name}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "put": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Create or replace a project skill",
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Skill"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Name"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      },
+      "patch": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Patch a project skill",
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Skill"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Name"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      },
+      "delete": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Delete a project skill",
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Name"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/skills/{name}/reset": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Reset a project skill to the built-in version",
+        "responses": {
+          "200": {
+            "description": "Reset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Skill"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Name"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/skill-proposals/{id}/approve": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Approve a skill proposal",
+        "responses": {
+          "200": {
+            "description": "Approved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/graphs/{name}/skill-proposals/{id}/reject": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Reject a skill proposal",
+        "responses": {
+          "200": {
+            "description": "Rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/GraphName"
+          },
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/library": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "List library entries",
+        "responses": {
+          "200": {
+            "description": "Entries, merged project > global > builtin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "blocked"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "description": "A library entry summary (kind, name, scope, source, title, description, origin)."
+                      }
+                    },
+                    "blocked": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "description": "Only list entries of this kind.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "template",
+                "part"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/library/{kind}/{name}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Read a library entry",
+        "responses": {
+          "200": {
+            "description": "Entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryEntry"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LibraryKind"
+          },
+          {
+            "$ref": "#/components/parameters/Name"
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Save a library entry",
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryEntry"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LibraryKind"
+          },
+          {
+            "$ref": "#/components/parameters/Name"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      },
+      "delete": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Delete a library entry",
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LibraryKind"
+          },
+          {
+            "$ref": "#/components/parameters/Name"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/library/{kind}/{name}/reset": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Reset a library entry to the built-in version",
+        "responses": {
+          "200": {
+            "description": "Reset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LibraryKind"
+          },
+          {
+            "$ref": "#/components/parameters/Name"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/automations": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "automations"
+        ],
+        "summary": "List this project's scheduled runs",
+        "responses": {
+          "200": {
+            "description": "Automations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Automation"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "automations"
+        ],
+        "summary": "Create a scheduled run",
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Automation"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/automations/{id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "put": {
+        "tags": [
+          "automations"
+        ],
+        "summary": "Update a scheduled run",
+        "responses": {
+          "200": {
+            "description": "Updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Automation"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/JsonBody"
+        }
+      },
+      "delete": {
+        "tags": [
+          "automations"
+        ],
+        "summary": "Delete a scheduled run",
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/automations/{id}/run-now": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "automations"
+        ],
+        "summary": "Fire a scheduled run now",
+        "responses": {
+          "200": {
+            "description": "Fire outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutomationOutcome"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ]
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "tags": [
+          "server"
+        ],
+        "summary": "Health and version",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The server is up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "server"
+        ],
+        "summary": "This OpenAPI document",
+        "responses": {
+          "200": {
+            "description": "The OpenAPI 3.1 document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "An API token from `graphview token create`. The local machine may omit it unless the server requires tokens."
+      }
+    },
+    "parameters": {
+      "ProjectId": {
+        "name": "projectId",
+        "in": "path",
+        "required": true,
+        "description": "Project id: sha256(realpath of the project directory) truncated to 16 hex characters.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$"
+        }
+      },
+      "GraphName": {
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "description": "Graph name.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+        }
+      },
+      "Name": {
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "description": "Entry name.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "NodeId": {
+        "name": "node",
+        "in": "path",
+        "required": true,
+        "description": "Node id inside the graph.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Id": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Record id (automation id, skill proposal id or upload id).",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "LibraryKind": {
+        "name": "kind",
+        "in": "path",
+        "required": true,
+        "description": "Entry kind; the plural segment (templates, parts) is accepted too.",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "template",
+            "templates",
+            "part",
+            "parts"
+          ]
+        }
+      },
+      "Lane": {
+        "name": "lane",
+        "in": "path",
+        "required": true,
+        "description": "Lane id.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "FilePath": {
+        "name": "path",
+        "in": "path",
+        "required": true,
+        "description": "File path relative to the resolved workspace root; may contain slashes.",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "requestBodies": {
+      "JsonBody": {
+        "required": false,
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        }
+      },
+      "GraphBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Graph"
+            }
+          }
+        }
+      },
+      "GraphCreate": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "goal"
+              ],
+              "properties": {
+                "goal": {
+                  "type": "string",
+                  "description": "What the graph should do; the Architect's first message."
+                },
+                "name": {
+                  "type": "string",
+                  "description": "Optional; generated from the goal when omitted. A taken name is a 409."
+                },
+                "model": {
+                  "type": "string",
+                  "description": "Architect model ref (provider/model)."
+                },
+                "template": {
+                  "type": "string",
+                  "description": "Library template to start from."
+                },
+                "attachments": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Upload ids to attach."
+                }
+              }
+            }
+          }
+        }
+      },
+      "ArchitectMessage": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "text"
+              ],
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "queue",
+                    "interrupt"
+                  ]
+                },
+                "attachments": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "referencedNodes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "Json": {
+        "description": "JSON payload; the operation summary says what it is.",
+        "content": {
+          "application/json": {
+            "schema": {}
+          }
+        }
+      },
+      "Error": {
+        "description": "The v1 error envelope. Auth failures are 401/403; a missing engine or service is 503.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Stream": {
+        "description": "Server-sent events: one named event per line, terminated by the stream closing.",
+        "content": {
+          "text/event-stream": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "validation",
+                  "unauthorized",
+                  "forbidden",
+                  "not_found",
+                  "conflict",
+                  "engine_unavailable",
+                  "error"
+                ]
+              },
+              "message": {
+                "type": "string"
+              },
+              "details": {
+                "description": "Optional extra detail: more messages, or structured data such as the host-risky node ids."
+              }
+            }
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "required": [
+          "status",
+          "apiVersion",
+          "pkgVersion"
+        ],
+        "properties": {
+          "status": {
+            "const": "ok"
+          },
+          "apiVersion": {
+            "const": 1
+          },
+          "pkgVersion": {
+            "type": "string"
+          }
+        }
+      },
+      "Graph": {
+        "type": "object",
+        "description": "A graph definition (app/src/shared/types.ts Graph): name, goal, version, defaultModel, nodes and edges.",
+        "additionalProperties": true,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "defaultModel": {
+            "type": "string"
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        }
+      },
+      "GraphSummary": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "One sidebar entry: name, title, goal, version, status, per-status counts, needYou, model, draft, lastActivity and run hints.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "needYou": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "lastActivity": {
+            "type": "string"
+          }
+        }
+      },
+      "GraphCreated": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          }
+        }
+      },
+      "GraphDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "graph, title, live (LiveRunState|null), proposal, skillProposals, draft, architect, architectModel and optional lineage/legacy/sample.",
+        "properties": {
+          "graph": {
+            "$ref": "#/components/schemas/Graph"
+          },
+          "title": {
+            "type": "string"
+          },
+          "live": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LiveRunState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proposal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Proposal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "skillProposals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkillProposal"
+            }
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "architect": {
+            "type": "boolean"
+          },
+          "architectModel": {
+            "type": "string"
+          }
+        }
+      },
+      "LiveRunState": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Live run state (app/src/shared/runstate.ts LiveRunState): status, nodes, inbox, actions, lanes, usage."
+      },
+      "Proposal": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "graph": {
+            "$ref": "#/components/schemas/Graph"
+          },
+          "diff": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "base": {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "integer"
+              },
+              "sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "RunAction": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "One recorded Architect action (id, time, tool, title, reasoning, details)."
+      },
+      "Container": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "A lane container inspection (LaneInspection): name, status, image, labels, node?, processes, listening, published, workerId?, workerLabel?, offline?."
+      },
+      "ExportBundle": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "The export bundle: graph, live state and per-node transcript items.",
+        "properties": {
+          "schemaVersion": {
+            "type": "integer"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/Graph"
+          },
+          "live": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LiveRunState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "transcripts": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "Upload": {
+        "type": "object",
+        "required": [
+          "id",
+          "mime",
+          "bytes",
+          "url"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "mime": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "Diff": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "diff": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Skill": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "global",
+              "project"
+            ]
+          },
+          "default": {
+            "type": "boolean"
+          },
+          "content": {
+            "type": "string"
+          }
+        }
+      },
+      "SkillProposal": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "A pending skill change (id, graph, scope, skill, kind, previous, createdAt)."
+      },
+      "LibraryEntry": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "A library template or part (kind, name, scope, source, title, description, graph or node)."
+      },
+      "Automation": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "A scheduled run (app/src/shared/automations.ts AutomationRecord).",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "nextRunAt": {
+            "type": "string"
+          },
+          "lastRunAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AutomationOutcome": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "started",
+              "skipped-running",
+              "skipped-cap",
+              "error"
+            ]
+          },
+          "at": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": "string",
+            "enum": [
+              "schedule",
+              "manual",
+              "overdue"
+            ]
+          },
+          "graphName": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "Ok": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "queued": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

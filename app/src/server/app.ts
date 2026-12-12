@@ -60,6 +60,11 @@ const UPLOAD_POST_PATH = /^\/api(?:\/v1)?(?:\/projects\/[^/]+)?\/uploads\/?$/;
 /** Set by the project-scoped forwarder so a sub-app can build absolute upload URLs. */
 const API_BASE_HEADER = "x-graphview-api-base";
 const API_BASE_RE = /^\/api(?:\/v1)?\/projects\/[0-9a-f]{16}$/;
+/** The handwritten OpenAPI document served at GET /api/v1/openapi.json; openapi.test.ts keeps it in step with the routes. */
+const OPENAPI = (() => {
+  try { return JSON.parse(readFileSync(new URL("../../openapi.json", import.meta.url), "utf8")) as Record<string, unknown>; }
+  catch { return null; }
+})();
 /** The package version reported by GET /api/v1/health. */
 const PKG_VERSION = (() => {
   try {
@@ -1978,6 +1983,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   forwardProjectApi("/api/v1/projects");
 
   app.get("/api/v1/health", (c) => c.json({ status: "ok", apiVersion: 1, pkgVersion: PKG_VERSION }));
+  app.get("/api/v1/openapi.json", (c) => OPENAPI === null ? v1Error(c, 500, "error", "the OpenAPI document is missing from this installation") : c.json(OPENAPI));
 
   // Providers, models and settings (only when the server was given a settings service).
   if (settingsApi) app.route("/api", settingsApi);

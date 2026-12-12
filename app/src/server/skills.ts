@@ -128,6 +128,12 @@ export interface SkillStoreOptions {
   builtinDir?: string | null;
 }
 
+/** File holding one graph's pending skill proposals (outside the project, next to the database). */
+export function skillProposalsPath(projectDir: string, graph: string): string {
+  if (!SKILL_NAME_RE.test(graph) && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(graph)) throw new SkillError("bad graph name");
+  return join(projectDataDir(projectDir), "graphs", graph, "skill-proposals.json");
+}
+
 /** File-backed skills. Reads go straight to disk; each scope is a flat directory of <name>/SKILL.md. */
 export class SkillStore {
   readonly globalDir: string;
@@ -406,8 +412,7 @@ export class SkillStore {
   // ---- skill proposals ---------------------------------------------------
 
   private proposalsPath(projectDir: string, graph: string): string {
-    if (!SKILL_NAME_RE.test(graph) && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(graph)) throw new SkillError("bad graph name");
-    return join(projectDataDir(projectDir), "graphs", graph, "skill-proposals.json");
+    return skillProposalsPath(projectDir, graph);
   }
 
   private async readProposals(path: string): Promise<SkillProposal[]> {

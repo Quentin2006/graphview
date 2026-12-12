@@ -1,5 +1,6 @@
-// HTTP routes for skills. The global router is mounted next to /api/settings; the project
-// routes are mounted onto the existing per-project graph router (so they work with /api/projects/:pid).
+// HTTP routes for skills. The global router is mounted at /api/global (not /api, which is
+// the legacy default-project mount); the project routes are mounted onto the existing
+// per-project graph router (so they work with /api/projects/:pid).
 import { Hono, type Context } from "hono";
 import type { SkillInput } from "../shared/skills.ts";
 import { SKILL_NAME_RE } from "../shared/skills.ts";

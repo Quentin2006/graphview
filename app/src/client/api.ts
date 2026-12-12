@@ -1,6 +1,7 @@
 import type { Graph } from "../shared/types.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
 import type { RunDiff, RunRecord } from "../shared/observability.ts";
+import type { RunLineage } from "../shared/lineage.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
@@ -41,6 +42,7 @@ export interface GraphSummary {
   lastActivity?: string;
   /** Architect / default model of the graph ("provider/id"), when known. */
   model?: string;
+  continuedFrom?: RunLineage;
 }
 
 export interface UploadedImage {
@@ -63,6 +65,7 @@ export interface GraphData {
   legacy?: string;
   /** Skill edits proposed by the Architect, awaiting approval. */
   skillProposals?: SkillProposal[];
+  lineage?: RunLineage;
 }
 
 async function json<T>(res: Response): Promise<T> {
@@ -184,6 +187,8 @@ function makeProjectApi(projectId: string) {
     /** Fresh draft copy of a graph (graph.json only; no Architect/run state). Without newName: `<name>-copy` unique-ified. */
     duplicateGraph: (name: string, newName?: string) =>
       post(`${graphPath(name)}/duplicate`, newName ? { newName } : {}).then((r) => json<{ name: string; title: string; source: string }>(r)),
+    continueGraph: (name: string, opts: { newName?: string; fromNode?: string; start?: boolean } = {}) =>
+      post(`${graphPath(name)}/continue`, opts).then((r) => json<{ name: string; seeded: string[]; dropped: string[]; started: boolean; lineage: RunLineage }>(r)),
     /** Update a graph's sidebar meta (pin / snooze). `snoozeUntil: null` clears the snooze. */
     setGraphMeta: (name: string, patch: { pin?: boolean; snoozeUntil?: string | null }) =>
       fetch(`${graphPath(name)}/meta`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) })

@@ -27,10 +27,14 @@ Use **Settings → Models → Refresh models** to check for catalog changes and 
 
 Settings -> Endpoints -> **Add endpoint**. OpenCode Go and OpenCode Zen are built in already — use the Accounts tab for them, do not add them here. Fields: name, base URL, API (OpenAI-compatible by default), an optional key (write-only, stored in `credentials.json`), "no key needed" for local servers, and a list of models. Each model has an id, an optional display name and an **images** checkbox. Tick it only if the model can read screenshots; otherwise the Architect and nodes get the written description only. After saving, the models appear in every model picker as `<endpoint id>/<model id>`.
 
+The **Local server** buttons (Ollama, LM Studio, llama.cpp, vLLM) fill the name, base URL and "no key needed" for that server's default port; then press **Fetch models** to list what it has loaded.
+
 | Server | Base URL | Model ids | Key |
 | --- | --- | --- | --- |
 | LM Studio | `http://localhost:1234/v1` | the model identifier shown in LM Studio, e.g. `qwen2.5-coder-32b-instruct` | none ("no key needed") |
 | Ollama | `http://localhost:11434/v1` | the tag from `ollama list`, e.g. `qwen2.5-coder:32b` | none ("no key needed") |
+| llama.cpp | `http://localhost:8080/v1` | the model name from `llama-server` (often `--alias`), e.g. `qwen2.5-coder` | none ("no key needed") |
+| vLLM | `http://localhost:8000/v1` | the served model name, e.g. `Qwen/Qwen2.5-Coder-32B-Instruct` | none ("no key needed") |
 
 Notes:
 - OpenCode Go and OpenCode Zen are built-in providers on the Accounts tab (key-only; the key is also read from `OPENCODE_API_KEY` at startup). As a custom endpoint they fail with `400 MissingSessionID`, because only the built-in providers send OpenCode's `x-opencode-session` header.

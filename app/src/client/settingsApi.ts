@@ -13,7 +13,7 @@ export type {
   PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, WebhookStatus,
 };
 export type {
-  EndpointApi, EndpointModel, LoginEvent, LoginPrompt, ModelRole, ModelSettings,
+  EndpointApi, EndpointModel, LocalModelPreset, LoginEvent, LoginPrompt, ModelRole, ModelSettings,
 } from "../shared/settings.ts";
 
 /** Error of a settings route; `errors` mirrors the server's {errors:[...]} body. */

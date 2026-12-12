@@ -32,6 +32,11 @@ test("model role pickers preserve exact catalog refs and custom endpoints comple
 
   // Endpoints now live inside the Models tab (Local & custom servers section).
   await dialog.getByRole("button", { name: "Add endpoint" }).click();
+  // A local server preset fills name, base URL and keyless mode in one click.
+  await dialog.getByRole("button", { name: "Ollama", exact: true }).click();
+  await expect(dialog.getByLabel("Name", { exact: true })).toHaveValue("Ollama");
+  await expect(dialog.getByLabel("Base URL")).toHaveValue("http://localhost:11434/v1");
+  await expect(dialog.getByLabel("No key needed (local server)")).toBeChecked();
   await dialog.getByLabel("Name", { exact: true }).fill("Loopback Catalog");
   await dialog.getByLabel("Base URL").fill("http://127.0.0.1:9/v1");
   await dialog.getByLabel("No key needed (local server)").check();

@@ -2,7 +2,7 @@ import "./attachments.css";
 import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type { FormEvent } from "react";
 import type {
-  CustomEndpoint, EndpointApi, EndpointModel, HostReview, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
+  CustomEndpoint, EndpointApi, EndpointModel, HostReview, LoginState, LoginType, LocalModelPreset, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
 } from "./settingsApi.ts";
 import {
   answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
@@ -10,7 +10,7 @@ import {
 } from "./settingsApi.ts";
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import { checkAutomation } from "../shared/automations.ts";
-import { HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
+import { HOST_REVIEWS, LOCAL_MODEL_PRESETS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
 import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { useEscapeClose } from "./modalEscape.ts";
@@ -1311,9 +1311,24 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
     setModels((cur) => cur.map((m, j) => (j === i ? { ...m, ...patch } : m)));
   const canSave = name.trim() && baseUrl.trim() && models.some((m) => m.id.trim());
 
+  /** Fill the form from a local server preset; models stay as they are (Fetch models lists them). */
+  const applyPreset = (p: LocalModelPreset) => {
+    setName(p.name); setBaseUrl(p.baseUrl); setApi(p.api); setKeyless(p.keyless);
+    setError(""); setInfo("");
+  };
+
   return (
     <form className="set-sec set-form" onSubmit={(e) => void save(e)}>
       <h3>{initial ? `Edit ${initial.name}` : "Add endpoint"}</h3>
+      <div className="set-field">
+        <span>Local server</span>
+        <div className="set-actions">
+          {LOCAL_MODEL_PRESETS.map((p) => (
+            <button key={p.id} type="button" className="sm" title={p.baseUrl} onClick={() => applyPreset(p)}>{p.name}</button>
+          ))}
+        </div>
+        <div className="set-help">Fills the name, base URL and "no key needed" for the server's default port. Then use Fetch models.</div>
+      </div>
       <p className="set-help">
         Examples: LM Studio (<code>http://localhost:1234/v1</code>), Ollama (<code>http://localhost:11434/v1</code>),
         or any OpenAI-compatible URL. OpenCode Go and Zen are built in; use Connect a provider above for them.

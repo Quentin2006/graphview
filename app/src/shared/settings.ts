@@ -73,6 +73,27 @@ export interface EndpointPatch {
   apiKey?: string | null;
 }
 
+/** A one-click fill of the endpoint form for a local model server. */
+export interface LocalModelPreset {
+  id: string;
+  name: string;
+  baseUrl: string;
+  api: EndpointApi;
+  /** Local servers need no key. */
+  keyless: boolean;
+}
+
+/**
+ * Local servers that expose an OpenAI-compatible /v1 API by default. The ports are each server's
+ * default, so a preset works as-is unless the server was started on another port.
+ */
+export const LOCAL_MODEL_PRESETS: readonly LocalModelPreset[] = [
+  { id: "ollama", name: "Ollama", baseUrl: "http://localhost:11434/v1", api: "openai-completions", keyless: true },
+  { id: "lm-studio", name: "LM Studio", baseUrl: "http://localhost:1234/v1", api: "openai-completions", keyless: true },
+  { id: "llama-cpp", name: "llama.cpp", baseUrl: "http://localhost:8080/v1", api: "openai-completions", keyless: true },
+  { id: "vllm", name: "vLLM", baseUrl: "http://localhost:8000/v1", api: "openai-completions", keyless: true },
+];
+
 /** Which backend opens and merges the single graph PR (there are no per-node PRs). */
 export type PrBackend = "auto" | "github" | "local";
 export const PR_BACKENDS: readonly PrBackend[] = ["auto", "github", "local"];

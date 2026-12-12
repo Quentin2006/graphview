@@ -12,7 +12,7 @@ const fpOf = (r: { ok: true; fp: string } | { ok: false; reason: string }): stri
 
 const spec = (over: Partial<SpecFpInput> = {}): SpecFpInput => ({
   kind: "agent", title: "build", prompt: "do it", inputFiles: [], outputFiles: ["out.txt"], check: null,
-  join: null, condition: null, isolation: "container", mounts: [], model: "prov/m",
+  join: null, condition: null, isolation: "container", capabilities: "full", mounts: [], model: "prov/m",
   skills: [], unknownSkills: [], architectSkills: [], container: { image: "img", dockerfile: "df", envFile: "env" },
   ...over,
 });
@@ -49,6 +49,7 @@ describe("specFingerprint", () => {
       ["join", { join: { mode: "merge-all", pickBy: null, criteria: null } }],
       ["condition", { condition: { routes: [{ name: "yes", description: "go" }], default: "yes" } }],
       ["isolation", { isolation: "host" }],
+      ["capabilities", { capabilities: "readOnly" }],
       ["mounts", { mounts: [{ path: "/tmp/x", mode: "ro" }] }],
       ["model", { model: "prov/other" }],
       ["skills", { skills: [{ name: "review", sha256: "abc" }] }],

@@ -540,11 +540,13 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
       for (const f of REMOVED_ROUTE_FIELDS)
         if (n[f] !== undefined) errors.push(`${w}: "${f}" was removed: ${REMOVED_HINT}`);
 
-      // isolation and mounts
+      // isolation, mounts and capability profile
       if (n.isolation !== undefined) {
         if (n.isolation !== "container" && n.isolation !== "host")
           errors.push(`${w}: isolation must be "container" or "host"`);
       }
+      if (n.capabilities !== undefined && n.capabilities !== "readOnly" && n.capabilities !== "editNoShell" && n.capabilities !== "full")
+        errors.push(`${w}: capabilities must be "readOnly", "editNoShell" or "full"`);
       if (n.mounts !== undefined) checkMounts(n.mounts, w, errors);
       if (n.egress !== undefined) checkEgress(n.egress, w, errors);
 
@@ -582,6 +584,8 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
       if (n.model !== undefined && kind === "subgraph") errors.push(`${w}: model is not allowed on subgraph nodes`);
       if (n.isolation !== undefined && kind !== "agent")
         errors.push(`${w}: isolation is only allowed on agent nodes (kind is "${kindId}")`);
+      if (n.capabilities !== undefined && kind !== "agent")
+        errors.push(`${w}: capabilities are only allowed on agent nodes (kind is "${kindId}")`);
       if (n.mounts !== undefined && kind !== "agent" && kind !== "join")
         errors.push(`${w}: mounts are only allowed on agent and join nodes (kind is "${kindId}")`);
       if (n.egress !== undefined && kind !== "agent" && kind !== "join")
@@ -623,8 +627,10 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
         errors.push(`${w}: output.files must be an array of strings`);
       else {
         const noOutputs = n.output.files.length === 0;
-        if (noOutputs && kind === "agent")
-          errors.push(`${w}: must declare at least one output file`);
+        // A verify-only agent may produce no files when it has a check to run or cannot write at all.
+        const verifyOnly = n.capabilities === "readOnly" || (typeof n.output.check === "string" && n.output.check.trim() !== "");
+        if (noOutputs && kind === "agent" && !verifyOnly)
+          errors.push(`${w}: must declare at least one output file (or a check / "readOnly" capabilities for a verify-only node)`);
         if (kind === "milestone" && !noOutputs)
           errors.push(`${w}: milestone output.files must be []`);
         for (const f of n.output.files as string[]) { const pr = pathProblem(f, "output"); if (pr) errors.push(`${w}: output path "${f}" ${pr}`); }

@@ -90,6 +90,12 @@ export type Egress =
  */
 export type Isolation = "container" | "host";
 
+/**
+ * Tools a node's conversation may use. "readOnly" removes write, edit and bash (inspect and verify only);
+ * "editNoShell" removes bash (edit files without running commands); "full" (the default) keeps every tool.
+ */
+export type CapabilityProfile = "readOnly" | "editNoShell" | "full";
+
 export interface GraphNode {
   id: string;
   title: string;
@@ -113,6 +119,8 @@ export interface GraphNode {
   skills?: string[];
   /** Default "container". Agent nodes only. */
   isolation?: Isolation;
+  /** Tool profile of the node's conversation. Default "full". Agent nodes only. */
+  capabilities?: CapabilityProfile;
   /**
    * Extra host paths bind-mounted at the SAME absolute path in the lane container. Agent and join nodes
    * only; at most 10. The container's lane clone is always mounted rw and needs no entry here.

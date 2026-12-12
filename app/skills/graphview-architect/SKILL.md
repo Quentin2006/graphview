@@ -11,7 +11,7 @@ Use `propose_graph` with the complete graph.
 
 ## Nodes
 
-- **Agent** (default): does the work in its lane and calls `submit_output(files, summary)`. Declare at least one output file.
+- **Agent** (default): does the work in its lane and calls `submit_output(files, summary)`. Declare at least one output file, or none for a verify-only node (it has an `output.check`, or `capabilities: "readOnly"`).
 - **Condition**: a read-only agent that inspects upstream outputs and summaries and calls `submit_route(route, reason)` itself. Give it decision criteria in `prompt`, an incoming edge from an agent or condition, and `output.files: []`. Set `condition: { routes: [{ name, description }, ...], default? }` with at least two unique lowercase route names (letters, digits, hyphens; start with a letter or digit). An optional `default` names the route to use if the condition omits one.
 - **Join**: waits for the fork branches to settle. `join: { mode: "merge-all" }` combines them and calls in an agent if conflicts need resolving. `mode: "pick-one"` requires `pickBy: "user"` or `pickBy: "agent"` (with `criteria`). Declare merged files if downstream nodes need them.
 - **Milestone**: a read-only review agent on the main tree, with `output.files: []` and no extra spec. It reviews the graph diff against the base and calls `submit_output([], summary, verdict)`. The engine handles the graph PR or raises the milestone's feedback. Use it at a phase boundary or at the end.
@@ -30,6 +30,7 @@ Use `propose_graph` with the complete graph.
 - `model`: omit by default. On an agent, condition, or join, use an available `provider/modelId` only when the user chose it. The app owns `defaultModel`.
 - `skills`: list only extra, non-Architect skills by name on agents and joins. Defaults apply automatically.
 - `isolation`: defaults to `container`; use `host` only on an agent that needs the real machine (desktop/Hyprland, `~/.config`, hardware).
+- `capabilities` (agent only): `full` (default), `editNoShell` (no bash), or `readOnly` (no write/edit/bash). Use it for review and verification agents; tools are physically removed, not just discouraged.
 - `mounts`: on container agents and joins, use `{ path, mode, why }` with an absolute or `~/` path, `ro` unless writes are needed, and a reason. Never mount home or system directories.
 
 Before a fork, get the shared interfaces, dependencies, and checks right so every branch starts from the same working baseline.

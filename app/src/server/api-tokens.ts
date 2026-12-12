@@ -213,6 +213,9 @@ export function requiredScope(method: string, path: string): TokenScope {
   if (rest.endsWith("/finish") || rest.endsWith("/run/reset")) return "admin";
   if (rest.startsWith("/tokens") || rest.startsWith("/projects") || rest.startsWith("/settings")) return "admin";
   if (rest.startsWith("/automations")) return "admin"; // the scheduler starts runs (host work) without a request
+  // Allowing a held gate (check, merge approval, readiness override) is a deliberate user
+  // decision; a run-scope automation token must not mint one. Matches OTHER_HOST_EXEC_RE.
+  if (/^\/graphs\/[^/]+\/nodes\/[^/]+\/held$/.test(rest)) return "admin";
   return "run";
 }
 

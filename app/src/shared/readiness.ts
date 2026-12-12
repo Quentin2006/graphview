@@ -19,6 +19,12 @@ export type ReadinessNode = {
   conflicts?: string[];
   /** Unresolved inbox findings for the node. */
   findings?: number;
+  /** Skipped because its upstream route was not taken (not a user skip). */
+  routeSkipped?: boolean;
+  /** Recorded completion evidence verified; undefined when no evidence exists (legacy runs). */
+  evidenceVerified?: boolean;
+  /** Exit code of the last run of the node's declared check; null when it never ran. */
+  lastCheckExitCode?: number | null;
 };
 
 export type ReadinessItem = ReadinessNode & {
@@ -64,27 +70,49 @@ export function upstreamNodes(graph: Graph, nodeId: string): string[] {
 
 const oneLine = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 160);
 
+/** Exit code of the last recorded run of `command`, else null. */
+export function lastCheckExitCode(checks: { command: string; exitCode: number }[] | undefined, command: string | null | undefined): number | null {
+  if (!command) return null;
+  for (let i = (checks?.length ?? 0) - 1; i >= 0; i--) if (checks![i]!.command === command) return checks![i]!.exitCode;
+  return null;
+}
+
 function itemOf(n: ReadinessNode): ReadinessItem {
-  const finished = n.status === "done" || n.status === "skipped";
+  // Only a done node, or one skipped because its route was not taken, counts as accepted.
+  // A user skip is unverified work, exactly like an unfinished node.
+  const routeSkipped = n.status === "skipped" && n.routeSkipped === true;
+  const accepted = n.status === "done" || routeSkipped;
   const failures = n.checkFailures ?? 0;
-  const check: ReadinessCheck = !n.hasCheck ? "none" : finished ? "passed" : failures > 0 ? "failed" : "not-run";
+  // The check verdict comes from recorded evidence, never from the node status: a done
+  // node whose check failed (or never ran) has not passed its check.
+  let check: ReadinessCheck;
+  if (!n.hasCheck || routeSkipped) check = "none";
+  else if (n.lastCheckExitCode != null) check = n.lastCheckExitCode === 0 ? "passed" : "failed";
+  else if (failures > 0) check = "failed";
+  else check = "not-run";
   const reasons: string[] = [];
-  if (!finished) {
-    reasons.push(`not finished (${n.status})`);
+  if (n.status === "skipped" && !routeSkipped) reasons.push("skipped by the user, not by an untaken route");
+  else if (!accepted) reasons.push(`not finished (${n.status})`);
+  if (!routeSkipped) {
     if (n.hasCheck && check === "not-run") reasons.push("check has not run");
-    if (n.hasCheck && check === "failed") reasons.push(`${failures} failed check${failures === 1 ? "" : "s"}`);
+    if (n.hasCheck && check === "failed")
+      reasons.push(failures > 0 ? `${failures} failed check${failures === 1 ? "" : "s"}` : `check failed (exit ${n.lastCheckExitCode})`);
+    if (n.evidenceVerified === false) reasons.push("evidence not verified");
     if (n.failure) reasons.push(`last failure: ${oneLine(n.failure)}`);
     if (n.conflicts?.length) reasons.push(`merge conflict: ${n.conflicts.join(", ")}`);
   }
   if (n.findings) reasons.push(`${n.findings} unresolved finding${n.findings === 1 ? "" : "s"}`);
-  return { ...n, check, reviewed: finished, verified: reasons.length === 0, reasons };
+  return { ...n, check, reviewed: accepted, verified: reasons.length === 0, reasons };
 }
 
 export function mergeReadiness(graph: Graph, milestone: string, nodes: Record<string, ReadinessNode>, overrides: ReadinessOverride[] = []): MergeReadiness {
   const items = upstreamNodes(graph, milestone).map((id) =>
     itemOf(nodes[id] ?? { id, title: id, status: "waiting", hasCheck: false }));
   const blocked = items.some((i) => !i.verified);
-  const fingerprint = items.filter((i) => !i.verified).map((i) => `${i.id}:${i.reasons.join(";")}`).join("|");
+  // Fingerprint every item (identity, status, check, reasons), not just the blocked
+  // ones: swapping which node blocks must never collide with an earlier override.
+  const fingerprint = [...items].sort((a, b) => a.id.localeCompare(b.id))
+    .map((i) => `${i.id}=${i.status}:${i.check}:${i.reasons.join(";")}`).join("|");
   const override = blocked ? overrides.find((o) => o.node === milestone && o.fingerprint === fingerprint) : undefined;
   return { node: milestone, blocked, overridden: !!override, ...(override ? { override } : {}), items,
     verify: graph.verify ?? [], fingerprint };
@@ -109,6 +137,9 @@ export function readinessFromRun(graph: Graph, run: LiveRunState | null, milesto
       checkFailures: live?.checkFailures ?? 0,
       conflicts: live?.conflicts ?? [],
       findings: run?.inbox.filter((i) => i.node === n.id && !i.resolved).length ?? 0,
+      routeSkipped: live?.status === "skipped" && live?.summary === "skipped: upstream route was not taken",
+      evidenceVerified: live?.evidence ? live.evidence.verified : undefined,
+      lastCheckExitCode: lastCheckExitCode(live?.evidence?.checks, n.output.check),
     };
   }
   return mergeReadiness(graph, milestone, nodes, run?.readinessOverrides ?? []);

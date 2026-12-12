@@ -13,7 +13,8 @@ const graph: Graph = {
 };
 
 const node = (id: string, extra: Partial<ReadinessNode> = {}): ReadinessNode =>
-  ({ id, title: id, status: "done", hasCheck: id === "a" || id === "b", ...extra });
+  ({ id, title: id, status: "done", hasCheck: id === "a" || id === "b",
+    ...(id === "a" || id === "b" ? { evidenceVerified: true, lastCheckExitCode: 0 } : {}), ...extra });
 const nodes = (over: Record<string, Partial<ReadinessNode>> = {}) => Object.fromEntries(
   ["a", "b", "m", "c"].map((id) => [id, node(id, over[id])]));
 
@@ -45,12 +46,12 @@ describe("mergeReadiness", () => {
   });
 
   it("blocks on an unfinished node and reports whether its check ran or failed", () => {
-    const waiting = mergeReadiness(graph, "m", nodes({ b: { status: "waiting" } }));
+    const waiting = mergeReadiness(graph, "m", nodes({ b: { status: "waiting", lastCheckExitCode: null, evidenceVerified: undefined } }));
     expect(waiting.blocked).toBe(true);
     expect(waiting.items.find((i) => i.id === "b")).toMatchObject({ check: "not-run", verified: false });
     expect(waiting.items.find((i) => i.id === "b")!.reasons.join(" ")).toMatch(/not finished \(waiting\).*check has not run/);
 
-    const failed = mergeReadiness(graph, "m", nodes({ b: { status: "waiting", checkFailures: 2 } }));
+    const failed = mergeReadiness(graph, "m", nodes({ b: { status: "waiting", checkFailures: 2, lastCheckExitCode: 1, evidenceVerified: false } }));
     expect(failed.items.find((i) => i.id === "b")).toMatchObject({ check: "failed" });
     expect(failed.items.find((i) => i.id === "b")!.reasons.join(" ")).toContain("2 failed checks");
   });
@@ -76,6 +77,42 @@ describe("mergeReadiness", () => {
     expect(changed.overridden).toBe(false);
     // Overrides for another milestone do not apply here.
     expect(mergeReadiness(graph, "m", nodes({ b: { status: "failed" } }), [{ ...override, node: "other" }]).overridden).toBe(false);
+  });
+
+  it("blocks a done node whose recorded check failed or never ran", () => {
+    const failed = mergeReadiness(graph, "m", nodes({ b: { lastCheckExitCode: 1, evidenceVerified: false } }));
+    expect(failed.blocked).toBe(true);
+    expect(failed.items.find((i) => i.id === "b")).toMatchObject({ check: "failed", verified: false });
+    const neverRan = mergeReadiness(graph, "m", nodes({ b: { lastCheckExitCode: null, evidenceVerified: undefined } }));
+    expect(neverRan.items.find((i) => i.id === "b")).toMatchObject({ check: "not-run", verified: false });
+    expect(neverRan.items.find((i) => i.id === "b")!.reasons.join(" ")).toContain("check has not run");
+  });
+
+  it("reports conflicts and failures on finished nodes too", () => {
+    const r = mergeReadiness(graph, "m", nodes({ a: { conflicts: ["same.txt"], failure: "boom" } }));
+    const a = r.items.find((i) => i.id === "a")!;
+    expect(a.verified).toBe(false);
+    expect(a.reasons.join(" ")).toMatch(/merge conflict: same\.txt/);
+    expect(a.reasons.join(" ")).toContain("last failure: boom");
+  });
+
+  it("does not block on a route-not-taken skip, but blocks on a user skip", () => {
+    const routed = mergeReadiness(graph, "m", nodes({ b: { status: "skipped", routeSkipped: true, lastCheckExitCode: null, evidenceVerified: undefined } }));
+    expect(routed.blocked).toBe(false);
+    expect(routed.items.find((i) => i.id === "b")).toMatchObject({ check: "none", verified: true });
+    const userSkipped = mergeReadiness(graph, "m", nodes({ b: { status: "skipped", routeSkipped: false } }));
+    expect(userSkipped.blocked).toBe(true);
+    expect(userSkipped.items.find((i) => i.id === "b")!.reasons.join(" ")).toContain("skipped by the user");
+  });
+
+  it("does not let an override cover a different blocker with the same reason", () => {
+    const first = mergeReadiness(graph, "m", nodes({ b: { status: "failed" } }));
+    const override = { node: "m", fingerprint: first.fingerprint, at: "2026-01-01T00:00:00.000Z", reason: "known flake" };
+    // b retried and now passes; a fails instead, with the identical "not finished (failed)" reason.
+    const swapped = mergeReadiness(graph, "m", nodes({ a: { status: "failed" } }), [override]);
+    expect(swapped.blocked).toBe(true);
+    expect(swapped.overridden).toBe(false);
+    expect(swapped.fingerprint).not.toBe(first.fingerprint);
   });
 
   it("carries the graph-level verify suite", () => {

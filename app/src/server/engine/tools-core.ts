@@ -24,7 +24,7 @@ import type {
   NodeRunRec, RunDocState,
 } from "./run.ts";
 import { runSettings } from "./settings.ts";
-import { mergeReadiness, readinessSummary, type ReadinessNode } from "../../shared/readiness.ts";
+import { lastCheckExitCode, mergeReadiness, readinessSummary, type ReadinessNode } from "../../shared/readiness.ts";
 import type { Materialization } from "./fingerprint.ts";
 import { MAX_CHECKS, outputEvidence, outputTail } from "./evidence.ts";
 import { redactSecrets } from "../export.ts";
@@ -315,10 +315,19 @@ export class NodeToolService {
     // Milestone checks run in an ephemeral container, but fall back to the host only through this
     // same gate (below), so they always take it.
     // A milestone also gates the graph-level verify suite here, before either runs below.
-    const gatedChecks = [node.output.check, ...(rec.kind === "milestone" ? graph.verify ?? [] : [])]
-      .filter((c): c is string => !!c?.trim());
+    // Deduped by command text (a verify entry equal to output.check runs once, as the
+    // milestone check) and labelled by position, never by value.
+    const gatedChecks: { command: string; isVerify: boolean }[] = [];
+    {
+      const seen = new Set<string>();
+      const push = (c: string | null | undefined, isVerify: boolean) => {
+        if (c?.trim() && !seen.has(c)) { seen.add(c); gatedChecks.push({ command: c, isVerify }); }
+      };
+      push(node.output.check, false);
+      if (rec.kind === "milestone") for (const c of graph.verify ?? []) push(c, true);
+    }
     if (gatedChecks.length && (isolation !== "container" || rec.kind === "milestone")) {
-      for (const command of gatedChecks) {
+      for (const { command } of gatedChecks) {
         const cls = classify(command);
         if (cls.block) return holdCheck(`Check command blocked: ${cls.block} (${command})`);
         if (cls.hold) {
@@ -509,8 +518,13 @@ export class NodeToolService {
         const held = await lockFor(name).acquire(Number(api.taskId), "lock.submit", context);
         if (!held.granted) return park([Grant.key(held.key)]);
         try {
-          for (let ci = 0; ci < gatedChecks.length; ci++) {
-            const command = gatedChecks[ci];
+          // The verify suite shares one check-timeout budget in total (the milestone's own
+          // check keeps its full timeout); a command already running stays bounded by its
+          // own timeout, so the suite holds the graph lock for ~one timeout, not one per entry.
+          const verifyStarted = Date.now();
+          for (const { command, isVerify } of gatedChecks) {
+            if (isVerify && Date.now() - verifyStarted > checkTimeoutMs())
+              return failCheck("Graph verify failed: the verify suite exceeded its total time budget (one check timeout for the whole suite).", false);
             const checkStarted = Date.now();
             let result = await trackCheck(Number(api.conversationId), runMilestoneCheck(command, reviewed.head, context.abortSignal,
               { graph: name, node: where.node, dockerfileRefs: [reviewed.head, reviewed.base] }));
@@ -539,7 +553,7 @@ export class NodeToolService {
             }
             await saveCheck(command, result, checkStarted);
             const failure = checkFailure(command, result);
-            if (failure) return failCheck(ci > 0 ? `Graph verify failed: ${failure}` : failure, result.groupAlive);
+            if (failure) return failCheck(isVerify ? `Graph verify failed: ${failure}` : failure, result.groupAlive);
           }
         } finally {
           await lockFor(name).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
@@ -570,6 +584,9 @@ export class NodeToolService {
           failure: r?.failure ?? null, checkFailures: r?.checkFailures ?? 0,
           conflicts: [...(doc.joins[n.id]?.conflicts ?? []), ...(r?.mergeConflict?.files ?? [])],
           findings: doc.inbox.filter((i) => i.node === n.id && !i.resolved).length,
+          routeSkipped: r?.status === "skipped" && r?.summary === "skipped: upstream route was not taken",
+          evidenceVerified: r?.evidence ? r.evidence.verified : undefined,
+          lastCheckExitCode: lastCheckExitCode(r?.evidence?.checks, n.output.check),
         }];
       }));
       const readiness = mergeReadiness(graph, where.node, readinessNodes, doc.readinessOverrides);
@@ -593,8 +610,11 @@ export class NodeToolService {
           return hold("merge-denied", "The user denied the merge: upstream nodes are unverified.");
         await api.commit(async (tx) => {
           const d = await runDoc(tx, name);
-          d.readinessOverrides = [...d.readinessOverrides, { node: where.node, fingerprint: readiness.fingerprint,
-            at: new Date().toISOString(), reason: "user override at the merge gate" }];
+          // Keep only the latest override per milestone: stale ones can never apply to a
+          // changed blocked set, and an unbounded log would re-apply an old identical set.
+          d.readinessOverrides = [...d.readinessOverrides.filter((o) => o.node !== where.node),
+            { node: where.node, fingerprint: readiness.fingerprint,
+              at: new Date().toISOString(), reason: "user override at the merge gate" }];
         }, context);
       }
 

@@ -3,7 +3,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } fr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
-import { TokenStore } from "./api-tokens.ts";
+import { requiredScope, TokenStore } from "./api-tokens.ts";
 import { apiTokensPath, projectId } from "./engine/paths.ts";
 import type { RemoteConfig } from "./remote.ts";
 
@@ -194,6 +194,14 @@ describe("v1 auth", () => {
     for (const path of ["/graphs/recipe-app-v1/nodes/spec/answer", "/graphs/recipe-app-v1/nodes/spec/messages"]) {
       expect((await post(path)).status).toBe(503);
     }
+  });
+
+  it("requires admin scope for held decisions (readiness override, merge approval)", () => {
+    const held = `/api/v1/projects/${"0".repeat(16)}/graphs/g/nodes/m/held`;
+    expect(requiredScope("POST", held)).toBe("admin");
+    expect(requiredScope("POST", "/api/v1/graphs/g/nodes/m/held")).toBe("admin");
+    // Steering routes that start no execution stay run-scope.
+    expect(requiredScope("POST", `/api/v1/projects/${"0".repeat(16)}/graphs/g/nodes/m/messages`)).toBe("run");
   });
 
   it("requires admin for the v1 routes that execute host work regardless of the graph", async () => {

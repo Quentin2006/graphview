@@ -1006,6 +1006,23 @@ async function seedUnresolvedFinding(nodeId: string): Promise<void> {
   }
 }
 
+/** Seed one node's run record (and optionally run-doc fields) before the engine owns the storage. */
+async function seedRunDoc(mutate: (doc: any) => void): Promise<void> {
+  mkdirSync(fixture.dataDir, { recursive: true });
+  const { models } = directiveModels();
+  const storage = await openNodeSqliteStorage(join(fixture.dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(RunDoc, "delivery", "delivery") as any;
+      mutate(doc);
+    }, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
+
 it("blocks a milestone merge while an upstream node is unverified, and logs the override", async () => {
   setRunSettings({ mergeNeedsApproval: false });
   fixture = deliveryFixture(withReview());
@@ -1049,6 +1066,93 @@ it("runs the graph-level verify suite on the combined result before the merge", 
   expect((await fixture.done()).nodes.m.status).toBe("done");
   expect(fixture.podman.execs.some((e) => e.join(" ").includes("echo verify-ran"))).toBe(true);
   expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+}, 30_000);
+
+it("does not block the merge on an upstream node skipped by an untaken route", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    agent("a", "WRITE a.txt|visible diff; SUBMIT", ["a.txt"]),
+    agent("b", "WRITE b.txt|other diff; SUBMIT", ["b.txt"]),
+    milestone("m"),
+  ], [edge("a", "m"), edge("b", "m")]));
+  await seedRunDoc((doc) => { doc.nodes = { a: { status: "skipped", summary: "skipped: upstream route was not taken" } }; });
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(run.readinessOverrides ?? []).toEqual([]);
+  expect(run.inbox.some((i) => i.reason === "merge readiness")).toBe(false);
+}, 30_000);
+
+it("blocks the merge on an upstream node the user skipped", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    agent("a", "WRITE a.txt|visible diff; SUBMIT", ["a.txt"]),
+    agent("b", "WRITE b.txt|other diff; SUBMIT", ["b.txt"]),
+    milestone("m"),
+  ], [edge("a", "m"), edge("b", "m")]));
+  await seedRunDoc((doc) => { doc.nodes = { a: { status: "skipped", summary: "skipped: user skipped this node" } }; });
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.reason).toBe("merge readiness");
+  expect(held.text).toContain("skipped by the user");
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(run.readinessOverrides).toHaveLength(1);
+}, 30_000);
+
+it("does not apply a readiness override recorded for a different blocked set", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(withReview());
+  await seedUnresolvedFinding("a");
+  await seedRunDoc((doc) => {
+    doc.readinessOverrides = [{ node: "m", fingerprint: "stale-other-blocked-set", at: "2026-01-01T00:00:00.000Z", reason: "old override" }];
+  });
+  await fixture.open();
+  await fixture.start();
+  // The stale override must not silently cover this blocked set: the merge parks again.
+  const held = await fixture.inbox("m", "held");
+  expect(held.reason).toBe("merge readiness");
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  // Recording the new override prunes the stale one for this milestone.
+  expect(run.readinessOverrides).toHaveLength(1);
+  expect(run.readinessOverrides![0]!.fingerprint).not.toBe("stale-other-blocked-set");
+}, 30_000);
+
+it("runs a verify entry identical to the milestone check only once", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "echo milestone-check";
+  fixture = deliveryFixture({ ...withReview(m), verify: ["echo milestone-check", "echo verify-ran"] });
+  await fixture.open();
+  await fixture.start();
+  expect((await fixture.done()).nodes.m.status).toBe("done");
+  const runs = fixture.podman.execs.filter((e) => e.join(" ").includes("echo milestone-check"));
+  expect(runs).toHaveLength(1);
+}, 30_000);
+
+it("labels a milestone check failure as itself even when verify repeats it", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "false";
+  fixture = deliveryFixture({ ...withReview(m), verify: ["false"] });
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("held");
+  const raised = run.inbox.find((i) => i.kind === "raise");
+  expect(raised).toMatchObject({ reason: "check-failed" });
+  expect(raised!.text).toContain("Check command failed (false");
+  expect(raised!.text).not.toContain("Graph verify failed");
+  expect(existsSync(join(fixture.repo, "a.txt"))).toBe(false);
 }, 30_000);
 
 it("fails the milestone when the graph-level verify suite fails", async () => {

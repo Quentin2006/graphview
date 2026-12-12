@@ -677,6 +677,11 @@ export function App() {
   const [runHintOpen, setRunHintOpen] = useState(false);
   /** Header Stop two-click arm ("Stop run? Completed nodes are kept"); auto-disarms after 3 s / when not running. */
   const [stopArmed, setStopArmed] = useState(false);
+  // Start-from base picker: a branch or PR head instead of the project's current HEAD.
+  const [basePopOpen, setBasePopOpen] = useState(false);
+  const [baseBranch, setBaseBranch] = useState("");
+  const [basePr, setBasePr] = useState("");
+  const [basePending, setBasePending] = useState(false);
   const runBtnRef = useRef<HTMLButtonElement>(null);
   const runWrapRef = useRef<HTMLSpanElement>(null);
   /** Sidebar registers its delayed-finish requester here; the header Finish… button reuses that 5s undo toast. */
@@ -1547,6 +1552,22 @@ export function App() {
       announce(wasRunning ? "Run paused" : "Run running");
     } catch (e) { setError(humanError(e)); }
   };
+  // Start the graph from an existing branch or PR head (first start only; the server refuses later).
+  const startFromBase = async () => {
+    if (legacy || !client || !name) return;
+    const branch = baseBranch.trim();
+    const pr = basePr.trim();
+    if (!branch && !pr) { setError("Enter a branch or a PR number"); return; }
+    if (branch && pr) { setError("Choose a branch or a PR, not both"); return; }
+    setBasePending(true);
+    try {
+      await client.run(name, { ...(branch ? { fromBranch: branch } : {}), ...(pr ? { fromPr: pr } : {}) });
+      setBasePopOpen(false); setBaseBranch(""); setBasePr("");
+      await refresh();
+      announce("Run started");
+    } catch (e) { setError(humanError(e)); }
+    finally { setBasePending(false); }
+  };
   // Stop (header): two-click arm, then POST /run/stop (= pauseRun server-side: scheduler task aborted,
   // status paused, completed nodes kept; Resume restarts the task). Palette stop below revalidates first.
   const stopRun = async () => {
@@ -2333,6 +2354,22 @@ export function App() {
               if (sidebarFinishRef.current) sidebarFinishRef.current({ projectId, name, title });
               else void paletteFinish().then((m) => { if (m) setError(m); });
             }}>Finish…</button>}
+          {!isRunning && !hasLiveRun && !isFinishedRun && !legacy && (
+            <span className="run-wrap">
+              <button type="button" className="sm" aria-haspopup="dialog" aria-expanded={basePopOpen}
+                onClick={() => setBasePopOpen((v) => !v)}>From branch/PR…</button>
+              {basePopOpen && (
+                <div className="run-pop" role="dialog" aria-label="Start from a branch or pull request">
+                  <label>Branch <input className="txt" value={baseBranch} disabled={basePending} placeholder="main"
+                    onChange={(e) => setBaseBranch(e.target.value)} /></label>
+                  <label>PR <input className="txt" value={basePr} disabled={basePending} placeholder="#123 or URL"
+                    onChange={(e) => setBasePr(e.target.value)} /></label>
+                  <button type="button" className="sm primary" disabled={basePending}
+                    onClick={() => void startFromBase()}>{basePending ? "Starting…" : "Start run"}</button>
+                </div>
+              )}
+            </span>
+          )}
           <span className="run-wrap" ref={runWrapRef}>
             <button ref={runBtnRef} className={"sm run-btn" + (isRunning ? "" : " primary")}
               aria-label={primaryRunAria}

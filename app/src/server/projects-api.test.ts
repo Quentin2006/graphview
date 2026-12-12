@@ -85,6 +85,20 @@ describe("projects API", () => {
     expect(list[1]).toMatchObject({ isDefault: false, missing: false, id: otherId });
   });
 
+  it("reports storage and requires a dry-run preview before orphan cleanup", async () => {
+    const orphan = join(dataDir, "eeeeeeeeeeeeeeee", "uploads", "old.png");
+    mkdirSync(join(orphan, ".."), { recursive: true });
+    writeFileSync(orphan, "old");
+    const report = await app.request("/api/storage");
+    expect(report.status).toBe(200);
+    expect((await report.json()).bytes.orphanedProjects).toBe(3);
+    const preview = await app.request("/api/storage/cleanup", json("POST", { dryRun: true }));
+    expect((await preview.json()).cleanup).toEqual([{ id: "eeeeeeeeeeeeeeee", bytes: 3 }]);
+    expect(existsSync(orphan)).toBe(true);
+    await app.request("/api/storage/cleanup", json("POST", { dryRun: false }));
+    expect(existsSync(orphan)).toBe(false);
+  });
+
   it("adds a project (201) and rejects bad paths and duplicates", async () => {
     const res = await app.request("/api/projects", json("POST", { path: thirdDir }));
     expect(res.status).toBe(201);

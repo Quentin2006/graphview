@@ -3,6 +3,25 @@
 The most common failure modes, in the order you are likely to hit them.
 New here? Start with the [quickstart](quickstart.md) instead.
 
+## Environment doctor
+
+**Settings → Doctor** (or `GET /api/doctor`) checks the machine Graphview is
+running on in one place and marks each row OK, Warning or Failed:
+
+- **Node.js** — at least 22.19, the version Graphview supports.
+- **Git** — installed and on `PATH`.
+- **Podman** — installed, and whether it runs rootless.
+- **Server port** — the port that answered this request.
+- **Directories** — the config dir and data dir exist and are writable.
+- **Project repository** — the project folder exists, is a git repository,
+  and has an `origin` remote.
+- **Tailscale** — optional, only needed for phone access.
+
+A failed row blocks normal use; a warning row means an optional feature (or
+one only some graphs use) is unavailable. The panel has a **Re-check** button
+that also re-probes Podman (`/api/doctor?refresh=1`). Fix the item named in
+the row's hint, then re-check.
+
 ## Server not reachable in the browser
 
 The server binds `127.0.0.1` only — it is never exposed to the network.
@@ -131,7 +150,8 @@ node/edge and the rule. The usual causes, all enforced by
   condition's `output.files` must be `[]` (agents need ≥1 output).
 - **Bad paths**: input/output paths must be relative, non-empty, no `..`,
   no negation; mounts must be absolute/`~`, not home or a protected system
-  directory (or its parent), at most 10, each with a `why` sentence.
+  directory (or its parent), not inside a protected subtree such as `/run`,
+  at most 10, each with a `why` sentence.
 - **Bad ids/names**: node `id` must match `^[a-z0-9][a-z0-9-]{0,62}$`,
   route names `^[a-z0-9][a-z0-9-]{0,31}$`, graph `name` a simple identifier.
 

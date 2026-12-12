@@ -6,11 +6,12 @@ import type {
   StorageReport,
 } from "./settingsApi.ts";
 import {
-  answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
+  answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getDoctor, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
   cleanOrphanedStorage, getStorageReport,
   endpointProbeInput, listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
 } from "./settingsApi.ts";
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
+import type { DoctorReport } from "../shared/doctor.ts";
 import { checkAutomation } from "../shared/automations.ts";
 import { HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
 import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
@@ -25,7 +26,7 @@ import { SKILL_NAME_RE } from "../shared/skills.ts";
 import { globalSkills, projectSkills, skillsErrText, type ProjectSkillsApi } from "./skillsApi.ts";
 import "./settings.css";
 
-type Tab = "models" | "run" | "containers" | "skills" | "automations" | "appearance" | "storage";
+type Tab = "models" | "run" | "containers" | "doctor" | "skills" | "automations" | "appearance" | "storage";
 /** Legacy "accounts"/"endpoints" deep links stay accepted (untouched callers still pass them)
  *  and normalize to the Models tab below; they are not rail tabs any more. */
 export type SettingsTab = Tab | "accounts" | "endpoints";
@@ -167,6 +168,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
     { id: "models", label: "Models", keywords: "accounts endpoints custom api base url credentials providers sign in api key webhook notifications model architect default title refresh picks" },
     { id: "run", label: "Run limits", keywords: "limits attempts host gate tokens budget token timeout parallel check resume" },
     { id: "containers", label: "Runtime & Git", keywords: "runtime git pr backend github podman containers pr pull request" },
+    { id: "doctor", label: "Doctor", keywords: "doctor environment diagnostics node git podman port dirs project repo tailscale health check" },
     { id: "skills", label: "Skills", keywords: "skills instructions global project markdown" },
     // Automations belong to one project: only offered when the dialog has a project context.
     ...(projectId ? [{ id: "automations" as Tab, label: "Automations", keywords: "automations schedule cron run graph template" }] : []),
@@ -230,6 +232,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
               ? { ...prev, run: mergeSavedRunSetting(prev.run, key, next) } : prev)} />
           </div> : activeTab === "run" && <div className="set-note">{settings ? "Run settings are unavailable." : "Loading settings…"}</div>}
           {activeTab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
+          {activeTab === "doctor" && <DoctorTab projectId={projectId} />}
           <div hidden={activeTab !== "skills"}><SkillsTab currentProject={projectId ?? null} /></div>
           {projectId && <div hidden={activeTab !== "automations"}><AutomationsTab projectId={projectId} projectName={projectName} /></div>}
           {activeTab === "appearance" && <AppearanceTab onViewPrefChange={onViewPrefChange} />}
@@ -796,6 +799,7 @@ const ROLES: RoleDef[] = [
   { role: "architectModel", label: "Architect model", help: "Default for new Architect chats.", autoLabel: "Auto" },
   { role: "titleModel", label: "Title model", help: "Names new graphs.", autoLabel: "Same as Default agent model" },
   { role: "subagentModel", label: "Subagent model", help: "Model for subagents a node spawns.", autoLabel: "Savant (auto)" },
+  { role: "verifyModel", label: "Browser verify model", help: "Judges browser verification screenshots.", autoLabel: "Same as Default agent model" },
 ];
 
 function relativeTime(timestamp: string): string {
@@ -1210,6 +1214,57 @@ function ContainersTab({ settings, onSettings }: {
         </div>
       </>}
       {errors && <div className="errors">{errors}</div>}
+    </section>
+  );
+}
+
+/* ===================== Environment doctor ===================== */
+
+export function DoctorTab({ projectId }: { projectId?: string | null }) {
+  const [report, setReport] = useState<DoctorReport | null>(null);
+  const [error, setError] = useState("");
+  const [checking, setChecking] = useState(false);
+  const inFlight = useRef<AbortController | null>(null);
+  const check = useCallback(async (refresh = false) => {
+    inFlight.current?.abort();
+    const controller = new AbortController();
+    inFlight.current = controller;
+    setChecking(true); setError("");
+    try {
+      const next = await getDoctor(projectId, refresh, controller.signal);
+      if (!controller.signal.aborted) setReport(next);
+    } catch (e) { if (!controller.signal.aborted) setError(settingsErrText(e)); }
+    finally { if (!controller.signal.aborted) setChecking(false); }
+  }, [projectId]);
+  // A project switch must always re-check: abort the old request instead of skipping the new one.
+  useEffect(() => {
+    void check();
+    return () => inFlight.current?.abort();
+  }, [check]);
+
+  return (
+    <section className="set-sec">
+      <h3>Environment doctor</h3>
+      <ScopeCaption text="Server · this project's repository" />
+      <p className="set-help">Checks the tools, paths and project repository Graphview needs. Warnings are optional features or setup that only some graphs use.</p>
+      <div className="set-actions">
+        <button type="button" className="sm" disabled={checking} onClick={() => void check(true)}>{checking ? "Checking…" : "Re-check"}</button>
+        {report && <span className={`pill${report.ok ? " ok" : " bad"}`}>{report.ok ? "No failures" : "Needs attention"}</span>}
+      </div>
+      {error && <div className="errors">{error}</div>}
+      {!report && !error && <div className="set-note">Checking the environment…</div>}
+      {report?.checks.map((ch) => (
+        <div className="set-card" key={ch.id}>
+          <div className="set-card-head">
+            <div className="set-card-title">{ch.label}</div>
+            <span className={`pill${ch.status === "ok" ? " ok" : ch.status === "fail" ? " bad" : ""}`}>
+              {ch.status === "ok" ? "OK" : ch.status === "warn" ? "Warning" : "Failed"}
+            </span>
+          </div>
+          <div className="set-help">{ch.detail}</div>
+          {ch.hint && <div className="set-warn">{ch.hint}</div>}
+        </div>
+      ))}
     </section>
   );
 }

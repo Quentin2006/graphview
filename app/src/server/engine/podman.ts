@@ -700,6 +700,8 @@ export interface RunEphemeralCheckArgs {
   labels?: Record<string, string>;
   /** Extra mounts (e.g. host-installed deps the candidate tree symlinks to), at their host paths. */
   mounts?: NodeMount[];
+  /** The lane's env file, so a rerun sees the same environment as the check it confirms. */
+  envFile?: string;
   /** Defaults to Podman. */
   profile?: RuntimeProfile;
 }
@@ -715,8 +717,8 @@ export interface EphemeralCheckResult {
  * (buildRunArgs/startLaneContainer, so the user mapping is the lanes': under rootless
  * container root maps to the host user and written files stay host-owned; rootful Docker
  * gets an explicit --user). `rm -f` always runs once the container started, so a
- * timeout/abort cannot orphan it. No ports, no env file: the candidate tree (plus any
- * seeded-dep mounts) is the only host path inside.
+ * timeout/abort cannot orphan it. No ports: the candidate tree (plus any seeded-dep mounts) is
+ * the only host path inside, and an env file only when the caller passes the lane's.
  */
 export async function runEphemeralCheck(args: RunEphemeralCheckArgs): Promise<EphemeralCheckResult> {
   const name = args.name ?? `gv-check-${randomUUID().slice(0, 12)}`;
@@ -724,6 +726,7 @@ export async function runEphemeralCheck(args: RunEphemeralCheckArgs): Promise<Ep
     name, image: args.image, laneDir: args.dir, workdir: args.dir, mounts: args.mounts ?? [],
     labels: { ...args.labels, "graphview.check": "1" },
     publishedPorts: [], network: "none",
+    ...(args.envFile ? { envFile: args.envFile } : {}),
     ...(args.runner ? { runner: args.runner } : {}),
     ...(args.profile ? { profile: args.profile } : {}),
   });

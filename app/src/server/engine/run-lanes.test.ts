@@ -15,7 +15,7 @@ import { setRunSettings } from "./settings.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { resetTestFakePodman, RunDoc, testFakePodman } from "./run.ts";
 import * as gitflow from "./gitflow.ts";
-import { dockerfileHash, resetPodmanCache } from "./podman.ts";
+import { canonicalMountPath, dockerfileHash, resetPodmanCache } from "./podman.ts";
 import { projectDataDir } from "./paths.ts";
 import { getNodeFileRoots, setNodeFileRoots, ConfineError, resolveInRoots } from "./confined.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
@@ -341,6 +341,40 @@ describe("lane engine", () => {
     expect(checkExecs).toHaveLength(2);
     expect(checkExecs[0]![0]).not.toMatch(/^gv-check-/);
     expect(checkExecs[1]![0]).toMatch(/^gv-check-/);
+  }, 90_000);
+
+  it("reruns a failed check in a fresh container configured like the lane (image, env file, mounts)", async () => {
+    const mountDir = mkdtempSync(join(tmpdir(), "gv-lanes-mount-"));
+    const fake = await setup({ name: "g", goal: "rerun environment", version: 1, edges: [{ from: "a", to: "b", label: "b" }], nodes: [
+      node("a", "WRITE .graph/Dockerfile|FROM debian:stable-slim; SUBMIT", [".graph/Dockerfile"]),
+      node("b", "WRITE src/b.ts|B; SUBMIT", ["src/b.ts"], {
+        mounts: [{ path: mountDir, mode: "ro", why: "test mount" }],
+        output: { files: ["src/b.ts"], summary: true, check: "env-check" },
+      }),
+    ] });
+    // The lane image comes from a's committed tip, not the host checkout; the env file is a host secret.
+    const envFile = join(dir, ".graph", "container.env");
+    writeFileSync(envFile, "LANE_ENV=1\n");
+    let seen = 0;
+    fake.execFail = (cmd) => cmd.at(-1) === "env-check" && ++seen === 1;
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.b.status, done.nodes.b.failure).toBe("done");
+    expect(done.nodes.b.flakyChecks).toBe(1);
+    const checkExecs = fake.execs.filter((e) => e.includes("env-check"));
+    expect(checkExecs).toHaveLength(2);
+    const rerunName = checkExecs[1]![0]!;
+    expect(rerunName).toMatch(/^gv-check-/);
+    const runArgs = (name: string) => fake.calls.find((c) => c[0] === "run" && c.includes(name))!;
+    const rerunRun = runArgs(rerunName);
+    // Same image as the lane (built from its Dockerfile), same env file, same mount.
+    expect(existsSync(join(dir, ".graph", "Dockerfile"))).toBe(false);
+    const laneImageHash = done.lanes![done.nodes.b.lane!]!.imageHash!;
+    expect(laneImageHash).toBe(dockerfileHash("FROM debian:stable-slim"));
+    expect(rerunRun.at(-3)).toBe(`graphview-${laneImageHash}`);
+    expect(rerunRun).toContain(envFile);
+    const mount = `${canonicalMountPath(mountDir)}:${canonicalMountPath(mountDir)}:ro`;
+    expect(rerunRun).toContain(mount);
   }, 90_000);
 
   it("reports both outputs and holds when the fresh-container rerun also fails", async () => {

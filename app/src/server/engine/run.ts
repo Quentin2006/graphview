@@ -2783,6 +2783,22 @@ export function createRunEngine(opts: RunEngineOptions): {
     }))];
   }
 
+  /** The lane container's runtime configuration. Shared by the long-lived lane container and a
+   *  fresh check container that must reproduce the same environment (a rerun, not a default image). */
+  async function laneContainerConfig(dir: string, graph: Graph, lane: string, dockerfileText?: string) {
+    if (dockerfileText === undefined) {
+      try { dockerfileText = await readFile(join(dir, ".graph", "Dockerfile"), "utf8"); } catch { /* ensureImage falls back */ }
+    }
+    const image = await ensureImage({ projectDir, bundledDockerfile, dataDir, runner: podmanRunner, ...(dockerfileText !== undefined ? { dockerfileText } : {}) });
+    if (!image.ok) return { ok: false as const, error: image.error };
+    const envFile = join(projectDir, ".graph", "container.env");
+    return {
+      ok: true as const, image: image.tag, imageHash: image.hash,
+      ...(existsSync(envFile) ? { envFile } : {}),
+      mounts: laneMounts(graph, lane),
+    };
+  }
+
   /** Container recovery is independent of Git; never prepare/reset a clone to recover a container. */
   async function ensureLaneRunning(name: string, graph: Graph, lane: string, dir: string, laneOpts?: { dockerfileText?: string }): Promise<LaneHandle> {
     return serialize(`container:${laneKey(name, lane)}`, async () => {
@@ -2792,18 +2808,12 @@ export function createRunEngine(opts: RunEngineOptions): {
       let handle = status === null ? null : laneHandles.get(laneKey(name, lane)) ?? await attachLaneContainer(containerName, podmanRunner);
       // Image/env/fingerprint resolve on every call: a changed Dockerfile (committed text when
       // threaded, else the lane clone's file), env file, mounts or ports recreate the container.
-      let dockerfileText = laneOpts?.dockerfileText;
-      if (dockerfileText === undefined) {
-        try { dockerfileText = await readFile(join(dir, ".graph", "Dockerfile"), "utf8"); } catch { /* ensureImage falls back */ }
-      }
-      const image = await ensureImage({ projectDir, bundledDockerfile, dataDir, runner: podmanRunner, ...(dockerfileText !== undefined ? { dockerfileText } : {}) });
-      if (!image.ok) throw new Error(image.error);
-      const envFile = join(projectDir, ".graph", "container.env");
-      const hasEnv = existsSync(envFile);
-      const envContent = hasEnv ? await readFile(envFile).catch(() => undefined) : undefined;
+      const config = await laneContainerConfig(dir, graph, lane, laneOpts?.dockerfileText);
+      if (!config.ok) throw new Error(config.error);
+      const envContent = config.envFile ? await readFile(config.envFile).catch(() => undefined) : undefined;
       const runInput: BuildRunArgsInput = {
-        name: containerName, image: image.tag, laneDir: dir, workdir: dir, mounts: laneMounts(graph, lane),
-        ...(hasEnv ? { envFile } : {}),
+        name: containerName, image: config.image, laneDir: dir, workdir: dir, mounts: config.mounts,
+        ...(config.envFile ? { envFile: config.envFile } : {}),
         labels: { "graphview.project": shortHash, "graphview.graph": name, "graphview.lane": lane, "graphview.server": opts.serverId ?? "graphview" },
       };
       const fingerprint = containerFingerprint(runInput, envContent);
@@ -2831,7 +2841,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           if (started.note) d.notes = [...d.notes, started.note];
           if (restartError) d.notes = [...d.notes, `Recreated ${containerName} after restart failed: ${restartError}`];
           if (configNote) d.notes = [...d.notes, configNote];
-          if (d.lanes[lane]) { d.lanes[lane].imageHash = image.hash; d.lanes[lane].fingerprint = fingerprint; }
+          if (d.lanes[lane]) { d.lanes[lane].imageHash = config.imageHash; d.lanes[lane].fingerprint = fingerprint; }
         }, ctx);
       }
       laneHandles.set(laneKey(name, lane), handle);
@@ -3087,16 +3097,21 @@ export function createRunEngine(opts: RunEngineOptions): {
    *  (the milestone temp worktree, or the milestone-resolver worktree). The caller owns `dir`;
    *  candidate code never runs on the host implicitly. */
   async function runCheckInContainer(command: string, dir: string, signal?: AbortSignal,
-    meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, mounts?: NodeMount[]): Promise<MilestoneCheckResult> {
+    meta?: { graph?: string; node?: string; dockerfileRefs?: string[]; image?: string; envFile?: string }, mounts?: NodeMount[]): Promise<MilestoneCheckResult> {
     try {
-      const dockerfileText = meta?.dockerfileRefs ? await dockerfileTextAtRefs(meta.dockerfileRefs) : undefined;
-      const image = await ensureImage({
-        projectDir, bundledDockerfile, dataDir, runner: podmanRunner,
-        ...(dockerfileText !== undefined ? { dockerfileText } : {}),
-      });
-      if (!image.ok) return { ok: false, out: image.error, code: 125, killed: false, groupAlive: false, containerUnavailable: image.error };
+      let imageTag = meta?.image;
+      if (!imageTag) {
+        const dockerfileText = meta?.dockerfileRefs ? await dockerfileTextAtRefs(meta.dockerfileRefs) : undefined;
+        const image = await ensureImage({
+          projectDir, bundledDockerfile, dataDir, runner: podmanRunner,
+          ...(dockerfileText !== undefined ? { dockerfileText } : {}),
+        });
+        if (!image.ok) return { ok: false, out: image.error, code: 125, killed: false, groupAlive: false, containerUnavailable: image.error };
+        imageTag = image.tag;
+      }
       const checked = await runEphemeralCheck({
-        image: image.tag, dir, command, timeoutMs: checkTimeoutMs(), signal, runner: podmanRunner, mounts,
+        image: imageTag, dir, command, timeoutMs: checkTimeoutMs(), signal, runner: podmanRunner, mounts,
+        ...(meta?.envFile ? { envFile: meta.envFile } : {}),
         labels: {
           "graphview.project": shortHash, "graphview.server": opts.serverId ?? "graphview",
           ...(meta?.graph ? { "graphview.graph": meta.graph } : {}),
@@ -3140,18 +3155,27 @@ export function createRunEngine(opts: RunEngineOptions): {
     return `Check command failed (${command}, exit ${result.code}${cls === "environment" ? ", environment" : ""}):\n${result.out}`;
   }
 
-  /** Rerun a failed check once in a fresh ephemeral container (same image, same workspace), so a
-   *  flaky failure does not spend an attempt. Null when the node is not container-isolated. */
+  /** Rerun a failed check once in a fresh ephemeral container, but configured exactly like the
+   *  lane that ran it (same image from its Dockerfile, env file, mounts and workspace), so a
+   *  pass means flaky and not "different environment". Null when the node is not container-isolated. */
   async function rerunCheckFresh(name: string, nodeId: string, command: string, signal?: AbortSignal): Promise<MilestoneCheckResult | null> {
     if (signal?.aborted) return null;
     const rec = (await readRun(name))?.nodes[nodeId];
     if (!rec || rec.isolation !== "container" || !rec.lane || !rec.workspaceDir) return null;
+    const graph = await readGraph(name);
+    if (!graph) return null;
     const dir = rec.workspaceDir;
     let linked: string[] = [];
     try {
+      const config = await laneContainerConfig(dir, graph, rec.lane);
+      if (!config.ok) return { ok: false, out: config.error, code: 125, killed: false, groupAlive: false, containerUnavailable: config.error };
       const seeded = await seedCheckDeps(dir);
       linked = seeded.linked;
-      return await runCheckInContainer(command, dir, signal, { graph: name, node: nodeId }, seeded.mounts);
+      return await runCheckInContainer(command, dir, signal,
+        { graph: name, node: nodeId, image: config.image, ...(config.envFile ? { envFile: config.envFile } : {}) },
+        [...config.mounts, ...seeded.mounts]);
+    } catch {
+      return null;
     } finally {
       if (linked.length) await unlinkDeps(dir).catch(() => undefined);
     }

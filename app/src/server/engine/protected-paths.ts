@@ -42,18 +42,20 @@ export function parseProtectedPathsConfig(raw: unknown): ProtectedPathsConfig {
   return out;
 }
 
-const compile = (glob: string) => {
-  // nocase always: on a case-insensitive filesystem (macOS default, Windows) `.GRAPH/hooks.json` IS
-  // `.graph/hooks.json`, and git reports the on-disk spelling. Platform detection is unreliable
-  // (case-insensitive mounts exist on Linux, case-sensitive APFS volumes on macOS), and on a
-  // case-sensitive one the extra match only over-holds, which the user can Allow; a miss is a bypass.
-  try { return picomatch(glob, { dot: true, nocase: true }); } catch { return null; } // a bad project glob must not break a run
+const compile = (glob: string, nocase: boolean) => {
+  // Protect matches case-insensitively: on a case-insensitive filesystem (macOS default, Windows)
+  // `.GRAPH/hooks.json` IS `.graph/hooks.json`, and git reports the on-disk spelling. Platform
+  // detection is unreliable (case-insensitive mounts exist on Linux, case-sensitive APFS volumes on
+  // macOS), and on a case-sensitive one the extra match only over-holds, which the user can Allow;
+  // a miss is a bypass. Exclude stays case-sensitive: there, a case variant is a different path,
+  // so widening it would suppress a hold in the unsafe direction.
+  try { return picomatch(glob, { dot: true, nocase }); } catch { return null; } // a bad project glob must not break a run
 };
 
 /** A path predicate over the defaults plus the project config. Paths are repo-relative, `/`-separated. */
 export function protectedMatcher(config: ProtectedPathsConfig = { paths: [], exclude: [] }): (path: string) => boolean {
-  const protect = [...DEFAULT_PROTECTED_PATHS, ...config.paths].map(compile).filter((m): m is picomatch.Matcher => m !== null);
-  const allow = config.exclude.map(compile).filter((m): m is picomatch.Matcher => m !== null);
+  const protect = [...DEFAULT_PROTECTED_PATHS, ...config.paths].map((g) => compile(g, true)).filter((m): m is picomatch.Matcher => m !== null);
+  const allow = config.exclude.map((g) => compile(g, false)).filter((m): m is picomatch.Matcher => m !== null);
   return (path) => {
     const p = path.replaceAll("\\", "/").replace(/^\.\//, "");
     return protect.some((m) => m(p)) && !allow.some((m) => m(p));

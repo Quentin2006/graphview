@@ -218,6 +218,12 @@ it("holds a milestone resolver's protected change before it commits the resoluti
   // Parked before commitResolverTree: nothing was committed or published to the graph branch.
   expect(() => fixture.git(["cat-file", "-e", "gv/delivery/main:.graph/hooks.json"])).toThrow();
   expect((await fixture.view())?.graphPr?.state).not.toBe("merged");
+  // Allow must wake the parked resolver: decideHeld signals the same gate key the hold parked on.
+  expect(await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true)).toBe(true);
+  await until("allowed resolver publishes its protected resolution", () => {
+    try { return fixture.git(["show", "gv/delivery/main:.graph/hooks.json"]) === "{\"events\":{}}"; }
+    catch { return false; }
+  }, 10_000);
 }, 30_000);
 
 it("drops the resolver worktree when a retry lands during its parking merge", async () => {

@@ -2663,14 +2663,14 @@ export function createRunEngine(opts: RunEngineOptions): {
   const diffPaths = (out: string): string[] => out.split("\0").filter(Boolean);
 
   /**
-   * The commit a node's lane changes are measured from: the attempt's start checkpoint when there is
-   * one (container lanes, taken after inputs were merged), else the merge-base with the graph branch
-   * (only this node's unpublished work), else the graph start / base commit. Null when unknown: then
-   * only the worktree status is inspected.
+   * The commit a node's lane changes are measured from: the merge-base with the graph branch (only
+   * this node's unpublished work), else the graph start / base commit. Never the per-attempt start
+   * checkpoint: it snapshots the tree at attempt start, so a protected leftover from an earlier
+   * attempt (uncommitted or committed) would be inside the baseline and skipped, yet still committed
+   * and published by this attempt. Null when unknown: then only the worktree status is inspected.
    */
   async function protectedBase(name: string, rec: NodeRunRec): Promise<string | null> {
     const dir = rec.workspaceDir ?? projectDir;
-    if (rec.checkpointStartSha && await tip(rec.checkpointStartSha, dir)) return rec.checkpointStartSha;
     const branch = headRef(graphBranchOf(name));
     if (await tip(branch, dir)) {
       const mb = await gitRunner(["merge-base", "HEAD", branch], dir, undefined, { lane: true });
@@ -2720,15 +2720,18 @@ export function createRunEngine(opts: RunEngineOptions): {
     // shortcut: a broken lane git skips the hold; upgrade if lane git errors become common
     if (!status.ok) return null;
     const paths = new Set(statusPaths(status.stdout));
+    let rangeError: string | null = null;
     if (base) {
       const ranged = await gitRunner(["diff", "--name-only", "-z", "--no-renames", base], dir, undefined, { lane: true });
-      // A git that cannot diff from the base must not silently fall back to the status-only blind spot.
-      if (!ranged.ok) return null;
-      for (const p of diffPaths(ranged.stdout)) paths.add(p);
+      if (ranged.ok) for (const p of diffPaths(ranged.stdout)) paths.add(p);
+      // Fail closed: a git that cannot diff from the base must not silently fall back to the
+      // status-only blind spot. Keep the status hits and hold even when there are none, with the error.
+      else rangeError = ranged.stderr.trim() || `git diff exited ${ranged.code}`;
     }
     const files = protectedHits([...paths], await loadProtectedPaths(projectDir));
-    if (!files.length) return null;
-    return { files, diff: await protectedDiff(dir, files, base) };
+    if (!files.length && !rangeError) return null;
+    const diff = await protectedDiff(dir, files, base);
+    return { files, diff: rangeError ? `Could not inspect changes since ${base}: ${rangeError}\n\n${diff}` : diff };
   }
 
   /** Always publish HEAD, including commits the agent made before submitting a clean tree. `force`

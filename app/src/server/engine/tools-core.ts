@@ -307,10 +307,10 @@ export class NodeToolService {
     // submission for explicit approval, with the diff of just those files, before anything is
     // committed or published. Inspected from `base` (committed + uncommitted), so committing the
     // change first does not dodge it. The gate belongs to this durable tool task, like the merge gate.
-    const holdProtected = async (dir: string, base: string | null, scope = ""): Promise<ToolResult | null> => {
+    // A stored decision is honored even when the tree now looks clean (a replay after Deny).
+    const holdProtected = async (dir: string, base: string | null): Promise<ToolResult | null> => {
       const taskId = Number(api.taskId);
-      const key = `held-protected.${taskId}${scope}`;
-      // A stored decision is honored even when the tree now looks clean (a replay after Deny).
+      const key = `held-protected.${taskId}`;
       const decision = await api.readSignal(GateDecision, key, context);
       if (decision !== undefined && (decision.kind !== "value" || !decision.value.allow)) {
         const why = "The user rejected changes to protected files. Nothing was committed.";
@@ -324,11 +324,11 @@ export class NodeToolService {
       await api.commit(async (tx) => {
         const doc = await runDoc(tx, name);
         pushHeld(doc, {
-          id: `held-protected-${taskId}${scope}`, node: where.node, conversationId: Number(api.conversationId), taskId,
+          id: `held-protected-${taskId}`, node: where.node, conversationId: Number(api.conversationId), taskId,
           text: detail, reason: "protected paths",
         });
       }, context);
-      this.host.fireHeld(name, where.node, `held-protected-${taskId}${scope}`, detail, taskId);
+      this.host.fireHeld(name, where.node, `held-protected-${taskId}`, detail, taskId);
       return park([GateDecision.key(key)]);
     };
     // Container nodes have no command gate and no graph lock; checks run inside the lane container.
@@ -473,7 +473,7 @@ export class NodeToolService {
         }
         // The resolver commits with `add -A`, so its pending merge and any committed worktree
         // change must pass the same protected-path hold as an ordinary submission.
-        const heldProtected = await holdProtected(dir, await protectedBase(name, rec), ".resolver");
+        const heldProtected = await holdProtected(dir, await protectedBase(name, rec));
         if (heldProtected) return heldProtected;
         const committed = await commitResolverTree(dir, `Resolve milestone merge ${state.head} into ${state.target}\n\n${String(args.summary)}`);
         if (!committed.ok) return text(`${committed.error}\nResolve the merge in ${dir} and submit again.`, true);
@@ -679,15 +679,17 @@ export class NodeToolService {
       }
       const files = validated.files;
 
-      const heldProtected = await holdProtected(rec.workspaceDir ?? projectDir, await protectedBase(name, rec));
-      if (heldProtected) return heldProtected;
-
       if (node.output.check) {
         // An aborted conversation kills the check child; the await below keeps the lock until it exits.
         const check = await execForNode(name, where.node, node.output.check, checkTimeoutMs(), context.abortSignal);
         const failure = checkFailure(node.output.check, check);
         if (failure) return failCheck(failure, check.groupAlive);
       }
+
+      // After the check, not before: the check runs in this same lane worktree and its writes are
+      // committed by afterNodeAccepted's `add -A`, so inspecting earlier would miss them.
+      const heldProtected = await holdProtected(rec.workspaceDir ?? projectDir, await protectedBase(name, rec));
+      if (heldProtected) return heldProtected;
 
       // Test-only: die after the check but before the durable completion commit.
       if (testMode() && process.env.GV_TEST_CRASH_AT === "before-done" && process.env.GV_TEST_CRASH_NODE === where.node) {

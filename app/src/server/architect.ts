@@ -9,10 +9,12 @@ import { runSettings } from "./engine/settings.ts";
 import { validateGraph } from "../shared/validate.ts";
 import { diffGraph, diffSummaryLines } from "../shared/graphdiff.ts";
 import { checkSkillInput, findSkillMentions, SKILL_NAME_RE } from "../shared/skills.ts";
+import { checkKnowledgeInput } from "../shared/knowledge.ts";
 import { classify } from "./engine/run.ts";
 import type { LibraryEntry, LibraryKind, LibraryOrigin } from "../shared/library.ts";
 import { librarySecretProblem, type LibraryStore } from "./library.ts";
 import { SkillStore } from "./skills.ts";
+import type { KnowledgeStore } from "./knowledge.ts";
 import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
 import type { ChatImage, Engine, ProposeResult } from "./engine/engine.ts";
 import { extensionOf, loadAsBase64, readUpload, writeBinaryAtomic } from "./uploads.ts";
@@ -63,6 +65,9 @@ const graphJsonPath = (projectDir: string, name: string) => join(graphDir(projec
 const stateGraphDir = (projectDir: string, name: string) => join(projectDataDir(projectDir), "graphs", name);
 const metaPath = (projectDir: string, name: string) => join(stateGraphDir(projectDir, name), "architect.json");
 const proposalPath = (projectDir: string, name: string) => join(stateGraphDir(projectDir, name), "proposal.json");
+const proposalHistoryPath = (projectDir: string, name: string) => join(stateGraphDir(projectDir, name), "proposal-history.json");
+/** Past proposals kept per graph (including applied/discarded ones); oldest dropped past the cap. */
+export const MAX_PROPOSAL_HISTORY = 50;
 // Child Architects live one level below the parent graph's state dir: listArchitectNames never sees them as graphs.
 const childStateDir = (projectDir: string, name: string, nodeId: string) => join(stateGraphDir(projectDir, name), "subgraphs", nodeId);
 const childMetaPath = (projectDir: string, name: string, nodeId: string) => join(childStateDir(projectDir, name, nodeId), "architect.json");
@@ -82,6 +87,19 @@ export async function readProposalChecked(projectDir: string, name: string): Pro
   } catch (e) {
     return { proposal: null, error: (e as Error).message };
   }
+}
+
+/** Every proposal the Architect stored for this graph, oldest first; survives apply/discard and reloads.
+ *  Stored as `{ history: [...] }` because readJson only accepts JSON objects. */
+export async function readProposalHistory(projectDir: string, name: string): Promise<Proposal[]> {
+  const raw = await readJson<{ history?: unknown }>(proposalHistoryPath(projectDir, name)).catch(() => null);
+  return Array.isArray(raw?.history) ? raw.history.filter((p) => isObj(p) && isObj((p as unknown as Proposal).graph)) as Proposal[] : [];
+}
+
+async function appendProposalHistory(projectDir: string, name: string, proposal: Proposal): Promise<void> {
+  const history = [...(await readProposalHistory(projectDir, name)), proposal].slice(-MAX_PROPOSAL_HISTORY);
+  await mkdir(stateGraphDir(projectDir, name), { recursive: true, mode: 0o700 });
+  await writeAtomic(proposalHistoryPath(projectDir, name), JSON.stringify({ history }, null, 2) + "\n");
 }
 
 export async function writeArchitect(projectDir: string, name: string, meta: ArchitectMeta): Promise<void> {
@@ -183,7 +201,7 @@ export async function listArchitects(projectDir: string): Promise<Array<[string,
 
 /** The Architect-side state files of one graph (meta, proposal), for cache invalidation. */
 export function architectStatePaths(projectDir: string, name: string): string[] {
-  return [metaPath(projectDir, name), proposalPath(projectDir, name)];
+  return [metaPath(projectDir, name), proposalPath(projectDir, name), proposalHistoryPath(projectDir, name)];
 }
 
 // ---- diff -----------------------------------------------------------------
@@ -300,6 +318,8 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
       const diff = diffGraphs(current, graph);
       const proposal: Proposal = { graph, diff, createdAt: new Date().toISOString(), base };
       await writeAtomic(proposalPath(projectDir, name), JSON.stringify(proposal, null, 2) + "\n");
+      // History is best-effort beside the pending proposal: a failed append must not lose the proposal.
+      await appendProposalHistory(projectDir, name, proposal).catch((e) => log(`proposal history for "${name}" could not be updated: ${(e as Error).message}`));
       log(`proposal stored for "${name}" v${graph.version}: ${graph.nodes.length} nodes`);
       // Proposal stored (design _11 seam 6): fire-and-forget needs-you; the proposal file is
       // the durable record, so a lost push is recovered by opening the app (no ledger/sweep).
@@ -622,6 +642,25 @@ export function createProposeSkillHandler(projectDir: string, store: SkillStore)
       return { ok: false, text: `The skill was rejected: ${(e as Error).message}` };
     }
     return { ok: true, text: 'skill proposal shown to the user; it is saved only if they approve' };
+  };
+}
+
+// ---- propose_knowledge (pending proposal, user approval) -----------------
+
+/** Architect callback for propose_knowledge: validate and queue a pending proposal, never save the entry. */
+export function createProposeKnowledgeHandler(projectDir: string, store: KnowledgeStore) {
+  return async (conversationId: number, raw: unknown): Promise<ProposeResult> => {
+    const found = (await listArchitects(projectDir)).find(([, m]) => m.conversationId === conversationId);
+    if (!found) return { ok: false, text: `No graph folder owns conversation ${conversationId}; the knowledge proposal was not stored.` };
+    const [graph] = found;
+    const checked = checkKnowledgeInput(raw);
+    if (!checked.ok) return { ok: false, text: `The knowledge entry was rejected. Fix every error and call propose_knowledge again:\n- ${checked.errors.join("\n- ")}` };
+    try {
+      await store.propose(projectDir, graph, checked.value);
+    } catch (e) {
+      return { ok: false, text: `The knowledge entry was rejected: ${(e as Error).message}` };
+    }
+    return { ok: true, text: "knowledge proposal shown to the user; it is saved only if they approve" };
   };
 }
 

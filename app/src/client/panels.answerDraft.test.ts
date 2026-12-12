@@ -23,7 +23,8 @@ const noop = () => {};
 
 const runFromHere = vi.fn(async () => ({}));
 const answer = vi.fn(async () => ({}));
-const client = { runFromHere, answer } as unknown as ProjectApi;
+const architectMessage = vi.fn(async () => ({}));
+const client = { runFromHere, answer, architectMessage } as unknown as ProjectApi;
 
 let root: Root | null = null;
 let container: HTMLElement | null = null;
@@ -53,6 +54,7 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", async () => ({ ok: true, status: 200, statusText: "OK", json: async () => [] }));
   runFromHere.mockClear();
   answer.mockClear();
+  architectMessage.mockClear();
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -84,5 +86,33 @@ describe("NodePanel answer draft", () => {
     await click(container!.querySelector('button[aria-label="Send"]')!);
     expect(answer).toHaveBeenCalledWith("graph", "ask", 7, "final answer");
     expect(textarea().value).toBe("");
+  });
+
+  it("shows consequences and recommendation, and delegates through Architect plus answer endpoints", async () => {
+    await act(async () => {
+      root!.render(createElement(NodePanel, {
+        client, graph, node, status: "failed", live: null,
+        inbox: [{ ...question, options: [{ id: "keep", label: "Keep plan", consequence: "Fastest", recommended: true }] }], onAction: noop, onBack: noop,
+      }));
+    });
+    expect(container!.textContent).toContain("Architect recommends");
+    expect(container!.textContent).toContain("Fastest");
+    await click(button("Let the Architect handle it")!);
+    expect(architectMessage).toHaveBeenCalledWith("graph", expect.stringContaining("Which one?"), undefined, ["ask"]);
+    expect(answer).toHaveBeenCalledWith("graph", "ask", 7, expect.stringContaining("Use your best judgment"));
+  });
+
+  it("sends a reasoned change request to Architect and resumes the waiting node with that reason", async () => {
+    await act(async () => {
+      root!.render(createElement(NodePanel, {
+        client, graph, node, status: "failed", live: null,
+        inbox: [{ ...question, options: ["keep", "revise"] }], onAction: noop, onBack: noop,
+      }));
+    });
+    const reason = container!.querySelector<HTMLTextAreaElement>('[placeholder="What should change, and why?"]')!;
+    await type(reason, "Keep the interface accessible");
+    await click(button("Send feedback")!);
+    expect(architectMessage).toHaveBeenCalledWith("graph", expect.stringContaining("Keep the interface accessible"), undefined, ["ask"]);
+    expect(answer).toHaveBeenCalledWith("graph", "ask", 7, expect.stringContaining("Keep the interface accessible"));
   });
 });

@@ -149,6 +149,16 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 /* pick-one user question: one quiet button per option, plus the free-form composer below */
 .panel .card .pick-options { display: flex; flex-wrap: wrap; gap: 8px; }
 .panel .card .pick-options button { max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+.panel .card .pick-options .decision-option { display: flex; flex-direction: column; gap: 4px; }
+.panel .card .pick-options .decision-option.recommended { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.panel .card .pick-options .recommend-tag { margin-left: 8px; color: var(--accent); font-size: 10px; }
+.panel .card .pick-options .decision-option small { color: var(--muted); font-weight: 400; }
+.panel .decision-actions { display: grid; gap: 10px; margin-top: 12px; }
+.panel .decision-actions > button { justify-self: start; }
+.panel .request-changes { display: grid; gap: 6px; }
+.panel .request-changes label { color: var(--muted); font-size: 12px; }
+.panel .request-changes textarea { width: 100%; resize: vertical; padding: 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font: inherit; }
+.panel .request-changes button { justify-self: end; }
 
 /* --- Dock + composer: one large rounded card ---------------------------- */
 .panel .dock { flex: none; min-width: 0; padding: 8px 16px 16px; background: var(--bg); }

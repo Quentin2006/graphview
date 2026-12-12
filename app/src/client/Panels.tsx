@@ -1156,6 +1156,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   const answerDraftKey = draftKey("answer", draftGk, node.id);
   const steerDraftKey = draftKey("steer", draftGk, node.id);
   const [answer, setAnswer] = useState(() => lsDraftText(answerDraftKey));
+  const [changeReason, setChangeReason] = useState("");
   usePersistDraftText(answerDraftKey, answer); // cleared by the empty text on a successful answer
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -1386,15 +1387,37 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     const sendAnswer = (value: string) => {
       if (value.trim()) void act(async () => { await client.answer(graph.name, question.node, question.taskId!, value.trim()); setAnswer(""); });
     };
+    const delegateToArchitect = () => void act(async () => {
+      const context = `A node is waiting for a decision. Question: ${question.text}\nOptions: ${questionOpts.map((o) => `${o.id}: ${o.label}${o.consequence ? ` — ${o.consequence}` : ""}`).join("; ") || "free-form answer"}. Please choose the best option and explain your reasoning.`;
+      await client.architectMessage(graph.name, context, undefined, [question.node]);
+      await client.answer(graph.name, question.node, question.taskId!, "Use your best judgment and proceed with the option that best serves the graph goal.");
+      setAnswer("");
+    });
+    const requestChanges = () => void act(async () => {
+      const reason = changeReason.trim();
+      if (!reason) return;
+      await client.architectMessage(graph.name, `The user requests changes to this decision. Question: ${question.text}\nRequested changes and reason: ${reason}`, undefined, [question.node]);
+      await client.answer(graph.name, question.node, question.taskId!, `Please revise your proposal based on this user feedback: ${reason}`);
+      setChangeReason("");
+      setAnswer("");
+    });
     composer = <>
       <div className="card attn">
         <div className="chead"><I.Alert /><h4>{questionOpts.length ? "Pick one" : "Question"}</h4>
           {questionOpts.length > 0 && <span className="cmeta">{questionOpts.length} options</span>}</div>
         <div className="cbody"><Markdown text={question.text} /></div>
         {questionOpts.length > 0 && <div className="pick-options">
-          {questionOpts.map((o, i) => <button key={`${o.id}-${i}`} className="sm" disabled={busy}
-            onClick={() => sendAnswer(o.id)}>{o.label}</button>)}
+          {questionOpts.map((o, i) => <button key={`${o.id}-${i}`} className={`sm decision-option${o.recommended ? " recommended" : ""}`} disabled={busy}
+            onClick={() => sendAnswer(o.id)}><span>{o.label}{o.recommended && <b className="recommend-tag">Architect recommends</b>}</span>{o.consequence && <small>{o.consequence}</small>}</button>)}
         </div>}
+        <div className="decision-actions">
+          <button className="sm" disabled={busy} onClick={delegateToArchitect}>Let the Architect handle it</button>
+          <div className="request-changes">
+            <label htmlFor={`decision-change-${question.id}`}>Request changes with a reason</label>
+            <textarea id={`decision-change-${question.id}`} value={changeReason} onChange={(e) => setChangeReason(e.target.value)} placeholder="What should change, and why?" rows={2} />
+            <button className="sm" disabled={busy || !changeReason.trim()} onClick={requestChanges}>Send feedback</button>
+          </div>
+        </div>
       </div>
       {!question.options?.length && <Composer value={answer} onChange={setAnswer} onSend={() => sendAnswer(answer)} canSend={!busy && !!answer.trim()} ariaLabel="Answer to node question" placeholder="Your answer…" />}
     </>;

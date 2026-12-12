@@ -296,16 +296,16 @@ setTimeout(() => process.exit(0), 30000);
 
   it("typed ask_user options park structured, reject bad definitions and free-text answers", async () => {
     // First call: invalid option id ("Bad ID") must error back without parking a question.
-    // Second call: valid typed options park with {id,label} on the inbox item; only an exact id answer resumes.
+    // Second call: valid typed options park with metadata on the inbox item; only an exact id answer resumes.
     await setup({
       name: "g", goal: "typed options", version: 1,
-      nodes: [agent("a", 'ASKJ {"question":"bad","options":[{"id":"Bad ID","label":"Nope"}]}; ASKJ {"question":"pick one?","options":[{"id":"yes","label":"Yes please"},{"id":"no","label":"No thanks"}]}; WRITE a.txt|ok; SUBMIT', ["a.txt"])],
+      nodes: [agent("a", 'ASKJ {"question":"bad","options":[{"id":"Bad ID","label":"Nope"}]}; ASKJ {"question":"pick one?","options":[{"id":"yes","label":"Yes please","consequence":"Keeps the current direction","recommended":true},{"id":"no","label":"No thanks","consequence":"Restarts the approach"}]}; WRITE a.txt|ok; SUBMIT', ["a.txt"])],
       edges: [],
     });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const item = await until("typed pick question", async () => (await view("g"))?.inbox.find((i) => i.node === "a" && i.kind === "question" && !i.resolved));
     expect(item.text).toBe("pick one?"); // the invalid first call parked nothing
-    expect((item as any).options).toEqual([{ id: "yes", label: "Yes please" }, { id: "no", label: "No thanks" }]);
+    expect((item as any).options).toEqual([{ id: "yes", label: "Yes please", consequence: "Keeps the current direction", recommended: true }, { id: "no", label: "No thanks", consequence: "Restarts the approach" }]);
     expect((await view("g"))!.inbox.filter((i) => i.kind === "question")).toHaveLength(1);
     expect(await engine!.run.answerQuestion("g", "a", item.taskId!, "maybe")).toBe(false); // free text rejected
     expect(await engine!.run.answerQuestion("g", "a", item.taskId!, "")).toBe(false); // empty rejected

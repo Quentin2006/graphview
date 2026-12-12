@@ -117,6 +117,10 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 
 Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones = flag. Engine paints `route` labels on condition edges and branch twigs on fork edges.
 
+### Handoffs
+
+A node receives one handoff per DONE upstream node: the edge that delivered the work (`route` and `label` when set), the condition's `route reason` when the source chose a route, the upstream node's summary and its recorded output files. Skipped upstream nodes are named separately. Every node writes its summary in a fixed shape so the next node can act on it without reading the upstream conversation: `## Done`, `## Decisions`, `## Files`, `## Next`, `## Open`.
+
 ---
 
 ## 3. Edges and Loops

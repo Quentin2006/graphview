@@ -43,7 +43,11 @@ export function parseProtectedPathsConfig(raw: unknown): ProtectedPathsConfig {
 }
 
 const compile = (glob: string) => {
-  try { return picomatch(glob, { dot: true }); } catch { return null; } // a bad project glob must not break a run
+  // nocase always: on a case-insensitive filesystem (macOS default, Windows) `.GRAPH/hooks.json` IS
+  // `.graph/hooks.json`, and git reports the on-disk spelling. Platform detection is unreliable
+  // (case-insensitive mounts exist on Linux, case-sensitive APFS volumes on macOS), and on a
+  // case-sensitive one the extra match only over-holds, which the user can Allow; a miss is a bypass.
+  try { return picomatch(glob, { dot: true, nocase: true }); } catch { return null; } // a bad project glob must not break a run
 };
 
 /** A path predicate over the defaults plus the project config. Paths are repo-relative, `/`-separated. */

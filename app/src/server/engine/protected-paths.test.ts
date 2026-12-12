@@ -25,6 +25,12 @@ describe("protected paths", () => {
       .toEqual(["deploy/key.pem", ".graph/hooks.json"]);
   });
 
+  it("matches case-insensitively, so a case variant cannot alias a protected path on a case-folding filesystem", () => {
+    const match = protectedMatcher();
+    for (const path of [".GRAPH/hooks.json", ".Graph/Hooks.JSON", "DOCKERFILE", ".Env.local", ".GITHUB/workflows/ci.yml"])
+      expect(match(path), path).toBe(true);
+  });
+
   it("ignores a malformed config instead of dropping the defaults", () => {
     expect(parseProtectedPathsConfig(null)).toEqual({ paths: [], exclude: [] });
     expect(parseProtectedPathsConfig({ paths: ["ok", 3, " "], exclude: "nope" })).toEqual({ paths: ["ok"], exclude: [] });

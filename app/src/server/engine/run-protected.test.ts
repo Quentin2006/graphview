@@ -43,7 +43,7 @@ const hostNode = (id: string, directive: string): GraphNode => ({
   output: { files: [], summary: true }, isolation: "host",
 });
 
-async function setup(graph: Graph): Promise<void> {
+async function setup(graph: Graph, extra: { podmanRunner?: Parameters<typeof createEngine>[0]["podmanRunner"] } = {}): Promise<void> {
   dataDir = mkdtempSync(join(tmpdir(), "gv-protected-data-"));
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GV_TEST_HOST_ISOLATION = "0";
@@ -61,7 +61,7 @@ async function setup(graph: Graph): Promise<void> {
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: "faux/faux-1" }, null, 2));
   setIsolationSettingsProvider(() => ({ prBackend: "local" }));
   const { models } = nodeModels();
-  engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  engine = await createEngine({ projectDir: dir, models, ...(extra.podmanRunner ? { podmanRunner: extra.podmanRunner } : {}), onPropose: async () => ({ ok: true, text: "stub" }) });
   app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
   await testFakePodman();
 }
@@ -118,6 +118,48 @@ describe("protected-path hold", () => {
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
     expect(done.inbox.filter((i) => i.kind === "held")).toEqual([]);
+  }, 90_000);
+
+  it("holds a protected change the node committed itself before submitting a clean tree", async () => {
+    // Container nodes run bash without the host command gate, and the fake runtime below really
+    // executes it, so this node can `git commit` the protected file and then submit a clean tree.
+    const fake = testFakePodman();
+    const podmanRunner = async (args: string[], o?: any) => {
+      if (args[0] === "exec") {
+        let i = 1;
+        while (args[i] === "-w") i += 2;
+        const cwd = args[i - 1] ?? dir;
+        const cmd = args.slice(i + 1);
+        try {
+          return { ok: true, code: 0, stdout: execFileSync(cmd[0]!, cmd.slice(1), { cwd, encoding: "utf8", env: process.env }), stderr: "" };
+        } catch (e: any) {
+          return { ok: false, code: e.status ?? 1, stdout: e.stdout ?? "", stderr: e.stderr ?? String(e) };
+        }
+      }
+      return fake.runner(args, o);
+    };
+    await setup(graph([{ ...hostNode("a", "BASH mkdir -p .graph && echo > .graph/hooks.json && git add .graph/hooks.json && git -c user.name=T -c user.email=t@e commit -qm node-commit; SUBMIT"), isolation: "container" as const }]), { podmanRunner });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const item = await until("committed protected hold", async () =>
+      (await view("g"))?.inbox.find((i) => i.node === "a" && i.kind === "held" && !i.resolved));
+    expect(item.reason).toBe("protected paths");
+    expect(item.text).toContain(".graph/hooks.json");
+    expect(item.text).toContain("diff --git"); // the diff from the base, not the (clean) worktree
+    expect(await engine!.run.decideHeld("g", "a", item.taskId!, false)).toBe(true);
+    const held = await waitDone("g");
+    expect(held.nodes.a.status).toBe("held");
+    expect(hasFile("gv/g/main", ".graph/hooks.json")).toBe(false); // a Deny publishes nothing, committed or not
+  }, 90_000);
+
+  it("holds a differently-cased variant of a protected path", async () => {
+    await setup(graph([hostNode("a", "WRITE .GRAPH/hooks.json|{\"events\":{}}; SUBMIT")]));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const item = await until("case-variant hold", async () =>
+      (await view("g"))?.inbox.find((i) => i.node === "a" && i.kind === "held" && !i.resolved));
+    expect(item.reason).toBe("protected paths");
+    expect(item.text).toContain(".GRAPH/hooks.json");
+    expect(await engine!.run.decideHeld("g", "a", item.taskId!, false)).toBe(true);
+    expect((await waitDone("g")).nodes.a.status).toBe("held");
   }, 90_000);
 
   it("protects a project-configured path in addition to the defaults", async () => {

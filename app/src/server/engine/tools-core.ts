@@ -129,8 +129,11 @@ export interface NodeToolHost {
   runMilestoneCheckOnHost(command: string, head: string, signal?: AbortSignal): Promise<MilestoneCheckResult>;
   checkFailure(command: string, result: CheckResult): string | null;
   afterNodeAccepted(name: string, nodeId: string, summary: string): Promise<AcceptedResult>;
-  /** Changed paths in a node workspace that match the project's protected list, with a diff of just those files. */
-  protectedChanges(workspaceDir: string): Promise<{ files: string[]; diff: string } | null>;
+  /** Changed paths in a node workspace that match the project's protected list, with a diff of just those files.
+   *  `base` (a commit) widens the inspection from the uncommitted worktree to the whole diff since it. */
+  protectedChanges(workspaceDir: string, base?: string | null): Promise<{ files: string[]; diff: string } | null>;
+  /** The commit a node's lane changes are measured from (see the engine's protectedBase); null when unknown. */
+  protectedBase(name: string, rec: NodeRunRec): Promise<string | null>;
   validateOutputs(root: string, node: GraphNode): Promise<{ ok: true; files: string[] } | { ok: false; why: string }>;
   mergeGraphHead(name: string, head: string): Promise<{ ok: true } | { ok: false; error: string; conflicted?: string[] }>;
   milestoneRefs(name: string, doc: RunDocState, signal?: AbortSignal): Promise<MilestoneRefs | { ok: false; error: string }>;
@@ -253,7 +256,7 @@ export class NodeToolService {
       commitResolverTree, completeMilestone, contains, execForNode, fetchRemoteBase, fireLifecycleHook,
       graphBranchOf, graphPrInfo, headRef, isolationSettings, joinHeads, legacyHostTests,
       lockFor, markDone, mergeGraphHead, milestoneRefs, movedBase, nap, materializationFor,
-      nodeIsolation, normalizeNodeUsage, plain, pushHeld, pushInbox, raiseNode,
+      nodeIsolation, normalizeNodeUsage, plain, protectedBase, protectedChanges, pushHeld, pushInbox, raiseNode,
       recUsageView, recordCheckFailure, recordFailure, recordHostReviewAllow, requestedNodeAborts, resolverStatus,
       reuseConversation,
       runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, runShell, seedCheckDeps, serialize,
@@ -300,6 +303,34 @@ export class NodeToolService {
     };
 
     const isolation = rec.isolation ?? nodeIsolation(node);
+    // Protected paths (hooks, container config, CI, env) are trusted project code: hold the
+    // submission for explicit approval, with the diff of just those files, before anything is
+    // committed or published. Inspected from `base` (committed + uncommitted), so committing the
+    // change first does not dodge it. The gate belongs to this durable tool task, like the merge gate.
+    const holdProtected = async (dir: string, base: string | null, scope = ""): Promise<ToolResult | null> => {
+      const taskId = Number(api.taskId);
+      const key = `held-protected.${taskId}${scope}`;
+      // A stored decision is honored even when the tree now looks clean (a replay after Deny).
+      const decision = await api.readSignal(GateDecision, key, context);
+      if (decision !== undefined && (decision.kind !== "value" || !decision.value.allow)) {
+        const why = "The user rejected changes to protected files. Nothing was committed.";
+        await raiseNode(name, where.node, "changes-requested", why, rec.seq);
+        return text(why, true);
+      }
+      if (decision !== undefined) return null; // the user allowed this submission
+      const changes = await protectedChanges(dir, base);
+      if (!changes) return null;
+      const detail = `Changes to protected files need approval before they are committed:\n\n${changes.files.map((f) => `- ${f}`).join("\n")}\n\n${changes.diff}`;
+      await api.commit(async (tx) => {
+        const doc = await runDoc(tx, name);
+        pushHeld(doc, {
+          id: `held-protected-${taskId}${scope}`, node: where.node, conversationId: Number(api.conversationId), taskId,
+          text: detail, reason: "protected paths",
+        });
+      }, context);
+      this.host.fireHeld(name, where.node, `held-protected-${taskId}${scope}`, detail, taskId);
+      return park([GateDecision.key(key)]);
+    };
     // Container nodes have no command gate and no graph lock; checks run inside the lane container.
     // Milestone checks run in an ephemeral container, but fall back to the host only through this
     // same gate (below), so they always take it.
@@ -440,6 +471,10 @@ export class NodeToolService {
           await wakeRun(name);
           return text(`${staleNote} Graphview restarts this milestone against the current tips. Stop here.`);
         }
+        // The resolver commits with `add -A`, so its pending merge and any committed worktree
+        // change must pass the same protected-path hold as an ordinary submission.
+        const heldProtected = await holdProtected(dir, await protectedBase(name, rec), ".resolver");
+        if (heldProtected) return heldProtected;
         const committed = await commitResolverTree(dir, `Resolve milestone merge ${state.head} into ${state.target}\n\n${String(args.summary)}`);
         if (!committed.ok) return text(`${committed.error}\nResolve the merge in ${dir} and submit again.`, true);
         const published = await mergeGraphHead(name, committed.sha);
@@ -644,32 +679,8 @@ export class NodeToolService {
       }
       const files = validated.files;
 
-      // Protected paths (hooks, container config, CI, env) are trusted project code: hold the
-      // submission for explicit approval, with the diff of just those files, before anything is
-      // committed or published. The gate belongs to this durable tool task, like the merge gate.
-      const protectedChanges = await this.host.protectedChanges(rec.workspaceDir ?? projectDir);
-      if (protectedChanges) {
-        const taskId = Number(api.taskId);
-        const key = `held-protected.${taskId}`;
-        const decision = await api.readSignal(GateDecision, key, context);
-        if (decision === undefined) {
-          const detail = `Changes to protected files need approval before they are committed:\n\n${protectedChanges.files.map((f) => `- ${f}`).join("\n")}\n\n${protectedChanges.diff}`;
-          await api.commit(async (tx) => {
-            const doc = await runDoc(tx, name);
-            pushHeld(doc, {
-              id: `held-protected-${taskId}`, node: where.node, conversationId: Number(api.conversationId), taskId,
-              text: detail, reason: "protected paths",
-            });
-          }, context);
-          this.host.fireHeld(name, where.node, `held-protected-${taskId}`, detail, taskId);
-          return park([GateDecision.key(key)]);
-        }
-        if (decision.kind !== "value" || !decision.value.allow) {
-          const why = `The user rejected changes to protected files: ${protectedChanges.files.join(", ")}. Nothing was committed.`;
-          await raiseNode(name, where.node, "changes-requested", why, rec.seq);
-          return text(why, true);
-        }
-      }
+      const heldProtected = await holdProtected(rec.workspaceDir ?? projectDir, await protectedBase(name, rec));
+      if (heldProtected) return heldProtected;
 
       if (node.output.check) {
         // An aborted conversation kills the check child; the await below keeps the lock until it exits.

@@ -30,6 +30,7 @@
         "input": { "$ref": "#/$defs/input" },
         "output": { "$ref": "#/$defs/output" },
         "model": { "type": "string" },
+        "race": { "type": "integer", "minimum": 2, "maximum": 5, "description": "Best-of-N: run N independent attempts in fork lanes, discard attempts whose output.check fails, publish only the winner (one pass wins automatically; several passes go to the user). Agent nodes only." },
         "kind": {
           "anyOf": [
             { "enum": ["agent", "condition", "join", "milestone", "subgraph"] },

@@ -25,6 +25,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `output.check` | string \| null | no | Shell command run before `submit_output` accepts result |
 | `kind` | `"agent"\|"condition"\|"join"\|"milestone"\|"subgraph"` | no | Default `"agent"` when omitted |
 | `model` | string | no | Per-node model override; falls back to graph then engine default |
+| `race` | integer 2–5 | no | **Agent only.** Best-of-N: N independent attempts in fork lanes off the first parent; only the winner is published (see §1.1) |
 | `join` | JoinSpec | cond. yes | Required on join nodes |
 | `condition` | ConditionSpec | cond. yes | Required on condition nodes |
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
@@ -52,6 +53,10 @@ Enforcement: `checkMounts` / `mountProblem` and the per-kind checks in `app/src/
 #### Agent node
 
 Runs a full LLM conversation (optional `model`, read-write tools in its lane workspace). Reads `prompt`, `input.files` and upstream summaries, finishes with `submit_output(files, summary)`.
+
+#### Race (`race: N` on an agent node)
+
+Best-of-N ("Race x3"): the engine expands the node into N attempts forked from its first parent (extra parents merge into every attempt lane as usual), each in its own lane with the node's prompt, contract and `output.check`, followed by a synthetic pick-one join. Attempts whose check fails are discarded immediately (no repair loop). Exactly one passing attempt is merged automatically with its own summary; several passing attempts go to the user through the pick-one picker question (options are the surviving attempts, with summaries and diffstats); zero passing attempts fails the node with every attempt's failure listed. Only the winner's lane is merged; all attempt lanes are removed afterwards. Every attempt counts against the parallel cap and the graph token budget like any node, and all attempts are recorded on the node's run record (`race.attempts`, plus `race.picked`). Limits of this first slice: `race` needs at least one incoming edge, is rejected on fork branch roots, on loop targets, where the first parent already starts a fork group, and on nodes with fork edges leaving them.
 
 #### Condition node (= agent)
 

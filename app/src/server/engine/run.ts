@@ -26,7 +26,7 @@ import {
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveNode, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
@@ -454,6 +454,8 @@ export type RunDocState = {
   pendingJoins: string[];
   /** Joins whose group worktrees have already been removed. */
   cleanedJoins: string[];
+  /** Race groups whose attempt lanes have already been removed. */
+  cleanedRaces?: string[];
   /** Lane directories/containers created for this run (optional on old docs). */
   lanes: Record<string, any>;
   /** Engine notes: dirty checkout, container recreates, ... */
@@ -494,7 +496,7 @@ export type RunDocState = {
   providerCooldowns: Record<string, string>;
   /** Canonical push-event ids already claimed for dispatch (event id → ISO), the PR2 dedupe ledger. */
   notifiedKeys?: Record<string, string>;
-  subgraphs?: Record<string, { prefix: string; depth: number; exits: string[]; nodes: string[] }>;
+  subgraphs?: Record<string, { prefix: string; depth: number; exits: string[]; nodes: string[]; race?: boolean }>;
 };
 
 /** A node proposal's candidate, built by the server from a whitelist (never a full GraphNode). */
@@ -801,6 +803,7 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     joins: doc.joins ?? {},
     pendingJoins: doc.pendingJoins ?? [],
     cleanedJoins: doc.cleanedJoins ?? [],
+    cleanedRaces: doc.cleanedRaces ?? [],
     lanes: doc.lanes ?? {},
     notes: doc.notes ?? [],
     graphBranch: doc.graphBranch ?? null,
@@ -1616,6 +1619,21 @@ export function createRunEngine(opts: RunEngineOptions): {
     } catch { return null; }
   }
 
+  /** The race group (attempts + pick-one join) a synthetic node belongs to, if any. */
+  const raceGroupOf = (doc: RunDocState, nodeId: string) => {
+    for (const [id, info] of Object.entries(doc.subgraphs ?? {})) {
+      if (!info.race) continue;
+      const join = info.exits[0]!;
+      const attempts = info.nodes.filter((n) => n !== join);
+      if (nodeId === join || attempts.includes(nodeId)) return { id, attempts, join };
+    }
+    return null;
+  };
+  const isRaceAttempt = (doc: RunDocState, nodeId: string): boolean => {
+    const g = raceGroupOf(doc, nodeId);
+    return !!g && g.attempts.includes(nodeId);
+  };
+
   /** Count check failures independently. The next submission is a continuation of the same attempt. */
   async function recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold = false): Promise<void> {
     const before = (await readRun(name))?.nodes[nodeId];
@@ -1647,7 +1665,16 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.nextNotes = noProgress && !escalate
         ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${why}`
         : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
-      if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raiseHeld(d, nodeId, "check-failed", detail);
+      if (isRaceAttempt(d, nodeId)) {
+        // A race attempt whose check fails is discarded, not repaired: the other
+        // attempts are the retry. Terminal for this attempt; the race join proceeds.
+        closeSegment(r, "failed");
+        r.status = "failed";
+        r.failure = why;
+        r.nextNotes = null;
+        r.finishedAt = new Date().toISOString();
+        resolveFailItems(d, nodeId);
+      } else if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raiseHeld(d, nodeId, "check-failed", detail);
       else if (r.conversationId !== null) {
         // The attempt continues in a new stretch: this one ends at the failed check, not across the wait.
         closeSegment(r, "failed");
@@ -3751,7 +3778,8 @@ export function createRunEngine(opts: RunEngineOptions): {
    * graph lock exactly as in submit_output. Returns false when the check is blocked/held or failed: the resolver
    * conversation then receives the failure text.
    */
-  async function cleanJoinFinish(name: string, node: GraphNode, rec: NodeRunRec, state: JoinState, runTaskId: number, context: Context = ctx): Promise<string | null> {
+  async function cleanJoinFinish(name: string, node: GraphNode, rec: NodeRunRec, state: JoinState, runTaskId: number, context: Context = ctx, summary?: string): Promise<string | null> {
+    const finishSummary = summary ?? joinSummary(state);
     const target = rec.workspaceDir ?? projectDir;
     const validated = await validateOutputs(target, node);
     if (!validated.ok) {
@@ -3785,7 +3813,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (!containerJoin) await lockFor(name).release(runTaskId, withoutAbortSignal(ctx)).catch(() => {});
       }
     }
-    const delivered = await afterNodeAccepted(name, node.id, joinSummary(state));
+    const delivered = await afterNodeAccepted(name, node.id, finishSummary);
     if (!delivered.ok) {
       if ("conflict" in delivered && delivered.conflict) {
         await raiseNode(name, node.id, "conflict", delivered.error, rec.seq);
@@ -3793,11 +3821,11 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
       return delivered.error;
     }
-    const materialization = await materializationFor(name, node.id, { summary: joinSummary(state), files: validated.files, picked: state.picked ?? null });
+    const materialization = await materializationFor(name, node.id, { summary: finishSummary, files: validated.files, picked: state.picked ?? null });
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       d.joins[node.id] = plain(state);
-      markDone(d, node.id, joinSummary(state), validated.files, materialization);
+      markDone(d, node.id, finishSummary, validated.files, materialization);
     }, ctx);
     await fireLifecycleHook("node_done", name, node.id);
     await wakeRun(name); // no conversation settles, so the scheduler needs an explicit poke
@@ -3887,11 +3915,52 @@ export function createRunEngine(opts: RunEngineOptions): {
     const heads = joinHeads(graph, nodeId, doc, group);
     const branchDirs = Object.fromEntries(group.branches.map((b) => [b.root,
       graph.edges.filter((e) => e.to === nodeId && b.nodes.includes(e.from)).map((e) => doc.nodes[e.from]?.workspaceDir).filter(Boolean).join(", ")]));
+    const race = raceGroupOf(doc, nodeId);
+    if (race && !state.picked) {
+      const survivors = race.attempts.filter((a) => doc.nodes[a]?.status === "done");
+      if (!survivors.length) {
+        const why = `All ${race.attempts.length} race attempts failed for "${race.id}":\n` +
+          race.attempts.map((a) => `- ${a}: ${doc.nodes[a]?.failure ?? doc.nodes[a]?.status ?? "waiting"}`).join("\n");
+        await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          d.joins[nodeId] = plain(state);
+          for (const a of race.attempts) resolveFailItems(d, a);
+          failNode(d, nodeId, why);
+        }, ctx);
+        await fireLifecycleHook("node_failed", name, nodeId);
+        await wakeRun(name);
+        return;
+      }
+      if (survivors.length === 1) {
+        // Single passing attempt wins outright: merge it with no picker conversation.
+        state = { ...state, picked: survivors[0] };
+        await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
+        const applied = await applyJoinBranches(name, nodeId, rec, state, heads, [survivors[0]!]);
+        state = applied.state;
+        if (!applied.error && !rec.conversationId && !state.conflicts.length) {
+          const error = await cleanJoinFinish(name, node, rec, state, runTaskId, context, doc.nodes[survivors[0]!]?.summary ?? undefined);
+          if (error === null) return;
+          await startConversation(name, nodeId, runTaskId, { instructions,
+            firstMessage: resolverFirstMessage({ graph, node, state, group, branchDirs, upstreamSummaries: handoffs, checkFailure: error ?? rec.nextNotes, attempt: rec.attempt }) });
+          return;
+        }
+        if (applied.error) {
+          await startConversation(name, nodeId, runTaskId, { instructions,
+            firstMessage: resolverFirstMessage({ graph, node, state, group, branchDirs, upstreamSummaries: handoffs, checkFailure: applied.error, attempt: rec.attempt }) });
+          return;
+        }
+      }
+    }
     if (node.join?.mode === "pick-one" && !state.picked) {
+      // Race with several passing attempts: the picker (and the user's question)
+      // only ever sees the survivors, never the discarded attempts.
+      const pickGroup = race
+        ? { ...group, branches: group.branches.filter((b) => race.attempts.includes(b.root) && doc.nodes[b.root]?.status === "done") }
+        : group;
       const base = doc.nodes[group.source]?.branch;
       const changes: Record<string, { changed: string[]; stat: string }> = {};
       const summaries: Record<string, string> = {};
-      for (const { root, nodes } of group.branches) {
+      for (const { root, nodes } of pickGroup.branches) {
         const diffs = await Promise.all((heads[root] ?? []).map(async (head) => ({
           stat: (await gitRunner(["diff", "--stat", base ? headRef(base) : "HEAD", head], projectDir)).stdout,
           names: (await gitRunner(["diff", "--name-only", base ? headRef(base) : "HEAD", head], projectDir)).stdout,
@@ -3900,7 +3969,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         summaries[root] = graph.edges.filter((e) => e.to === nodeId && nodes.includes(e.from)).map((e) => doc.nodes[e.from]?.summary).filter(Boolean).join("\n");
       }
       await startConversation(name, nodeId, runTaskId, { instructions,
-        firstMessage: pickerFirstMessage({ graph, node, state, group, branchDirs, changes, summaries, upstreamSummaries: handoffs, attempt: rec.attempt }) });
+        firstMessage: pickerFirstMessage({ graph, node, state, group: pickGroup, branchDirs, changes, summaries, upstreamSummaries: handoffs, attempt: rec.attempt }) });
       return;
     }
     const applied = state.conflicts.length ? { state, error: `Resolve: ${state.conflicts.join(", ")}` }
@@ -4805,6 +4874,42 @@ Do the work now.`;
     }
   }
 
+  /** After a race join is done, every attempt lane (winner merged, losers discarded) is removed. */
+  async function cleanupDoneRaces(name: string, context: Context): Promise<void> {
+    if (legacyHostTests()) return; // legacy join cleanup already removes the group worktrees
+    const doc = await readRun(name, context);
+    if (!doc) return;
+    for (const [groupId, info] of Object.entries(doc.subgraphs ?? {})) {
+      if (!info.race || (doc.cleanedRaces ?? []).includes(groupId)) continue;
+      const joinId = info.exits[0]!;
+      if (doc.nodes[joinId]?.status !== "done") continue;
+      const attempts = info.nodes.filter((n) => n !== joinId);
+      for (const a of attempts) {
+        const rec = doc.nodes[a];
+        if (!rec) continue;
+        if (rec.lane) {
+          const handle = laneHandles.get(laneKey(name, rec.lane));
+          if (handle) {
+            await handle.stop().catch(() => {});
+            await handle.remove().catch(() => {});
+            laneHandles.delete(laneKey(name, rec.lane));
+          } else await podmanRunner(["rm", "-f", laneContainerName(shortHash, name, rec.lane)], { timeoutMs: 60_000 }).catch(() => undefined);
+        }
+        const dir = (rec.lane ? doc.lanes[rec.lane]?.dir : undefined) ?? rec.workspaceDir;
+        if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
+        if (rec.branch) await gitRunner(["branch", "-D", rec.branch], projectDir).catch(() => undefined);
+      }
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        for (const a of attempts) resolveFailItems(d, a);
+        const lanes = { ...d.lanes };
+        for (const a of attempts) { const l = d.nodes[a]?.lane; if (l) delete lanes[l]; }
+        d.lanes = lanes;
+        d.cleanedRaces = [...new Set([...(d.cleanedRaces ?? []), groupId])];
+      }, context);
+    }
+  }
+
   /** Each milestone's forward-reachable set, computed once per pass instead of a full BFS per milestone. */
   function milestoneReach(forward: Graph): Map<string, Set<string>> {
     const next = new Map<string, string[]>();
@@ -4908,6 +5013,7 @@ Do the work now.`;
         }
 
         await cleanupDoneJoins(name, graph, context);
+        await cleanupDoneRaces(name, context);
         const spaces = spacesFor(graph, name);
         const pendingForks = await prepareForks(name, graph, spaces, (await readRun(name, context)) ?? doc, context);
         await finishDeferredLoops(name, graph, context);
@@ -5002,9 +5108,15 @@ Do the work now.`;
           }
           const incoming = forwardIncoming.get(node.id) ?? [];
           if (incoming.length) {
-            const allSettled = incoming.every((e) => ["done", "skipped"].includes(liveStatusOf(e.from)) || deadSources.has(e.from));
+            // A discarded race attempt (failed check / exhausted) settles its race join.
+            const raceG = raceGroupOf(afterFails, node.id);
+            const raceSettled = (from: string, status: NodeStatus) =>
+              !!raceG && raceG.join === node.id && raceG.attempts.includes(from) && ["failed", "needs-user"].includes(status);
+            const allSettled = incoming.every((e) => ["done", "skipped"].includes(liveStatusOf(e.from)) || deadSources.has(e.from) || raceSettled(e.from, liveStatusOf(e.from)));
             const anyLive = incoming.some((e) =>
-              liveStatusOf(e.from) === "done" && (e.route === undefined || (afterFails.nodes[e.from]?.route ?? null) === e.route));
+              liveStatusOf(e.from) === "done" && (e.route === undefined || (afterFails.nodes[e.from]?.route ?? null) === e.route)) ||
+              // A race join whose attempts all failed still starts, so it can fail the node with their reasons.
+              (!!raceG && raceG.join === node.id && allSettled);
             if (!allSettled || !anyLive) continue;
           }
           // Legacy test worktrees are prepared lazily by the scheduler.
@@ -5042,6 +5154,7 @@ Do the work now.`;
 
         // A node may have finished inside this same scheduler invocation: clean up before it terminates.
         await cleanupDoneJoins(name, graph, context);
+        await cleanupDoneRaces(name, context);
         await dispatchRaises(name).catch(() => {});
         const now = await readRun(name, context);
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED-END", JSON.stringify({ statuses: Object.fromEntries(Object.entries(now?.nodes ?? {}).map(([k, v]) => [k, v.status])), pendingJoins: now?.pendingJoins }));
@@ -5055,9 +5168,18 @@ Do the work now.`;
         }
         const nowStatus = (id: string): NodeStatus => now?.nodes[id]?.status ?? "waiting";
         const hasRunnable = waiting.some((n) => (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) &&
-          (forwardIncoming.get(n.id) ?? []).every((e) => ["done", "skipped"].includes(nowStatus(e.from)) || deadSources.has(e.from)));
+          (forwardIncoming.get(n.id) ?? []).every((e) => {
+            if (["done", "skipped"].includes(nowStatus(e.from)) || deadSources.has(e.from)) return true;
+            const rg = raceGroupOf(now ?? afterFails, n.id);
+            return !!rg && rg.join === n.id && rg.attempts.includes(e.from) && ["failed", "needs-user"].includes(nowStatus(e.from));
+          }));
         if (allRunning.length === 0 && !hasRunnable) {
-          const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
+          const allDone = graph.nodes.every((n) => {
+            if (["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting")) return true;
+            // A discarded race attempt does not fail the graph once its join published a winner.
+            const rg = raceGroupOf(now ?? afterFails, n.id);
+            return !!rg && rg.attempts.includes(n.id) && now?.nodes[rg.join]?.status === "done";
+          });
           let terminalPoke: number | null = null;
           await runtime.commit(async (tx) => {
             const d = await runDoc(tx, name);
@@ -5283,6 +5405,39 @@ Do the work now.`;
         : states.includes("held") ? "held" : states.includes("running") ? "running" : states.every((s) => s === "done" || s === "skipped") ? states.every((s) => s === "skipped") ? "skipped" : "done" : "waiting";
       let usage: NodeUsage | undefined;
       for (const [, rec] of children) { const u = recUsageView(rec); if (u) usage = usage ? sumNodeUsage(usage, u) : u; }
+      if (info.race) {
+        // The rollup follows the race join, not the individual attempts: a discarded
+        // (failed) attempt never fails the node while a winner was published.
+        const joinId = info.exits[0]!;
+        const joinRec = doc.nodes[joinId];
+        const picked = doc.joins[joinId]?.picked ?? undefined;
+        const raceStatus = joinRec?.status === "waiting" && states.includes("running") ? "running" as const
+          : (joinRec?.status ?? "waiting");
+        const raceNode: LiveNode = {
+          status: raceStatus, conversationId: joinRec?.conversationId ?? null, kind: "agent",
+          ...(joinRec?.summary ? { summary: joinRec.summary } : {}),
+          ...(joinRec?.outputFiles ? { outputFiles: joinRec.outputFiles } : {}),
+          ...(usage ? { usage } : {}),
+          ...(picked ? { picked } : {}),
+          race: {
+            attempts: info.nodes.filter((n) => n !== joinId).map((a) => {
+              const r = doc.nodes[a];
+              return {
+                id: a, status: r?.status ?? "waiting", checkPassed: r?.status === "done",
+                ...(r?.summary ? { summary: r.summary } : {}),
+                ...(r?.failure ? { failure: r.failure } : {}),
+                ...(r?.conversationModel ? { model: r.conversationModel } : {}),
+                ...(r?.outputFiles?.length ? { outputFiles: r.outputFiles } : {}),
+                ...(r?.lane ? { lane: r.lane } : {}),
+                ...(r?.workspaceDir ? { workspaceDir: r.workspaceDir } : {}),
+              };
+            }),
+            ...(picked ? { picked } : {}),
+          },
+        };
+        viewNodes[id] = raceNode;
+        continue;
+      }
       const exits = info.exits.map((exit) => doc.nodes[exit]).filter((rec) => rec?.status === "done");
       const summary = exits.map((rec) => `## ${info.exits.find((exit) => doc.nodes[exit] === rec)}\n${rec!.summary ?? ""}`).join("\n\n");
       const outputFiles = [...new Set(exits.flatMap((rec) => rec!.outputFiles ?? []))];

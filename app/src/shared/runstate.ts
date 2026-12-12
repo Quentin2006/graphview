@@ -146,6 +146,8 @@ export interface LiveNode {
   staleReasons?: string[];
   /** Set when this node's result was seeded from a continued run or a grafted donor. */
   origin?: NodeOrigin;
+  /** Race nodes only: every attempt, and the winner once picked. */
+  race?: { attempts: RaceAttemptInfo[]; picked?: string };
 }
 
 export type LiveInboxKind = "question" | "held" | "failed" | "raise";
@@ -178,6 +180,22 @@ export interface LiveInboxItem {
    * "user" once the Architect could not fix it (notify_user, or its turn ended) or no Architect exists. Absent on old runs.
    */
   to?: "architect" | "user";
+}
+
+/** One race attempt on a `race` node, as recorded for the rollup view. */
+export interface RaceAttemptInfo {
+  /** Synthetic attempt node id, e.g. "work--r2". */
+  id: string;
+  status: NodeStatus;
+  /** True when the attempt was accepted (its output.check, if any, passed). */
+  checkPassed: boolean;
+  summary?: string;
+  failure?: string;
+  model?: string;
+  outputFiles?: string[];
+  /** Lane id and clone directory of the attempt (for diff links); gone after cleanup. */
+  lane?: string;
+  workspaceDir?: string;
 }
 
 /** One run-control action the Architect took on the running graph (action log). */

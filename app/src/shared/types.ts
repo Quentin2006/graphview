@@ -89,6 +89,13 @@ export interface GraphNode {
   output: OutputContract;
   /** Allowed on agent, join and condition nodes; forbidden on milestone. */
   model?: string;
+  /**
+   * Best-of-N ("race"): run this agent node as N independent attempts in separate
+   * fork lanes (2-5), discard attempts whose output.check fails, publish only the
+   * winner. One passing attempt wins automatically; several go to the user via the
+   * pick-one join question. Agent nodes only; needs at least one incoming edge.
+   */
+  race?: number;
   /** Missing means "agent". An "ext:<extId>:<kindName>" kind is declared by an extension manifest. */
   kind?: NodeKindId;
   /** Extension-kind options, validated against the kind's configSchema (at most 8 KB serialized). */

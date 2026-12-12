@@ -178,3 +178,11 @@ that warning, validate the file against
 remember only `node_start`, `node_done`, `node_failed` and `tool_pre`
 exist, each handler needs a non-empty `command` or `url`, and edits take
 effect on the next event (re-stat'ed per fire, no restart needed).
+## Managing storage
+
+Open **Settings → Storage** to see disk usage for lane worktrees (including per-graph totals),
+uploads, image build cache files, Git checkpoint objects, databases, and data left for projects
+whose folders are gone.
+**Clean up** first previews the orphaned project data that can be removed. Confirming
+the action removes only data from missing projects without an active engine lock or persisted
+database/lane state. Saved databases and lane checkpoints are always kept.

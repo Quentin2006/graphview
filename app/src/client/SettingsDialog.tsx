@@ -3,9 +3,11 @@ import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type Se
 import type { FormEvent } from "react";
 import type {
   CustomEndpoint, EndpointApi, EndpointModel, HostReview, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
+  StorageReport,
 } from "./settingsApi.ts";
 import {
   answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getDoctor, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
+  cleanOrphanedStorage, getStorageReport,
   endpointProbeInput, listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
 } from "./settingsApi.ts";
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
@@ -24,7 +26,7 @@ import { SKILL_NAME_RE } from "../shared/skills.ts";
 import { globalSkills, projectSkills, skillsErrText, type ProjectSkillsApi } from "./skillsApi.ts";
 import "./settings.css";
 
-type Tab = "models" | "run" | "containers" | "doctor" | "skills" | "automations" | "appearance";
+type Tab = "models" | "run" | "containers" | "doctor" | "skills" | "automations" | "appearance" | "storage";
 /** Legacy "accounts"/"endpoints" deep links stay accepted (untouched callers still pass them)
  *  and normalize to the Models tab below; they are not rail tabs any more. */
 export type SettingsTab = Tab | "accounts" | "endpoints";
@@ -171,6 +173,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
     // Automations belong to one project: only offered when the dialog has a project context.
     ...(projectId ? [{ id: "automations" as Tab, label: "Automations", keywords: "automations schedule cron run graph template" }] : []),
     { id: "appearance", label: "Appearance", keywords: "appearance theme color dark light omarchy browser minimap edge labels" },
+    { id: "storage", label: "Storage", keywords: "storage disk usage lanes uploads images checkpoints cleanup garbage collection" },
   ];
   const visibleTabs = tabQuery.trim()
     ? tabs.filter((t) => {
@@ -233,6 +236,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
           <div hidden={activeTab !== "skills"}><SkillsTab currentProject={projectId ?? null} /></div>
           {projectId && <div hidden={activeTab !== "automations"}><AutomationsTab projectId={projectId} projectName={projectName} /></div>}
           {activeTab === "appearance" && <AppearanceTab onViewPrefChange={onViewPrefChange} />}
+          {activeTab === "storage" && <StorageTab />}
         </div>
       </div>
     </div>
@@ -240,6 +244,54 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
 }
 
 /* ===================== Appearance ===================== */
+
+function StorageTab() {
+  const [report, setReport] = useState<StorageReport | null>(null);
+  const [preview, setPreview] = useState<StorageReport | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const refresh = useCallback(async () => {
+    try { setReport(await getStorageReport()); setError(""); }
+    catch (e) { setError(settingsErrText(e)); }
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+  const review = async () => {
+    setBusy(true);
+    try { setPreview(await cleanOrphanedStorage(true)); setError(""); }
+    catch (e) { setError(settingsErrText(e)); }
+    finally { setBusy(false); }
+  };
+  const confirmCleanup = async () => {
+    if (!preview) return;
+    setBusy(true);
+    try { setReport(await cleanOrphanedStorage(false, preview)); setPreview(null); setError(""); }
+    catch (e) { setError(settingsErrText(e)); }
+    finally { setBusy(false); }
+  };
+  const rows = [
+    ["Lane worktrees", report?.bytes.lanes],
+    ["Uploads", report?.bytes.uploads],
+    ["Images", report?.bytes.images],
+    ["Checkpoints", report?.bytes.checkpoints],
+    ["Databases", report?.bytes.databases],
+    ["Orphaned project data", report?.bytes.orphanedProjects],
+  ] as const;
+  return <section className="set-sec">
+    <h3>Storage usage</h3>
+    <p className="set-note">Usage across projects. Cleanup previews unregistered project folders; registered projects and saved databases and lane checkpoints are kept.</p>
+    {error && <div className="errors" role="alert">{error}</div>}
+    <dl className="set-storage-list">{rows.map(([label, bytes]) => <div key={label}><dt>{label}</dt><dd>{bytes === undefined ? "Loading…" : humanizeBytes(bytes)}</dd></div>)}</dl>
+    {!!report?.graphs.length && <div className="set-storage-graphs"><strong>Lane worktrees by graph</strong>
+      {report.graphs.map((item) => <div key={item.projectId + item.graph}><span>{item.graph}</span><span>{humanizeBytes(item.bytes)}</span></div>)}
+    </div>}
+    <p className="set-note">Total: {report ? humanizeBytes(report.bytes.total) : "Loading…"}</p>
+    {preview ? <div className="set-confirm">
+      <p>Remove {preview.cleanup.length} orphaned project {preview.cleanup.length === 1 ? "directory" : "directories"} ({humanizeBytes(preview.cleanup.reduce((sum, item) => sum + item.bytes, 0))})?</p>
+      <button type="button" className="btn" disabled={busy} onClick={() => void confirmCleanup()}>Confirm cleanup</button>
+      <button type="button" className="btn" disabled={busy} onClick={() => setPreview(null)}>Cancel</button>
+    </div> : <button type="button" className="btn" disabled={busy || !report?.cleanup.length} onClick={() => void review()}>Clean up</button>}
+  </section>;
+}
 
 const THEME_LABEL: Record<ThemePref, string> = { system: "System", light: "Light", dark: "Dark", omarchy: "Omarchy" };
 

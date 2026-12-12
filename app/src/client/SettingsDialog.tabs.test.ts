@@ -11,14 +11,20 @@ import { SettingsDialog } from "./SettingsDialog.tsx";
 
 let root: Root | null = null;
 let container: HTMLElement | null = null;
+let storageRequests = 0;
 
 const json = (body: unknown) => ({ ok: true, status: 200, statusText: "OK", json: async () => body });
 
 beforeEach(() => {
+  storageRequests = 0;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url === "/api/settings") return json({ customEndpoints: [], effective: {} });
     if (url === "/api/settings/webhook") return json({ webhookConfigured: false });
+    if (url === "/api/storage") {
+      storageRequests++;
+      return json({ bytes: { lanes: 0, uploads: 0, images: 0, checkpoints: 0, databases: 0, orphanedProjects: 0, total: 0 }, cleanup: [], removed: [], errors: [], graphs: [] });
+    }
     return json([]);
   });
   container = document.createElement("div");
@@ -36,6 +42,19 @@ afterEach(async () => {
 const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
 
 describe("SettingsDialog tab search", () => {
+  it("loads storage usage only when the Storage tab is selected", async () => {
+    root = createRoot(container!);
+    await act(async () => { root!.render(createElement(SettingsDialog, { onClose: () => {}, initialTab: "models" })); await flush(); });
+    expect(storageRequests).toBe(0);
+
+    await act(async () => {
+      const storageTab = [...container!.querySelectorAll('[role="tab"]')].find((tab) => tab.textContent === "Storage");
+      (storageTab as HTMLElement).click();
+      await flush();
+    });
+    expect(storageRequests).toBe(1);
+  });
+
   it("moves the panel to the first visible tab and keeps aria-labelledby resolvable", async () => {
     root = createRoot(container!);
     await act(async () => { root!.render(createElement(SettingsDialog, { onClose: () => {} })); });

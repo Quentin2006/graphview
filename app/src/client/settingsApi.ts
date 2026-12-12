@@ -54,6 +54,17 @@ export const getSettings = (signal?: AbortSignal) => send("GET", "/api/settings"
 export const putSettings = (patch: SettingsPatch) => send("PUT", "/api/settings", patch).then((r) => json<SettingsView>(r));
 export const putRunSettings = (patch: NonNullable<SettingsPatch["run"]>) =>
   send("PUT", "/api/settings/run", patch).then((r) => json<RunSettings>(r));
+export interface StorageReport {
+  bytes: { lanes: number; uploads: number; images: number; checkpoints: number; databases: number; orphanedProjects: number; total: number };
+  cleanup: { id: string; bytes: number }[];
+  removed: { id: string; bytes: number }[];
+  errors: { id: string; error: string }[];
+  graphs: { projectId: string; graph: string; bytes: number }[];
+  cleanupToken: string;
+}
+export const getStorageReport = (signal?: AbortSignal) => send("GET", "/api/storage", undefined, signal).then((r) => json<StorageReport>(r));
+export const cleanOrphanedStorage = (dryRun: boolean, preview?: Pick<StorageReport, "cleanup" | "cleanupToken">) =>
+  send("POST", "/api/storage/cleanup", { dryRun, ...(preview ? { cleanup: preview.cleanup, cleanupToken: preview.cleanupToken } : {}) }).then((r) => json<StorageReport>(r));
 /** Server-side notify webhook status; the URL itself is never returned. */
 export const getWebhookStatus = (signal?: AbortSignal) => send("GET", "/api/settings/webhook", undefined, signal).then((r) => json<WebhookStatus>(r));
 /** Set (`url`) or clear (`null`) the server-side notify webhook URL. */

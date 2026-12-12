@@ -1203,7 +1203,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (proposal) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
         const before = await engine.run.runView(name).catch(() => null);
         const started = await engine.run.startRun(name);
-        if (!started.ok) return c.json({ errors: [started.error] }, 409);
+        if (!started.ok) return c.json({ errors: [started.error], ...(started.preflight?.length ? { preflight: started.preflight } : {}) }, 409);
         // The run starts: the Architect carries a compact summary of the plan, the goal and what the user wants into supervising it.
         // In the background (a summary is one model call); a failure leaves the transcript as it was.
         const neverStarted = !before || !Object.values(before.nodes).some((n) => n.conversationId !== null);

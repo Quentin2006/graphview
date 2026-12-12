@@ -148,6 +148,26 @@ Every graph needs a git repo because each lane is a clone. Run
 run. Uncommitted changes are left out of the graph branch and are never
 touched by Graphview.
 
+## Run preflight sheet
+
+Run first performs a read-only preflight of the graph, then starts it only
+when nothing blocks. A blocked start shows ONE sheet listing every blocking
+finding with its fix, instead of one error per click:
+
+- **Unsafe mount on node …** — the node mounts a protected system
+  directory, a secret subtree of your home directory or Graphview's config
+  directory. Edit the node's mounts in the graph.
+- **Git merge in progress** — the project checkout has a pending merge
+  (`MERGE_HEAD`). Finish it (`git commit`) or abort it (`git merge --abort`).
+- **The run cannot start** — the runtime check failed (Podman/git); the sheet
+  repeats the install instructions from *Container / Podman missing* above.
+
+Non-blocking findings do not stop the run: a dirty checkout, a base branch
+behind its origin, a node model that cannot start, model limits that do not
+fit the context window, or an already-spent token budget are written to the
+run's notes (budget also shows in the usage indicator). The preflight never
+changes your project.
+
 ## Hooks silently not firing
 
 `.graph/hooks.json` is fail-open by design: a missing file means no hooks,

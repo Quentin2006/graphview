@@ -55,6 +55,7 @@ import {
   ensureGraphBranchAt, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
+import { preflightBlocked, preflightFindings, preflightText, type PreflightFinding, type PreflightFacts } from "./preflight.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
 import {
   createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
@@ -1625,7 +1626,8 @@ export interface RaiseEvent {
 export type ActionInput = Omit<ArchitectAction, "id" | "time">;
 
 export interface RunApi {
-  startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Starts (or resumes) the graph. A refused start may carry the preflight sheet: every blocking finding with its fix. */
+  startRun(name: string): Promise<{ ok: true } | { ok: false; error: string; preflight?: PreflightFinding[] }>;
   seedRecords(name: string, seeds: Array<{ node: string; summary: string | null; outputFiles: string[] | null; route: string | null; routeReason: string | null; sha: string; defHash: string; usageArchived?: NodeUsage }>, lineage: RunLineage, base?: { baseBranch: string | null; baseCommit: string | null; graphStart: string | null }, dropped?: string[]): Promise<{ ok: true } | { ok: false; error: string }>;
   continueGraph(source: string, child: string, fromNode?: string): Promise<{ ok: true; seeded: string[]; dropped: string[] } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
@@ -5993,6 +5995,66 @@ Do the work now.`;
     if (latest) await retireRun(name, latest);
   }
 
+  /** Total size of a node's declared input files that already exist (literal paths only; globs and missing upstream outputs count 0). */
+  async function inputBytesOf(node: GraphNode): Promise<number> {
+    let total = 0;
+    for (const file of node.input.files ?? []) {
+      if (/[*?[\]{}]/.test(file) || pathProblem(file)) continue;
+      try { const s = await stat(join(projectDir, file)); if (s.isFile()) total += s.size; } catch { /* not produced yet */ }
+    }
+    return total;
+  }
+
+  /**
+   * Read-only facts for the run preflight sheet (A4). Every probe is best effort: a failed
+   * command is an unknown fact, never a finding, so a plain folder or a fake git runner
+   * simply reports less. Nothing here changes the project or the run.
+   */
+  async function gatherPreflight(name: string, graph: Graph): Promise<PreflightFinding[]> {
+    const mounts: NonNullable<PreflightFacts["mounts"]> = [];
+    for (const n of graph.nodes) {
+      const unsafe = unsafeMounts(n.mounts);
+      if (unsafe) mounts.push({ node: n.id, problem: unsafe });
+    }
+    const merge = await gitRunner(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], projectDir);
+    const status = await gitRunner(["status", "--porcelain"], projectDir);
+    const baseRef = await gitRunner(["symbolic-ref", "--quiet", "--short", "HEAD"], projectDir);
+    let base: PreflightFacts["base"];
+    const branch = baseRef.ok ? baseRef.stdout.trim() : "";
+    if (branch && branch !== "HEAD") {
+      const origin = await gitRunner(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`], projectDir);
+      if (origin.ok) {
+        const counts = await gitRunner(["rev-list", "--left-right", "--count", `HEAD...origin/${branch}`], projectDir);
+        const behind = counts.ok ? Number(counts.stdout.trim().split(/\s+/)[1] ?? 0) : 0;
+        if (Number.isFinite(behind)) base = { branch, behind };
+      }
+    }
+    const models: NonNullable<PreflightFacts["models"]> = [];
+    for (const n of graph.nodes) {
+      const ref = await resolveModelFor(n, graph);
+      if (typeof ref === "string") { models.push({ node: n.id, problem: ref }); continue; }
+      const model = opts.models?.getModel(ref.provider, ref.modelId);
+      models.push({
+        node: n.id, ref: formatModel(ref),
+        ...(model?.contextWindow ? { contextWindow: model.contextWindow } : {}),
+        ...(model?.maxTokens ? { maxTokens: model.maxTokens } : {}),
+        ...(model?.contextWindow ? { inputBytes: await inputBytesOf(n) } : {}),
+      });
+    }
+    const doc = await readRun(name);
+    const usage = doc ? graphNodeUsage(doc) : null;
+    const limits = runSettings();
+    const budget = usage?.known ? { totalTokens: usage.totalTokens, warnAt: limits.tokenWarnAt, stopAt: limits.tokenStopAt } : undefined;
+    return preflightFindings({
+      ...(mounts.length ? { mounts } : {}),
+      ...(merge.ok ? { mergeInProgress: true } : {}),
+      ...(status.ok && status.stdout.trim() ? { dirty: true } : {}),
+      ...(base ? { base } : {}),
+      ...(models.length ? { models } : {}),
+      ...(budget ? { budget } : {}),
+    });
+  }
+
   const api: RunApi = {
     setHarness(h: Harness): void {
       harness = h;
@@ -6093,9 +6155,14 @@ Do the work now.`;
       // Reopen is the only way out of `finished`: starting would leave finishedAt/previousStatus behind.
       if ((await readRun(name))?.status === "finished") return { ok: false, error: FINISHED_START_ERROR };
       const graphForGit = await readGraph(name);
+      // Feature A4: one read-only pass before anything is created, so the user sees EVERY
+      // blocking problem (and the fix) at once instead of one error per Run click.
+      const findings = graphForGit ? await gatherPreflight(name, graphForGit) : [];
+      if (preflightBlocked(findings))
+        return { ok: false, error: preflightText(findings), preflight: findings };
+      // Warnings are not shown as a sheet: they go into the run's notes (budget has its own indicator).
+      const warnNotes = findings.filter((f) => f.level === "warn" && !f.id.startsWith("budget")).map((f) => preflightText([f]));
       if (graphForGit) {
-        const unsafe = unsafeGraphMount(graphForGit);
-        if (unsafe) return { ok: false, error: `This graph declares an unsafe mount (${unsafe}); fix it in the graph before running.` };
         if (legacyHostTests()) {
           // Historical test mode: plain folders without git, no containers, no setup.
           const git = await legacyRequireGit(graphForGit, projectDir);
@@ -6110,7 +6177,15 @@ Do the work now.`;
             && (!baseRef.ok || !baseRef.stdout.trim()))
             return { ok: false, error: "This graph has a milestone, which needs a named base branch, but the project is on a detached HEAD. Check out a branch (such as main) and start the graph again." };
           const setup = await setupGraph({ graph: graphForGit, projectDir, dataDir, gitRunner, podmanRunner });
-          if (!setup.ok) return { ok: false, error: setup.error };
+          if (!setup.ok) {
+            // The runtime (Podman / git) gate is part of the same sheet, with its setup commands as the detail.
+            const finding: PreflightFinding = {
+              id: "runtime", level: "block", title: "The run cannot start",
+              detail: setup.error,
+              ...(/Podman is not installed|podman/i.test(setup.error) ? { action: "runtime" as const } : {}),
+            };
+            return { ok: false, error: setup.error, preflight: [finding] };
+          }
           const baseHead = await gitRunner(["rev-parse", "HEAD"], projectDir);
           await harness.commit(async (tx) => {
             const d = await runDoc(tx, name);
@@ -6118,7 +6193,7 @@ Do the work now.`;
             d.baseCommit ??= baseHead.ok ? baseHead.stdout.trim() : setup.head;
             if (setup.created || !d.graphStart) d.graphStart = setup.head;
             d.baseBranch = d.baseBranch ?? (baseRef.ok ? baseRef.stdout.trim() || "HEAD" : "HEAD");
-            d.notes = [...new Set([...(d.notes ?? []), ...setup.notes])];
+            d.notes = [...new Set([...(d.notes ?? []), ...setup.notes, ...warnNotes])];
           }, ctx);
           // Cache handles for other lanes; the active lane is probed and started by dispatch.
           for (const c of await listGraphviewContainers(podmanRunner).catch(() => [])) {

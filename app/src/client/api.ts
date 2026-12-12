@@ -1,5 +1,5 @@
 import type { Graph } from "../shared/types.ts";
-import type { LiveRunState } from "../shared/runstate.ts";
+import type { LiveRunState, PreflightFinding } from "../shared/runstate.ts";
 import type { RunLineage } from "../shared/lineage.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
@@ -72,7 +72,8 @@ async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const errors = (body as { errors?: string[] }).errors ?? [res.statusText];
     const unsaved = (body as { unsaved?: Array<{ kind: string; name: string; detail: string }> }).unsaved;
-    throw new ApiError(res.status, errors, unsaved);
+    const preflight = (body as { preflight?: PreflightFinding[] }).preflight;
+    throw new ApiError(res.status, errors, unsaved, preflight);
   }
   return body as T;
 }
@@ -81,11 +82,14 @@ export class ApiError extends Error {
   errors: string[];
   /** Present when the server returns unsaved-work details (Finish / Reset guard). */
   unsaved?: Array<{ kind: string; name: string; detail: string }>;
-  constructor(status: number, errors: string[], unsaved?: Array<{ kind: string; name: string; detail: string }>) {
+  /** Present when a refused Run start carries the preflight sheet (feature A4). */
+  preflight?: PreflightFinding[];
+  constructor(status: number, errors: string[], unsaved?: Array<{ kind: string; name: string; detail: string }>, preflight?: PreflightFinding[]) {
     super(errors.join("; "));
     this.status = status;
     this.errors = errors;
     this.unsaved = unsaved;
+    this.preflight = preflight;
   }
 }
 

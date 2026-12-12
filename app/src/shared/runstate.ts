@@ -222,6 +222,19 @@ export type GraphPrInfo = {
   url?: string;
 }
 
+/** One row of the run preflight sheet (feature A4). `block` findings refuse the start; `warn` ones only inform. */
+export interface PreflightFinding {
+  /** Stable key for the UI list. */
+  id: string;
+  level: "block" | "warn";
+  title: string;
+  detail: string;
+  /** What the user can do about it. */
+  fix?: string;
+  /** Deep link the sheet offers for this finding. */
+  action?: "models" | "runtime" | "run-limits";
+}
+
 export interface LiveRunState {
   status: GraphStatus;
   /** Identifies one logical run (one RunDoc lifetime); absent on old runs. */

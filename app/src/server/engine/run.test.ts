@@ -744,10 +744,142 @@ setTimeout(() => process.exit(0), 500);
     expect(classify('mkdir //tmp/x').block).toMatch(/outside the project/);
     expect(classify('mv x ..').block).toMatch(/outside the project/); // parent directory, no trailing slash
     expect(classify('mv x ".."').block).toMatch(/outside the project/);
+    // Interior .. escapes are normalised before deciding inside/outside.
+    expect(classify('rm ./../x').block).toMatch(/outside the project/);
+    expect(classify('cp a sub/../../b').block).toMatch(/outside the project/);
+    expect(classify('mkdir a/b/../../../c').block).toMatch(/outside the project/);
+    expect(classify('cp a sub/../b').block).toBeUndefined(); // stays inside after normalisation
+    // mv consumes its source, so an outside source is flagged too (cp only reads its source).
+    expect(classify('mv /tmp/a ./b').block).toMatch(/outside the project/);
+    expect(classify('mv /tmp/a b').block).toMatch(/outside the project/);
+    expect(classify('mv -t ./dir /tmp/a').block).toMatch(/outside the project/);
+    expect(classify('mv a b').block).toBeUndefined();
+    expect(classify('cp /tmp/a b').block).toBeUndefined();
+    // cwd changes are tracked across separators, compounds and substitutions: after a cd that
+    // may leave the project, relative writes count as outside. env -C is still not resolved.
+    expect(classify('cd /tmp && rm x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp && rm /tmp/x').block).toMatch(/outside the project/);
+    expect(classify('cd sub && rm x').block).toBeUndefined(); // relative cd stays in the project
+    expect(classify('cd /tmp; rm x').block).toMatch(/outside the project/); // ; instead of &&
+    expect(classify('cd /tmp\nrm x').block).toMatch(/outside the project/); // newline separator
+    expect(classify('cd /tmp \\\n&& rm x').block).toMatch(/outside the project/); // line continuation
+    expect(classify('(cd /tmp; rm x)').block).toMatch(/outside the project/); // subshell
+    expect(classify('cd /tmp; (rm x)').block).toMatch(/outside the project/); // compound after cd
+    expect(classify('if true; then cd /tmp; fi; rm x').block).toMatch(/outside the project/);
+    expect(classify('echo $(cd /tmp; rm x)').block).toMatch(/outside the project/); // substitution
+    expect(classify('x=`cd /tmp && rm x`').block).toMatch(/outside the project/); // backticks
+    expect(classify('cd ..; rm x').block).toMatch(/outside the project/); // parent directory
+    expect(classify('cd ~; rm x').block).toMatch(/outside the project/); // home
+    expect(classify('cd; rm x').block).toMatch(/outside the project/); // bare cd goes home
+    expect(classify('pushd /tmp; rm x').block).toMatch(/outside the project/);
+    // Writers come from the same table as the analyser, not a short regex list.
+    expect(classify('cd /tmp; shred x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; chmod 600 x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; truncate -s 0 x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; dd of=x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; sed -i s/a/b/ x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; tar cf x .').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; echo hi > x').block).toMatch(/outside the project/); // redirect
+    expect(classify('cd sub; rm x').block).toBeUndefined(); // still inside
+    expect(classify('env -C /tmp rm x').block).toBeUndefined();
     expect(classify('cp -tfoo/bar a').block).toBeUndefined(); // -t with a relative attached directory
     expect(classify('mkdir my-project/src').block).toBeUndefined(); // path component ending in t is not a -t flag
     expect(classify('touch my-first/file').block).toBeUndefined(); // path component ending in t is not a -t flag
     expect(classify('touch ..hidden').block).toBeUndefined(); // filename starting with two dots, not the parent directory
+    // Writes that are not rm/cp/mv/... followed by a literal path.
+    expect(classify("echo hi > /tmp/out").block).toMatch(/outside the project/); // redirection target
+    expect(classify("echo hi >> ../out").block).toMatch(/outside the project/);
+    expect(classify("echo hi 2> /tmp/err").block).toMatch(/outside the project/); // fd redirection
+    expect(classify("echo hi &> /tmp/out").block).toMatch(/outside the project/);
+    expect(classify("echo hi > out.txt").block).toBeUndefined(); // relative redirection stays allowed
+    expect(classify("echo hi > /dev/null 2>&1").block).toBeUndefined(); // /dev/null and fd dup are not writes
+    expect(classify("dd if=/dev/zero of=/tmp/x").block).toMatch(/outside the project/);
+    expect(classify("sed -i s/a/b/ /etc/passwd").block).toMatch(/outside the project/);
+    expect(classify("sed s/a/b/ /etc/passwd").block).toBeUndefined(); // no -i: reads only
+    expect(classify("chmod 777 /etc/hosts").block).toMatch(/outside the project/);
+    expect(classify("truncate -s 0 /etc/hosts").block).toMatch(/outside the project/);
+    expect(classify("install x /usr/local/bin/y").block).toMatch(/outside the project/);
+    expect(classify("tar -xf a.tgz -C /").block).toMatch(/outside the project/);
+    expect(classify("tar -xf a.tgz").block).toBeUndefined();
+    expect(classify("cp a $HOME/b").block).toMatch(/outside the project/); // variable prefix
+    expect(classify("mv a ~/b").block).toMatch(/outside the project/); // tilde prefix
+    expect(classify('cp a "$HOME/b"').block).toMatch(/outside the project/); // double quotes expand
+    expect(classify('mv a "~/b"').block).toMatch(/outside the project/); // double quotes expand
+    // Single quotes are literal: no $HOME or ~ expansion.
+    expect(classify("rm '$HOME/x'").block).toBeUndefined();
+    expect(classify("mv a '~/b'").block).toBeUndefined();
+    expect(classify("cp a 'some dir/$HOME'").block).toBeUndefined();
+    expect(classify("cp /etc/hosts ./h").block).toBeUndefined(); // absolute source, project destination
+    expect(classify("cat /etc/hosts").block).toBeUndefined(); // reads are not writes
+    expect(classify("echo ok\nrm /tmp/x").block).toMatch(/outside the project/); // newline separates commands
+    // Wrapper commands are descended into.
+    expect(classify("sudo rm -rf /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("env rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("time rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("xargs rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("nohup rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("command rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("builtin rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("exec rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("sudo -u root rm /tmp/x").block).toMatch(/outside the project/); // option value is not the command
+    expect(classify("nice -n 10 rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("env FOO=bar rm /tmp/x").block).toMatch(/outside the project/); // env assignment
+    // Leading assignments and more launcher wrappers still reach the real command.
+    expect(classify("FOO=bar rm -r /tmp/x").block).toMatch(/outside the project/); // bare assignment prefix
+    expect(classify("FOO=bar timeout 5 rm -r /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("timeout 5 rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("timeout -s KILL 5 rm /tmp/x").block).toMatch(/outside the project/); // option value is not the duration
+    expect(classify("setsid rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("stdbuf -o0 rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("stdbuf -o 0 rm /tmp/x").block).toMatch(/outside the project/); // separate option value
+    expect(classify("busybox rm /tmp/x").block).toMatch(/outside the project/); // applet is the command
+    expect(classify("env FOO=bar timeout 5 nice -n 10 rm /tmp/x").block).toMatch(/outside the project/); // nested
+    expect(classify("FOO=bar rm x").block).toBeUndefined(); // relative target stays allowed
+    expect(classify("timeout 5 rm x").block).toBeUndefined();
+    expect(classify("sudo rm x").block).toBeUndefined(); // relative target stays allowed
+    // Compound commands and command substitution are still commands.
+    expect(classify("{ rm /tmp/x; }").block).toMatch(/outside the project/);
+    expect(classify("if true; then rm /tmp/x; fi").block).toMatch(/outside the project/);
+    expect(classify("while true; do rm /tmp/x; done").block).toMatch(/outside the project/);
+    expect(classify("echo $(rm /tmp/x)").block).toMatch(/outside the project/);
+    expect(classify('echo "$(rm /tmp/x)"').block).toMatch(/outside the project/); // quoted substitution
+    expect(classify("echo `rm /tmp/x`").block).toMatch(/outside the project/); // backticks
+    expect(classify('echo "$(pwd)"').block).toBeUndefined();
+    expect(classify("rm then /tmp/x").block).toMatch(/outside the project/); // reserved word as argument
+    // Comments are stripped and never swallow the next line.
+    expect(classify("echo hi #> /tmp/x").block).toBeUndefined(); // # after whitespace starts a comment
+    expect(classify("echo hi # don't\nrm /tmp/x").block).toMatch(/outside the project/); // apostrophe in comment
+    expect(classify("rm /tmp/x # comment").block).toMatch(/outside the project/);
+    expect(classify("echo '#not a comment' > /tmp/x").block).toMatch(/outside the project/); // # inside quotes
+    // Heredoc bodies are data; only the redirection target counts.
+    expect(classify("cat > notes.md <<EOF\nrm /tmp/x\nEOF").block).toBeUndefined();
+    expect(classify("cat > /tmp/notes.md <<EOF\nrm /tmp/x\nEOF").block).toMatch(/outside the project/);
+    expect(classify("cat <<'EOF'\n$(rm /tmp/x)\nEOF").block).toBeUndefined(); // quoted delimiter: no expansion
+    expect(classify("cat <<EOF\n$(rm /tmp/x)\nEOF").block).toMatch(/outside the project/); // unquoted: expands
+    expect(classify("cat <<-EOF\n\trm /tmp/x\n\tEOF").block).toBeUndefined(); // <<- strips tabs
+    expect(classify("cat <<EOF\nrm /tmp/x\nEOF\nrm /tmp/y").block).toMatch(/outside the project/); // command after body
+    // A heredoc or here-string fed to an interpreter is a script, not data.
+    expect(classify("bash <<EOF\nrm /tmp/x\nEOF").block).toMatch(/outside the project/);
+    expect(classify("sh -s <<'EOF'\nrm /tmp/x\nEOF").block).toMatch(/outside the project/); // quoted delimiter still runs
+    expect(classify("sudo bash <<EOF\nrm /tmp/x\nEOF").block).toMatch(/outside the project/); // wrapper
+    expect(classify("bash <<EOF\nrm notes.txt\nEOF").block).toBeUndefined(); // relative stays allowed
+    expect(classify("bash <<EOF\ncd /tmp && rm x\nEOF").block).toMatch(/outside the project/); // cd guard in the body
+    expect(classify("bash <<< 'rm /tmp/x'").block).toMatch(/outside the project/);
+    expect(classify("bash <<< 'rm notes.txt'").block).toBeUndefined();
+    expect(classify("cat <<< 'rm /tmp/x'").block).toBeUndefined(); // here-string data to a non-interpreter
+    // Backslash-newline is a line continuation, not a separator.
+    expect(classify("rm \\\n/tmp/x").block).toMatch(/outside the project/);
+    expect(classify("cp a \\\n/tmp/b").block).toMatch(/outside the project/);
+    expect(classify("ech\\\no hi > /tmp/x").block).toMatch(/outside the project/); // joined command name
+    // tar's classic dashless option word.
+    expect(classify("tar czf /tmp/a.tgz .").block).toMatch(/outside the project/);
+    expect(classify("tar xf a.tgz -C /tmp").block).toMatch(/outside the project/);
+    expect(classify("tar czf a.tgz .").block).toBeUndefined();
+    expect(classify("tar xf a.tgz").block).toBeUndefined();
+    // rsync -t is --times, not --target-directory.
+    expect(classify("rsync -at src/ /tmp/dest/").block).toMatch(/outside the project/);
+    expect(classify("rsync -t src/ dest/").block).toBeUndefined();
+    expect(classify("rsync --target-directory=/tmp/x a").block).toMatch(/outside the project/);
     await setup({ name: "g", goal: "wrapped hold", version: 1, 
       nodes: [node("a", "A", "WRITE src/a.ts|ok; BASH bash -c 'rm -rf x'; SUBMIT", ["src/a.ts"])], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);

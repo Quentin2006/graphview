@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "@playwright/test";
+import { waitForServer } from "./screenshot-lib.ts";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const exe = process.env.SHOT_CHROME ?? "/usr/bin/google-chrome-stable";
@@ -24,10 +25,7 @@ const server = spawn("node", ["src/server/index.ts"], {
 
 try {
   const url = `http://127.0.0.1:${port}/`;
-  for (let i = 0; i < 50; i++) {
-    if (await fetch(url).then((r) => r.ok, () => false)) break;
-    await new Promise((r) => setTimeout(r, 100));
-  }
+  await waitForServer(url, server);
 
   const browser = await chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox", "--disable-gpu"] });
   const ctx = await browser.newContext({ viewport: { width: 1600, height: 820 } });

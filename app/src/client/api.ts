@@ -1,9 +1,14 @@
 import type { Graph } from "../shared/types.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
+import type { RunLineage } from "../shared/lineage.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import type { PartEntry, TemplateEntry } from "../shared/library.ts";
+import type { DevServerConfig } from "../shared/preview.ts";
+import type { FleetItem } from "../shared/fleetInbox.ts";
+
+export type { FleetItem };
 import { projectSkills } from "./skillsApi.ts";
 import { projectLibrary } from "./libraryApi.ts";
 
@@ -40,6 +45,7 @@ export interface GraphSummary {
   lastActivity?: string;
   /** Architect / default model of the graph ("provider/id"), when known. */
   model?: string;
+  continuedFrom?: RunLineage;
 }
 
 export interface UploadedImage {
@@ -62,6 +68,7 @@ export interface GraphData {
   legacy?: string;
   /** Skill edits proposed by the Architect, awaiting approval. */
   skillProposals?: SkillProposal[];
+  lineage?: RunLineage;
 }
 
 async function json<T>(res: Response): Promise<T> {
@@ -135,6 +142,8 @@ export const api = {
   },
   removeProject: (id: string) =>
     fetch(projectPath(id), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
+  /** Fleet "needs you" inbox across all projects (F1). */
+  inbox: () => fetch("/api/inbox").then((r) => json<{ items: FleetItem[]; total: number }>(r)),
 };
 
 function makeProjectApi(projectId: string) {
@@ -180,6 +189,8 @@ function makeProjectApi(projectId: string) {
     /** Fresh draft copy of a graph (graph.json only; no Architect/run state). Without newName: `<name>-copy` unique-ified. */
     duplicateGraph: (name: string, newName?: string) =>
       post(`${graphPath(name)}/duplicate`, newName ? { newName } : {}).then((r) => json<{ name: string; title: string; source: string }>(r)),
+    continueGraph: (name: string, opts: { newName?: string; fromNode?: string; start?: boolean } = {}) =>
+      post(`${graphPath(name)}/continue`, opts).then((r) => json<{ name: string; seeded: string[]; dropped: string[]; started: boolean; lineage: RunLineage }>(r)),
     /** Update a graph's sidebar meta (pin / snooze). `snoozeUntil: null` clears the snooze. */
     setGraphMeta: (name: string, patch: { pin?: boolean; snoozeUntil?: string | null }) =>
       fetch(`${graphPath(name)}/meta`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) })
@@ -219,6 +230,9 @@ function makeProjectApi(projectId: string) {
       return `${graphPath(graphName)}/files/${rel}${nodeId ? `?node=${encodeURIComponent(nodeId)}` : ""}`;
     },
     architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
+    /** Past proposals for this graph, newest first (the pending one included when present). */
+    proposalHistory: (name: string) =>
+      fetch(`${graphPath(name)}/proposal/history`).then((r) => json<{ history: Proposal[] }>(r)).then((b) => b.history),
     approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
     discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
     run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),
@@ -232,6 +246,12 @@ function makeProjectApi(projectId: string) {
     /** Retry a failed node. By default the existing conversation resumes; `fresh` starts a new one. */
     retryNode: (name: string, node: string, opts?: { fresh?: boolean }) =>
       post(`${nodePath(name, node)}/retry`, opts?.fresh ? { fresh: true } : undefined).then((r) => json<{ ok: true }>(r)),
+    /** Stop ONE running node; it waits until Retry/Resume. 404 unknown, 409 when not running. */
+    stopNode: (name: string, node: string) =>
+      post(`${nodePath(name, node)}/stop`, {}).then((r) => json<{ ok: true; live: LiveRunState | null }>(r)),
+    /** Skip a waiting/held node (dead downstream settles skipped too). 404 unknown, 409 when running/done. */
+    skipNode: (name: string, node: string) =>
+      post(`${nodePath(name, node)}/skip`, {}).then((r) => json<{ ok: true; skipped: string[]; live: LiveRunState | null }>(r)),
     /** Re-run this node and everything downstream of it (upstream results kept), starting the run. 404 unknown graph/node, 409 while running. */
     runFromHere: (name: string, node: string) =>
       post(`${nodePath(name, node)}/run-from-here`, {}).then((r) => json<{ ok: true; reset: string[] }>(r)),
@@ -274,6 +294,14 @@ function makeProjectApi(projectId: string) {
     /** Import a graph JSON from an https URL; the server fetches it under a strict policy, then validates it. */
     importGraphFromUrl: (url: string) =>
       post(`${graphsPath}/import/url`, { url }).then((r) => json<{ name: string; title: string }>(r)),
+    /** This project's dev server port (null when unset). */
+    devServer: () => fetch(`${base}/dev-server`).then((r) => json<{ devServer: DevServerConfig | null }>(r)),
+    /** Set (or clear with null) the loopback port the /preview portal proxies to. */
+    setDevServer: (port: number | null) =>
+      fetch(`${base}/dev-server`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ port }) })
+        .then((r) => json<{ devServer: DevServerConfig | null }>(r)),
+    /** Authenticated preview portal URL: /preview/<projectId>/ (same origin, so phone access works too). */
+    previewPortalUrl: () => `/preview/${encodeURIComponent(projectId)}/`,
   };
 }
 

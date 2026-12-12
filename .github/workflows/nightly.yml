@@ -126,13 +126,15 @@ jobs:
         run: npm run build
       - name: Run Podman integration tests
         working-directory: app
-        run: GV_PODMAN_TESTS=1 npx vitest run src/server/engine/podman.test.ts
+        run: |
+          set -o pipefail
+          GV_PODMAN_TESTS=1 npx vitest run src/server/engine/podman.test.ts 2>&1 | tee podman-vitest.log
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nightly-podman-failure
-          path: app/test-results/
+          path: app/podman-vitest.log
           if-no-files-found: ignore
           retention-days: 3
           compression-level: 6

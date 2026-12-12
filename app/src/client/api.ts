@@ -4,6 +4,7 @@ import type { RunLineage } from "../shared/lineage.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
+import type { GraphRevision, GraphRevisionMeta } from "../shared/graph-revisions.ts";
 import type { PartEntry, TemplateEntry } from "../shared/library.ts";
 import type { DevServerConfig } from "../shared/preview.ts";
 import type { FleetItem } from "../shared/fleetInbox.ts";
@@ -266,6 +267,14 @@ function makeProjectApi(projectId: string) {
     /** Live per-lane diff: capped unified diff of the node's lane vs its parent branch (`ref`). 404 ApiError when the node has no lane yet. */
     nodeDiff: (name: string, node: string, signal?: AbortSignal) =>
       fetch(`${nodePath(name, node)}/diff`, { signal }).then((r) => json<{ diff: string; truncated: boolean; ref: string }>(r)),
+    /** Revision history (B13), newest first, plus the current graph's content hash. */
+    revisions: (name: string) =>
+      fetch(`${graphPath(name)}/revisions`).then((r) => json<{ revisions: GraphRevisionMeta[]; currentHash: string; currentVersion: number }>(r)),
+    revision: (name: string, id: string) =>
+      fetch(`${graphPath(name)}/revisions/${encodeURIComponent(id)}`).then((r) => json<{ revision: GraphRevision }>(r)),
+    /** Restore a revision as a new graph.json version (history is append-only). 409 while running. */
+    restoreRevision: (name: string, id: string) =>
+      post(`${graphPath(name)}/revisions/${encodeURIComponent(id)}/restore`).then((r) => json<{ graph: Graph; revision: GraphRevisionMeta }>(r)),
     /** GET url of the run export bundle (JSON download; Content-Disposition names the file). */
     exportUrl: (name: string) => `${graphPath(name)}/export`,
     runStream: (name: string) => `${graphPath(name)}/run/stream`,

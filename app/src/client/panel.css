@@ -363,6 +363,20 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
   color: var(--accent-fg); background: var(--accent);
 }
 
+/* B13 graph revision history (below the chat/node panel in the panel column). */
+.graph-revisions { flex: none; max-height: 42%; overflow-y: auto; border-top: 1px solid var(--line-soft); padding: 10px 16px 14px; font-size: 12px; background: var(--bg); }
+.graph-revisions h4 { margin: 0 0 8px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.graph-revisions .rev-pin-changed { color: var(--attention); background: color-mix(in srgb, var(--attention) 12%, var(--bg)); border-radius: var(--radius-sm); padding: 8px 10px; margin-bottom: 8px; overflow-wrap: anywhere; }
+.graph-revisions .rev-error { color: var(--failed); margin-bottom: 8px; }
+.graph-revisions .rev-notice { color: var(--muted); margin-bottom: 8px; }
+.graph-revisions .rev-empty { color: var(--muted); }
+.graph-revisions .rev-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.graph-revisions .rev-list li { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.graph-revisions .rev-meta { flex: 1; min-width: 0; color: var(--muted); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.graph-revisions .rev-actions { flex: none; display: flex; gap: 6px; }
+.graph-revisions .rev-detail { border-top: 1px solid var(--line-soft); margin-top: 10px; padding-top: 8px; display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+.graph-revisions ul { margin: 0; padding-left: 16px; }
+
 /* Structured planning interview + proposal history (C7). */
 .panel .planning-form .planning-q { border: 0; margin: 0 0 10px; padding: 0; min-width: 0; }
 .panel .planning-form .planning-q legend { font-weight: 600; padding: 0; margin-bottom: 6px; }

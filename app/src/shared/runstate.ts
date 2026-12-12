@@ -2,6 +2,7 @@
 
 import type { NodeKind, ServiceKind } from "./types.ts";
 import type { NodeOrigin, RunLineage } from "./lineage.ts";
+import type { GraphRevisionPin } from "./graph-revisions.ts";
 
 export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held" | "needs-user";
 export type GraphStatus = "draft" | "running" | "paused" | "done" | "attention" | "finished";
@@ -238,6 +239,8 @@ export interface LiveRunState {
   runId?: string;
   /** ISO of the run's first start; absent on old runs. */
   startedAt?: string;
+  /** Revision this run started from (B13); absent on old runs. Compare hash with the current graph's to detect drift. */
+  graphPin?: GraphRevisionPin;
   nodes: Record<string, LiveNode>;
   inbox: LiveInboxItem[];
   graphPr?: GraphPrInfo;

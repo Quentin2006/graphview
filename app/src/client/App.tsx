@@ -22,6 +22,7 @@ import {
   type GraphSnapshot, type NotifyPermission,
 } from "./notifications.ts";
 import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } from "./Panels.tsx";
+import { GraphRevisionsPanel } from "./GraphRevisionsPanel.tsx";
 import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
 import { escapeHeld } from "./escapeOwnership.ts";
 import { SettingsDialog, type SettingsTab } from "./SettingsDialog.tsx";
@@ -2261,6 +2262,7 @@ export function App() {
             onJumpToNode={(id) => { pendingPanRef.current = id; setCanvasMode("proposed"); select({ type: "node", id }); }}
             onApprove={async () => { await client.approve(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }}
             onDiscard={async () => { await client.discard(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }} />
+          <GraphRevisionsPanel key={"revs" + projectId + graph.name} client={client} graph={graph} graphPin={effLive?.graphPin ?? data.live?.graphPin} readOnly={!!legacy} onRestored={() => void refresh()} />
         </div>
       );
     }

@@ -530,7 +530,8 @@ export class NodeToolService {
               failure = null;
             } else if (rerun.containerUnavailable === undefined) {
               failure = `${failure}\nA rerun in a fresh container also failed:\n${checkFailure(node.output.check, rerun) ?? `exit ${rerun.code}`}`;
-              failureClass = classifyCheckFailure(rerun);
+              // A later environment failure does not disprove an earlier code failure: code wins.
+              if (failureClass === "code" || classifyCheckFailure(rerun) === "code") failureClass = "code";
             }
           }
           if (failure) return failCheck(failure, result.groupAlive, failureClass);
@@ -673,9 +674,10 @@ export class NodeToolService {
           if (rerun && rerun.ok && rerun.code === 0) {
             await recordFlakyCheck(name, where.node, rec.seq, node.output.check);
             failure = null;
-          } else if (rerun) {
+          } else if (rerun && rerun.containerUnavailable === undefined) {
             failure = `${failure}\nA rerun in a fresh container also failed:\n${checkFailure(node.output.check, rerun) ?? `exit ${rerun.code}`}`;
-            failureClass = classifyCheckFailure(rerun);
+            // A later environment failure does not disprove an earlier code failure: code wins.
+            if (failureClass === "code" || classifyCheckFailure(rerun) === "code") failureClass = "code";
           }
         }
         if (failure) return failCheck(failure, check.groupAlive, failureClass);

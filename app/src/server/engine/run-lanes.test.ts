@@ -343,6 +343,33 @@ describe("lane engine", () => {
     expect(checkExecs[1]![0]).toMatch(/^gv-check-/);
   }, 90_000);
 
+  it("reports both outputs and holds when the fresh-container rerun also fails", async () => {
+    setRunSettings({ maxAttempts: 5, raiseAfter: 1 });
+    try {
+      const fake = await setup({ name: "g", goal: "always failing check", version: 1, edges: [], nodes: [
+        node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], { output: { files: ["src/a.ts"], summary: true, check: "always-fail" } }),
+      ] });
+      fake.execFail = (cmd) => cmd.at(-1) === "always-fail";
+      expect((await post("/api/graphs/g/run")).status).toBe(200);
+      const held = await until("node held after the failed rerun", async () => {
+        const v = await view("g");
+        return v?.nodes.a.status === "held" ? v : null;
+      });
+      expect(held.nodes.a.status).toBe("held");
+      expect(held.nodes.a.checkFailures).toBe(1);
+      expect(held.nodes.a.flakyChecks ?? 0).toBe(0);
+      expect(held.nodes.a.failure).toContain("A rerun in a fresh container also failed");
+      expect(held.nodes.a.failure?.match(/exec failed/g)).toHaveLength(2);
+      // The first check ran in the lane container, the confirming rerun in a fresh ephemeral one.
+      const checkExecs = fake.execs.filter((e) => e.includes("always-fail"));
+      expect(checkExecs).toHaveLength(2);
+      expect(checkExecs[0]![0]).not.toMatch(/^gv-check-/);
+      expect(checkExecs[1]![0]).toMatch(/^gv-check-/);
+    } finally {
+      setRunSettings(undefined);
+    }
+  }, 90_000);
+
   it("file tools are confined to the clone plus mounts (realpath-checked)", async () => {
     await setup({ name: "g", goal: "confinement", version: 1,  edges: [], nodes: [
       node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),

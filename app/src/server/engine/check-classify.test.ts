@@ -16,6 +16,14 @@ describe("classifyCheckFailure", () => {
     expect(classifyCheckFailure({ code: 1, out: "", containerUnavailable: "no image" })).toBe("environment");
   });
 
+  it("keeps assertion and broken-import output as code, and shell not-found as environment", () => {
+    expect(classifyCheckFailure({ code: 1, out: "Error: not found" })).toBe("code");
+    expect(classifyCheckFailure({ code: 1, out: "404: not found" })).toBe("code");
+    expect(classifyCheckFailure({ code: 2, out: "src/a.ts(3,1): error TS2307: Cannot find module './missing'" })).toBe("code");
+    expect(classifyCheckFailure({ code: 127, out: "/bin/sh: 1: vitest: not found" })).toBe("environment");
+    expect(classifyCheckFailure({ code: 127, out: "bash: line 1: vitest: not found" })).toBe("environment");
+  });
+
   it("recognises broken dependencies, network, disk and memory from the output", () => {
     expect(classifyCheckFailure({ code: 1, out: "Error: Cannot find module 'left-pad'" })).toBe("environment");
     expect(classifyCheckFailure({ code: 1, out: "npm ERR! code EAI_AGAIN" })).toBe("environment");

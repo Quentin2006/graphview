@@ -7,8 +7,8 @@ export type CheckFailureClass = "environment" | "code";
 
 /** Output the check itself could not run or the machine under it broke. */
 const ENVIRONMENT_OUTPUT = [
-  /command not found/i, /: not found\b/,
-  /cannot find module/i, /\bMODULE_NOT_FOUND\b/,
+  /command not found/i, /^[^\n:]+: (?:line )?\d+: [^\n:]+: not found$/m,
+  /cannot find module '(?!\.)/i, /\bMODULE_NOT_FOUND\b/,
   /\bENOSPC\b|no space left on device/i,
   /\bENOMEM\b|out of memory|oomkilled|cannot allocate memory/i,
   /\bEAI_AGAIN\b|\bENOTFOUND\b|\bECONNREFUSED\b|\bECONNRESET\b|\bETIMEDOUT\b|\bEHOSTUNREACH\b/i,

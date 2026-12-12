@@ -33,6 +33,7 @@ const props = (): SidebarProps => ({
   railAlert: null,
   onOpenSettings: vi.fn(),
   notify: { state: "off", hint: "", onToggle: vi.fn() },
+  notifications: { entries: [], unread: 0, onRead: vi.fn(), onClear: vi.fn(), onOpen: vi.fn() },
 });
 
 const click = async (el: Element) => {

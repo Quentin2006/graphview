@@ -17,6 +17,7 @@ import { Markdown } from "./Markdown.tsx";
 import { AttachButton, AttachmentStrip, ChatImages, pasteImages, useAttachments, useDropZone } from "./Attachments.tsx";
 import { ActionCard, DiffView, RaisedMarker, StepsGroup } from "./Timeline.tsx";
 import { raisedMarkers, statusNote, weaveActions, type Block, type StepsBlock } from "./timeline.ts";
+import { findMatches, outlineEntries, stepMatch } from "./conversationNav.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { GraphNodeEditor } from "./GraphNodeEditor.tsx";
 import { getSettings, useModels, type ModelOption } from "./settingsApi.ts";
@@ -171,6 +172,11 @@ const I = {
   Flag: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11M4 3h8l-2 3 2 3H4" /></svg>,
   Condition: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 13.8 8 8 13.8 2.2 8 8 2.2Z" /></svg>,
   Copy: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1.5" /><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5" /></svg>,
+  Search: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.4" /><path d="m10.3 10.3 3.2 3.2" /></svg>,
+  Down: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v9.5M4 9l4 3.5L12 9" /></svg>,
+  Up: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3.5M4 7l4-3.5L12 7" /></svg>,
+  X: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" /></svg>,
+  List: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 4h8M5.5 8h8M5.5 12h8M2.8 4h.01M2.8 8h.01M2.8 12h.01" /></svg>,
 };
 
 function KindIcon({ kind }: { kind: string }) {
@@ -203,16 +209,114 @@ function ArchLine({ item, uploadUrl, skillNames = [] }: { item: PlainItem; uploa
 }
 
 /** The conversation: user bubbles, flat assistant text, and one collapsible timeline per run of tool/reasoning items. */
-function Conversation({ items, actions, raises, locals, uploadUrl, skillNames = [] }: {
-  items: ArchItem[]; actions?: ArchitectAction[]; raises?: LiveInboxItem[]; locals: LocalMessage[]; uploadUrl: (id: string) => string; skillNames?: string[];
+export function Conversation({ items, actions, raises, locals, uploadUrl, skillNames = [], visible = true }: {
+  items: ArchItem[]; actions?: ArchitectAction[]; raises?: LiveInboxItem[]; locals: LocalMessage[]; uploadUrl: (id: string) => string; skillNames?: string[]; visible?: boolean;
 }) {
   const blocks = useMemo(() => weaveActions(items, actions), [items, actions]);
   const markers = useMemo(() => raisedMarkers(raises), [raises]);
+  const outline = useMemo(() => outlineEntries(blocks), [blocks]);
+  const [findOpen, setFindOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [active, setActive] = useState(-1);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const findInput = useRef<HTMLInputElement>(null);
+  const outlineRef = useRef<HTMLDivElement>(null);
+  const refs = useRef(new Map<number, HTMLDivElement>());
+  const matches = useMemo(() => findMatches(blocks, query), [blocks, query]);
+  const pos = matches.indexOf(active);
+
+  const closeFind = () => { setFindOpen(false); setQuery(""); setActive(-1); };
+  const jump = (index: number) => setActive(index);
+  const onQuery = (q: string) => {
+    setQuery(q);
+    const m = findMatches(blocks, q);
+    setActive(m.length ? m[0]! : -1);
+  };
+  const step = (dir: 1 | -1) => setActive(stepMatch(matches, active, dir));
+
+  // Ctrl/Cmd+F opens find in the visible conversation, unless the user is typing or a modal is open.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f")) return;
+      if (!visible) return;
+      const el = document.activeElement;
+      if (el instanceof HTMLElement && (el.isContentEditable || el.closest("input, textarea, select"))) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      // No blocks, no find bar: leave the browser's find alone in an empty conversation.
+      if (!blocks.length) return;
+      e.preventDefault();
+      setFindOpen(true);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [visible, blocks.length]);
+
+  // Find opens from the button or the shortcut: focus the input so Enter/Escape work right away.
+  useEffect(() => {
+    if (!findOpen) return;
+    findInput.current?.focus();
+    findInput.current?.select();
+  }, [findOpen]);
+
+  // Bring the current find match or outline target into view.
+  useEffect(() => {
+    if (active < 0) return;
+    const el = refs.current.get(active);
+    (el?.firstElementChild ?? el)?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [active]);
+
+  // The outline is a small popover: close it on any click outside.
+  useEffect(() => {
+    if (!outlineOpen) return;
+    const onDown = (e: globalThis.MouseEvent) => { if (!outlineRef.current?.contains(e.target as Node)) setOutlineOpen(false); };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [outlineOpen]);
+
   return <>
-    {blocks.map((b) => b.kind === "steps" ? <StepsGroup key={b.id} block={b} />
-      : b.kind === "action" ? <ActionCard key={b.id} action={b.action} />
-      : b.kind === "raised" ? <RaisedMarker key={b.id} block={b} />
-      : <ArchLine key={b.id} item={b} uploadUrl={uploadUrl} skillNames={skillNames} />)}
+    {blocks.length > 0 && (
+      <div className="conv-tools">
+        {outline.length > 0 && (
+          <div className="conv-outline" ref={outlineRef}>
+            <button type="button" className="iconbtn" aria-label="Conversation outline" title="Outline" aria-expanded={outlineOpen}
+              onClick={() => setOutlineOpen((v) => !v)}><I.List /></button>
+            {outlineOpen && (
+              <ul className="conv-outline-list">
+                {outline.map((e) => (
+                  <li key={e.index}>
+                    <button type="button" onClick={() => { jump(e.index); setOutlineOpen(false); }}>{e.label || "(empty message)"}</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+        {findOpen ? (
+          <div className="conv-find" role="search" onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); closeFind(); } }}>
+            <input ref={findInput} value={query} onChange={(e) => onQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") { e.preventDefault(); step(e.shiftKey ? -1 : 1); }
+              }}
+              placeholder="Find in conversation" aria-label="Find in conversation" />
+            <span className="cf-count" aria-live="polite">{query ? `${pos >= 0 ? pos + 1 : 0}/${matches.length}` : ""}</span>
+            <button type="button" className="iconbtn" aria-label="Previous match" title="Previous (Shift+Enter)" disabled={!matches.length} onClick={() => step(-1)}><I.Up /></button>
+            <button type="button" className="iconbtn" aria-label="Next match" title="Next (Enter)" disabled={!matches.length} onClick={() => step(1)}><I.Down /></button>
+            <button type="button" className="iconbtn" aria-label="Close find" onClick={closeFind}><I.X /></button>
+          </div>
+        ) : (
+          <button type="button" className="iconbtn" aria-label="Find in conversation" title="Find in conversation (Ctrl/Cmd+F)" onClick={() => setFindOpen(true)}><I.Search /></button>
+        )}
+      </div>
+    )}
+    {blocks.map((b, i) => (
+      <div key={b.id} className="cb" ref={(el) => { if (el) refs.current.set(i, el); else refs.current.delete(i); }}
+        data-find={matches.includes(i) ? (i === active ? "active" : "hit") : undefined}>
+        {b.kind === "steps" ? <StepsGroup block={b} />
+          : b.kind === "action" ? <ActionCard action={b.action} />
+          : b.kind === "raised" ? <RaisedMarker block={b} />
+          : <ArchLine item={b} uploadUrl={uploadUrl} skillNames={skillNames} />}
+      </div>
+    ))}
     {markers.map((m) => <RaisedMarker key={m.id} block={m} />)}
     {locals.map((l) => <ArchLine key={l.key} item={{ id: l.key, kind: "user", text: l.text, queued: true }} uploadUrl={uploadUrl} skillNames={skillNames} />)}
   </>;
@@ -705,7 +809,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
       <div className="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
         <div className="col">
           {items.length === 0 && !actions?.length && queue.visible.length === 0 && <div className="msg sys">{readOnly ? "No Architect history." : busy ? "The Architect is reading the project…" : "Send a message to plan your graph."}</div>}
-          <Conversation items={items} actions={actions} raises={raises} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} />
+          <Conversation items={items} actions={actions} raises={raises} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} visible={!hidden} />
           {skillProposals.map((p) => <SkillProposalCard key={p.id} proposal={p} busy={acting || readOnly}
             onDecide={(approve) => decideSkill(p, approve)} />)}
           {proposal && (
@@ -1563,7 +1667,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           {status === "skipped" && <SkippedNote />}
           {hasSession ? <>
             {stream.items.length === 0 && <div className="msg sys">{stream.connected ? "No conversation items yet." : "reconnecting…"}</div>}
-            <Conversation items={stream.items} locals={queue.visible} uploadUrl={client.uploadUrl} />
+            <Conversation items={stream.items} locals={queue.visible} uploadUrl={client.uploadUrl} visible={!hidden && nodeTab === "run"} />
           </> : notRunYet && <div className="msg sys">Not run yet — this node's agent session and container start when it runs.{onRunGraph && !readOnly && <>{" "}<button type="button" className="sm" onClick={onRunGraph}>Run graph</button></>}</div>}
           </>}
         </div>

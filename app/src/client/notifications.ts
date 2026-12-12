@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export interface GraphSnapshot {
   /** `${projectId}/${graphName}` */
@@ -252,6 +252,123 @@ export function updateTabAttention(totalNeedYou: number, failedTotal: number, gr
   }
 }
 
+// ---------- in-app history ----------
+
+/** One event kept for the notification center, with the time it fired. */
+export interface NotificationLogEntry {
+  id: string;
+  kind: NotificationEvent["kind"];
+  key: string;
+  title: string;
+  body: string;
+  time: number;
+}
+
+const HISTORY_KEY = "graphview:notify-history";
+const READ_KEY = "graphview:notify-read";
+const HISTORY_MAX = 50;
+
+const HISTORY_KINDS = new Set<NotificationEvent["kind"]>(["needs-you", "failed", "done", "architect"]);
+
+/** Entries kept in the notification center, newest first. Never throws. */
+export function getHistory(): NotificationLogEntry[] {
+  try {
+    const raw = globalThis.localStorage?.getItem(HISTORY_KEY);
+    const list: unknown = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((e): e is NotificationLogEntry =>
+        !!e && typeof e === "object"
+        && typeof e.id === "string" && typeof e.title === "string" && typeof e.time === "number"
+        && typeof e.key === "string" && typeof e.body === "string" && HISTORY_KINDS.has(e.kind))
+      .slice(0, HISTORY_MAX);
+  } catch {
+    return [];
+  }
+}
+
+const historyListeners = new Set<() => void>();
+function emitHistory(): void {
+  for (const l of historyListeners) l();
+}
+
+/** Keep an event in the center's history (deduped by id, newest first, capped). Returns the new list. */
+export function recordEvent(ev: NotificationEvent, time = Date.now()): NotificationLogEntry[] {
+  const list = [{ id: ev.id, kind: ev.kind, key: ev.key, title: ev.title, body: ev.body, time }, ...getHistory().filter((e) => e.id !== ev.id)]
+    .slice(0, HISTORY_MAX);
+  try {
+    globalThis.localStorage?.setItem(HISTORY_KEY, JSON.stringify(list));
+  } catch {
+    // storage unavailable: nothing is persisted, so the hook's next getHistory() re-read drops this event
+  }
+  emitHistory();
+  return list;
+}
+
+export function clearHistory(): void {
+  try {
+    globalThis.localStorage?.removeItem(HISTORY_KEY);
+  } catch {
+    // ignore
+  }
+  emitHistory();
+}
+
+/** When the user last opened the center; entries after it are unread. */
+export function getReadAt(): number {
+  try {
+    const n = Number(globalThis.localStorage?.getItem(READ_KEY) ?? 0);
+    return Number.isFinite(n) ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function markHistoryRead(time = Date.now()): void {
+  try {
+    globalThis.localStorage?.setItem(READ_KEY, String(time));
+  } catch {
+    // ignore
+  }
+}
+
+export function unreadCount(entries: NotificationLogEntry[] = getHistory(), readAt = getReadAt()): number {
+  return entries.filter((e) => e.time > readAt).length;
+}
+
+/** "just now", "5m ago", "3h ago", "2d ago". */
+export function historyTime(time: number, now = Date.now()): string {
+  const s = Math.max(0, Math.round((now - time) / 1000));
+  if (s < 60) return "just now";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}
+
+/** Live view of the notification center for the sidebar; markRead/clear update every subscriber. */
+export function useNotificationHistory(): {
+  entries: NotificationLogEntry[];
+  unread: number;
+  markRead: () => void;
+  clear: () => void;
+} {
+  const [entries, setEntries] = useState<NotificationLogEntry[]>(() => getHistory());
+  const [readAt, setReadAt] = useState(() => getReadAt());
+  useEffect(() => {
+    const sync = () => { setEntries(getHistory()); setReadAt(getReadAt()); };
+    historyListeners.add(sync);
+    return () => { historyListeners.delete(sync); };
+  }, []);
+  return {
+    entries,
+    unread: unreadCount(entries, readAt),
+    markRead: () => { markHistoryRead(); setReadAt(getReadAt()); },
+    clear: () => { clearHistory(); setEntries([]); },
+  };
+}
+
 // ---------- hook ----------
 
 const DEDUPE_MS = 5000;
@@ -282,7 +399,9 @@ export function useNotifier(snapshots: GraphSnapshot[], onOpen: (key: string) =>
     prev.current = new Map(snapshots.map((g) => [g.key, g]));
     const now = Date.now();
     for (const ev of events) {
-      if (claimEvent(ev.id, now, ev.sticky)) showNotification(ev, (k) => open.current(k));
+      if (!claimEvent(ev.id, now, ev.sticky)) continue;
+      recordEvent(ev, now);
+      showNotification(ev, (k) => open.current(k));
     }
   }, [snapshots]);
 }

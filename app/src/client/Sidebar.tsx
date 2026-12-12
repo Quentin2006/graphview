@@ -4,6 +4,7 @@ import { finishedCount } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { firstSearchResult, graphStatusKind, isFinishedGraph, isNeverRunGraph, isSnoozedActive, searchGraphs, splitFlatGraphs, type FlatGraphEntry } from "./sidebarOrder.ts";
 import { holdEscape } from "./escapeOwnership.ts";
+import { historyTime, type NotificationLogEntry } from "./notifications.ts";
 
 /* ---- Inline SVG icons (stroke = currentColor; sized by svg.ic in styles.css) ---- */
 const Svg = ({ children }: { children: ReactNode }) => (
@@ -143,6 +144,14 @@ export interface SidebarProps {
   /** Open the keyboard-shortcuts dialog (? button in the footer/rail). */
   onOpenShortcuts?: () => void;
   notify: { state: NotifyState; hint: string; onToggle: () => void };
+  /** In-app notification center: recent events, unread count, and what the bell popover can do. */
+  notifications: {
+    entries: NotificationLogEntry[];
+    unread: number;
+    onRead: () => void;
+    onClear: () => void;
+    onOpen: (key: string) => void;
+  };
   /** Humanized graph-list/projects load failure, when one is known; shown with a Retry button. */
   loadError?: string;
   /** True while projects/graph lists have never loaded (enables the ~6s stalled-loading note). */
@@ -839,16 +848,59 @@ function ActivitySection({ activity }: { activity: NonNullable<SidebarProps["act
   );
 }
 
-function NotifyButton({ notify, iconOnly }: { notify: SidebarProps["notify"]; iconOnly?: boolean }) {
+function NotifyButton({ notify, history, iconOnly }: { notify: SidebarProps["notify"]; history: SidebarProps["notifications"]; iconOnly?: boolean }) {
   const { state } = notify;
-  const label = state === "on" ? "Notifications on (click to turn off)"
-    : state === "blocked" ? "Notifications blocked" : "Turn on notifications";
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => { if (!wrap.current?.contains(e.target as Node)) setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", onDown); document.removeEventListener("keydown", onKey); };
+  }, [open]);
+  const label = state === "on" ? "Notifications on"
+    : state === "blocked" ? "Notifications blocked" : "Notifications";
   return (
-    <button type="button" className={`iconbtn bell ${state}` + (iconOnly ? " rail-btn" : "")} aria-pressed={state === "on"}
-      aria-label={label} title={notify.hint ? `${label}: ${notify.hint}` : label} onClick={notify.onToggle}>
-      {state === "on" ? <Icon.Bell /> : <Icon.BellOff />}
-      {state === "blocked" && <span className="bell-dot" aria-hidden="true" />}
-    </button>
+    <span ref={wrap} className={iconOnly ? "rail-popwrap" : "notify-wrap"}>
+      <button type="button" className={`iconbtn bell ${state}` + (iconOnly ? " rail-btn" : "")}
+        aria-expanded={open} aria-haspopup="dialog" aria-label={`${label}${history.unread ? `, ${history.unread} unread` : ""}`}
+        title={notify.hint ? `${label}: ${notify.hint}` : label}
+        onClick={() => { if (!open) history.onRead(); setOpen((v) => !v); }}>
+        {state === "on" ? <Icon.Bell /> : <Icon.BellOff />}
+        {state === "blocked" && <span className="bell-dot" aria-hidden="true" />}
+        {history.unread > 0 && <span className="bell-count" aria-hidden="true">{history.unread > 9 ? "9+" : history.unread}</span>}
+      </button>
+      {open && (
+        <div className={iconOnly ? "rail-pop notify-pop rail" : "notify-pop"} role="dialog" aria-label="Notifications">
+          <div className="nm-head">
+            <span>Notifications</span>
+            <button type="button" className="iconbtn" aria-label="Clear notifications" title="Clear notifications"
+              disabled={!history.entries.length} onClick={history.onClear}><Icon.Trash /></button>
+          </div>
+          {history.entries.length === 0
+            ? <div className="nm-empty">Nothing yet. Run updates, failures and items that need you land here.</div>
+            : <ul className="nm-list">
+              {history.entries.map((e) => (
+                <li key={e.id}>
+                  <button type="button" className="nm-item" onClick={() => { history.onOpen(e.key); setOpen(false); }}>
+                    <span className={"nm-kind " + e.kind} aria-hidden="true" />
+                    <span className="nm-text"><span className="nm-title">{e.title}</span><span className="nm-body">{e.body}</span></span>
+                    <span className="nm-time">{historyTime(e.time)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>}
+          <div className="nm-foot">
+            <button type="button" className="nm-toggle" aria-pressed={state === "on"} onClick={notify.onToggle}>
+              {state === "on" ? <Icon.Bell /> : <Icon.BellOff />}
+              {state === "on" ? "Browser notifications on" : state === "blocked" ? "Browser notifications blocked" : "Turn on browser notifications"}
+            </button>
+          </div>
+        </div>
+      )}
+    </span>
   );
 }
 
@@ -1148,7 +1200,7 @@ export function Sidebar(p: SidebarProps) {
           <button type="button" className="iconbtn rail-btn" title="Library — templates and parts" aria-label="Library"
             onClick={() => p.onOpenLibrary?.()}><Icon.Library /></button>
           <div className="rail-spacer" />
-          <NotifyButton notify={p.notify} iconOnly />
+          <NotifyButton notify={p.notify} history={p.notifications} iconOnly />
           <button type="button" className="iconbtn rail-btn" title="Settings" aria-label="Settings" onClick={(e) => p.onOpenSettings(e.currentTarget)}><Icon.Gear /></button>
           <button type="button" className="iconbtn rail-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => p.onOpenShortcuts?.()}><span aria-hidden="true" style={{ fontWeight: 700 }}>?</span></button>
         </div>
@@ -1274,7 +1326,7 @@ export function Sidebar(p: SidebarProps) {
           <div className="foot-row">
             <button type="button" className="foot-btn" onClick={(e) => p.onOpenSettings(e.currentTarget)}><Icon.Gear /> Settings</button>
             <button type="button" className="foot-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" onClick={() => p.onOpenShortcuts?.()}><span aria-hidden="true" style={{ fontWeight: 700 }}>?</span> Shortcuts</button>
-            <NotifyButton notify={p.notify} />
+            <NotifyButton notify={p.notify} history={p.notifications} />
           </div>
           {p.notify.hint && <div className="foot-note" role="status">{p.notify.hint}</div>}
         </div>

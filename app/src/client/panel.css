@@ -101,6 +101,39 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 
 /* tool/reasoning timeline groups (timeline.css) sit tight above the assistant text they led to */
 .panel .convo .col > .tl { margin-bottom: -8px; }
+/* Wrapper per rendered block: layout-transparent, used by find/outline jump and match highlight. */
+.panel .convo .col > .cb { display: contents; }
+.panel .convo .col > .cb > * { min-width: 0; max-width: 100%; }
+.panel .convo .col > .cb > .tl { margin-bottom: -8px; }
+.cb[data-find="hit"] > * { background: color-mix(in srgb, var(--attention) 10%, transparent); border-radius: var(--radius-sm); }
+.cb[data-find="active"] > * { outline: 2px solid var(--attention); outline-offset: 2px; border-radius: var(--radius-sm); }
+/* Conversation find bar + outline, pinned to the top of the transcript. */
+.conv-tools {
+  position: sticky; top: 0; z-index: 3; display: flex; align-items: center; gap: 6px;
+  min-height: 26px; padding: 2px 0; background: var(--bg);
+}
+.conv-tools .iconbtn { width: 26px; height: 26px; min-height: 26px; }
+.conv-find {
+  display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0;
+  padding: 1px 4px 1px 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface);
+}
+.conv-find input {
+  flex: 1; min-width: 0; border: 0; background: transparent; color: var(--text);
+  font: inherit; font-size: 12.5px; outline: none;
+}
+.cf-count { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.conv-outline { position: relative; }
+.conv-outline-list {
+  position: absolute; top: calc(100% + 4px); left: 0; z-index: 5; width: min(320px, 70vw); max-height: 50vh;
+  overflow-y: auto; margin: 0; padding: 4px; list-style: none;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow-pop);
+}
+.conv-outline-list button {
+  display: block; width: 100%; padding: 5px 7px; background: transparent; border-color: transparent;
+  text-align: left; font-size: 12px; color: var(--text); border-radius: var(--radius-sm);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.conv-outline-list button:hover { background: var(--bg-hover); }
 
 /* CSS-only spinner */
 .panel .spin {

@@ -24,7 +24,8 @@ const sidebarProps = (overrides: Partial<SidebarProps> = {}): SidebarProps => ({
   onOpen: vi.fn(), onProjectAdded: vi.fn(), onProjectRemoved: vi.fn(),
   onGraphDeleted: vi.fn(), onNewGraph: vi.fn(), onGraphStatusChanged: vi.fn(),
   activity: null, collapsed: false, onToggleCollapsed: vi.fn(), railAlert: null,
-  onOpenSettings: vi.fn(), notify: { state: "off", hint: "", onToggle: vi.fn() }, ...overrides,
+  onOpenSettings: vi.fn(), notify: { state: "off", hint: "", onToggle: vi.fn() },
+  notifications: { entries: [], unread: 0, onRead: vi.fn(), onClear: vi.fn(), onOpen: vi.fn() }, ...overrides,
 });
 
 // React Flow needs layout/browser APIs to mount. SSR exercises the Canvas's documented graph,

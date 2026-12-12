@@ -469,13 +469,60 @@ button.sb-scope .chev svg.ic { width: 7px; height: 7px; }
 .sb-note { padding: 4px 10px 8px; color: var(--muted); font-size: 12px; }
 
 /* footer: Settings + notification bell, muted until hover */
-.sb-foot { flex: none; padding: 6px 8px 8px; border-top: 1px solid var(--line-soft); }
+.sb-foot { position: relative; flex: none; padding: 6px 8px 8px; border-top: 1px solid var(--line-soft); }
 .foot-row { display: flex; align-items: center; gap: 4px; }
 button.foot-btn { flex: 1; justify-content: flex-start; gap: 8px; padding: 4px 8px; background: transparent; border-color: transparent; color: var(--muted); font-size: 13px; }
 button.foot-btn:hover:not(:disabled) { background: var(--bg-active); color: var(--text); }
 button.bell { color: var(--muted); position: relative; }
 button.bell.on { color: var(--text); }
 button.bell .bell-dot { position: absolute; top: 3px; right: 3px; width: 6px; height: 6px; border-radius: 50%; background: var(--attention); }
+
+/* Notification center popover above the bell. */
+.notify-wrap { display: inline-flex; }
+.bell-count {
+  position: absolute; top: -3px; right: -3px; min-width: 14px; height: 14px; padding: 0 3px;
+  border-radius: 7px; background: var(--attention); color: var(--on-status);
+  font-size: 9px; line-height: 14px; text-align: center; font-weight: 700;
+}
+.notify-pop {
+  position: absolute; bottom: calc(100% + 8px); left: 8px; right: 8px; z-index: 40;
+  width: auto; max-height: min(60vh, 420px);
+  display: flex; flex-direction: column;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow-pop); transform-origin: bottom right;
+  animation: menu-in var(--dur-micro) var(--ease-out);
+}
+.notify-pop.rail { position: fixed; left: 56px; top: auto; bottom: 132px; right: auto; transform-origin: bottom left; }
+.nm-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px 6px;
+  font-size: 11px; font-weight: 600; letter-spacing: .02em; color: var(--muted); text-transform: uppercase;
+}
+.nm-head .iconbtn { width: 24px; height: 24px; min-height: 24px; }
+.nm-list { list-style: none; margin: 0; padding: 0 4px 4px; overflow-y: auto; }
+.nm-item {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 7px 8px;
+  background: transparent; border-color: transparent; text-align: left; border-radius: var(--radius-sm);
+}
+.nm-item:hover { background: var(--bg-hover); }
+.nm-kind { flex: none; width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; background: var(--muted); }
+.nm-kind.needs-you { background: var(--attention); }
+.nm-kind.failed { background: var(--failed); }
+.nm-kind.done { background: var(--done); }
+.nm-kind.architect { background: var(--arch); }
+.nm-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.nm-title { font-size: 12.5px; font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nm-body {
+  font-size: 11.5px; color: var(--muted); overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+.nm-time { flex: none; font-size: 10.5px; color: var(--muted); }
+.nm-empty { padding: 10px 12px 14px; font-size: 12px; color: var(--muted); }
+.nm-foot { border-top: 1px solid var(--line-soft); padding: 4px; }
+.nm-toggle {
+  display: flex; align-items: center; gap: 7px; width: 100%; padding: 6px 8px;
+  background: transparent; border-color: transparent; color: var(--muted); font-size: 12px;
+}
+.nm-toggle:hover { background: var(--bg-hover); color: var(--text); }
 .foot-note { padding: 4px 8px 2px; color: var(--muted); font-size: 12px; line-height: 1.4; }
 
 /* collapsed icon rail: same quiet buttons */

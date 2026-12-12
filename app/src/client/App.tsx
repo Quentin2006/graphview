@@ -17,6 +17,7 @@ import { diffGraph } from "../shared/graphdiff.ts";
 import { ProposalDiff } from "./ProposalDiff.tsx";
 import {
   disableNotifications, enableNotifications, getNotifyPrefs, notifyPermission, updateTabAttention, useNotifier,
+  useNotificationHistory,
   type GraphSnapshot, type NotifyPermission,
 } from "./notifications.ts";
 import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } from "./Panels.tsx";
@@ -825,6 +826,7 @@ export function App() {
   const [notifyOn, setNotifyOn] = useState(() => getNotifyPrefs().enabled);
   const [notifyPerm, setNotifyPerm] = useState<NotifyPermission>(() => notifyPermission());
   const [notifyHint, setNotifyHint] = useState("");
+  const notificationCenter = useNotificationHistory();
 
   const projectId = current?.projectId ?? null;
   const name = current?.name ?? null;
@@ -1918,7 +1920,14 @@ export function App() {
       onOpenLibrary={() => setLibraryOpen(true)}
       onOpenShortcuts={() => setShortcutsOpen(true)}
       openProjectsNonce={openProjectsNonce}
-      notify={{ state: notifyState, hint: notifyHintShown, onToggle: () => void toggleNotify() }} />
+      notify={{ state: notifyState, hint: notifyHintShown, onToggle: () => void toggleNotify() }}
+      notifications={{
+        entries: notificationCenter.entries,
+        unread: notificationCenter.unread,
+        onRead: notificationCenter.markRead,
+        onClear: notificationCenter.clear,
+        onOpen: openFromNotification,
+      }} />
   );
 
   // Drag handle on the sidebar's right edge (expanded desktop only; the phone drawer is fixed-width).

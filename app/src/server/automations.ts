@@ -2,13 +2,15 @@
 // this service into the app). Records persist in <configDir>/automations.json (atomic writes,
 // tolerant load); timers mirror run.ts armResumes; an engine is resolved per project through the
 // injected engineFor dep (production wiring wraps projects.get()).
-import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { copyFile, lstat, mkdir, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
+  AUTOMATION_MAX_HISTORY, AUTOMATION_WEBHOOK_MAX_BYTES,
   automationDateKey, checkAutomation, nextRunAfter,
-  type AutomationCreateInput, type AutomationOutcome, type AutomationOutcomeKind, type AutomationRecord, type AutomationSchedule, type AutomationTarget, type AutomationTrigger,
+  type AutomationCreateInput, type AutomationEvent, type AutomationEventState, type AutomationOutcome, type AutomationOutcomeKind, type AutomationOverlapPolicy, type AutomationRecord, type AutomationSchedule, type AutomationTarget, type AutomationTrigger,
 } from "../shared/automations.ts";
 import { validateGraph } from "../shared/validate.ts";
 import type { ArchitectAction, LiveRunState } from "../shared/runstate.ts";
@@ -22,8 +24,8 @@ import type { LibraryStore } from "./library.ts";
 /** Bad input to the automation service; `errors` go to the client as {errors} (next slice's routes). */
 export class AutomationError extends Error {
   readonly errors: string[];
-  readonly status: 400 | 404;
-  constructor(errors: string[] | string, status: 400 | 404 = 400) {
+  readonly status: 400 | 401 | 404 | 413;
+  constructor(errors: string[] | string, status: 400 | 401 | 404 | 413 = 400) {
     const list = Array.isArray(errors) ? errors : [errors];
     super(list.join("; "));
     this.errors = list;
@@ -35,6 +37,8 @@ export class AutomationError extends Error {
 export interface AutomationRunLike {
   startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   runView?(name: string): Promise<LiveRunState | null>;
+  /** Used by overlap "cancel-running" to stop the running target before starting the new fire. */
+  pauseRun?(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   recordAction?(name: string, action: Omit<ArchitectAction, "id" | "time">): Promise<unknown>;
 }
 
@@ -58,13 +62,51 @@ export interface AutomationServiceOptions {
   clearTimer?: (handle: unknown) => void;
   /** Per-automation daily fire cap; defaults to the global run setting automationMaxRunsPerDay. */
   maxRunsPerDay?: () => number;
+  /** Resolve a local branch ref to its commit sha (null when missing); defaults to `git rev-parse`. */
+  readGitRef?: (projectDir: string, branch: string) => Promise<string | null>;
   log?: (msg: string) => void;
 }
 
-const OUTCOME_KINDS: readonly AutomationOutcomeKind[] = ["started", "skipped-running", "skipped-cap", "error"];
-const TRIGGERS: readonly AutomationTrigger[] = ["schedule", "manual", "overdue"];
+const OUTCOME_KINDS: readonly AutomationOutcomeKind[] = ["started", "skipped-running", "skipped-cap", "queued", "debounced", "error"];
+const TRIGGERS: readonly AutomationTrigger[] = ["schedule", "manual", "overdue", "webhook", "graph-finished", "git-ref"];
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const MAX_TIMER_MS = 2_147_483_647;
+const FINISH_POLL_MS = 60_000;
+const QUEUE_DRAIN_MS = 15_000;
+const TERMINAL_STATUSES = new Set(["done", "finished", "attention"]);
+
+const defaultReadGitRef = (dir: string, branch: string): Promise<string | null> =>
+  new Promise((resolve) => {
+    execFile("git", ["rev-parse", "--verify", `refs/heads/${branch}`], { cwd: dir }, (err, stdout) => {
+      resolve(err ? null : stdout.trim() || null);
+    });
+  });
+/** Length-checked constant-time string compare (token and HMAC checks). */
+const safeEqual = (a: string, b: string): boolean => {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+};
+
+const parseOutcome = (raw: unknown): AutomationOutcome | undefined => {
+  if (!isObj(raw) || !(OUTCOME_KINDS as readonly string[]).includes(raw.kind as string) || typeof raw.at !== "string") return undefined;
+  return {
+    kind: raw.kind as AutomationOutcomeKind, at: raw.at as string,
+    trigger: (TRIGGERS as readonly string[]).includes(raw.trigger as string) ? (raw.trigger as AutomationTrigger) : "schedule",
+    ...(typeof raw.graphName === "string" ? { graphName: raw.graphName } : {}),
+    ...(typeof raw.message === "string" ? { message: raw.message } : {}),
+  };
+};
+
+const parseEventState = (raw: unknown): AutomationEventState | undefined => {
+  if (!isObj(raw)) return undefined;
+  const state: AutomationEventState = {};
+  if (typeof raw.lastSeen === "string") state.lastSeen = raw.lastSeen;
+  if (typeof raw.lastEventAt === "string" && !Number.isNaN(Date.parse(raw.lastEventAt))) state.lastEventAt = raw.lastEventAt;
+  if (isObj(raw.pending) && typeof raw.pending.at === "string" && (TRIGGERS as readonly string[]).includes(raw.pending.trigger as string))
+    state.pending = { trigger: raw.pending.trigger as AutomationTrigger, at: raw.pending.at };
+  return Object.keys(state).length ? state : undefined;
+};
 
 const cloneTarget = (t: AutomationTarget): AutomationTarget => ({ kind: t.kind, name: t.name });
 const cloneSchedule = (s: AutomationSchedule): AutomationSchedule =>
@@ -80,7 +122,9 @@ export class AutomationService {
   readonly #log: (msg: string) => void;
   readonly #timerSet: (cb: () => void, ms: number) => unknown;
   readonly #timerClear: (handle: unknown) => void;
+  readonly #readGitRef: (projectDir: string, branch: string) => Promise<string | null>;
   #records = new Map<string, AutomationRecord>();
+  /** Timer handles by `<automation id>:<schedule|event|drain>`. */
   #timers = new Map<string, unknown>();
   #loaded = false;
   #closed = false;
@@ -95,6 +139,7 @@ export class AutomationService {
     this.#log = opts.log ?? ((m) => console.log(`[graphview] ${m}`));
     this.#timerSet = opts.setTimer ?? ((cb, ms) => setTimeout(cb, ms));
     this.#timerClear = opts.clearTimer ?? ((h) => clearTimeout(h as NodeJS.Timeout));
+    this.#readGitRef = opts.readGitRef ?? defaultReadGitRef;
   }
 
   #serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -112,35 +157,41 @@ export class AutomationService {
 
   #parseRecord(raw: unknown): AutomationRecord | null {
     if (!isObj(raw)) return null;
-    const errors = checkAutomation({ name: raw.name, projectId: raw.projectId, enabled: raw.enabled, target: raw.target, schedule: raw.schedule, goal: raw.goal });
+    const errors = checkAutomation({
+      name: raw.name, projectId: raw.projectId, enabled: raw.enabled, target: raw.target,
+      schedule: raw.schedule, event: raw.event, goal: raw.goal,
+    });
     if (errors.length) return null;
     if (typeof raw.id !== "string" || raw.id.trim() === "") return null;
-    if (typeof raw.nextRunAt !== "string" || Number.isNaN(Date.parse(raw.nextRunAt))) return null;
+    const schedule = raw.schedule !== undefined && raw.schedule !== null ? cloneSchedule(raw.schedule as AutomationSchedule) : undefined;
+    const event = raw.event !== undefined && raw.event !== null ? structuredClone(raw.event as AutomationEvent) : undefined;
+    // A webhook trigger is useless without its URL secret: reject the record rather than load a
+    // half-configured trigger that could never authenticate.
+    if (event?.type === "webhook" && !event.token) return null;
+    if (schedule) {
+      if (typeof raw.nextRunAt !== "string" || Number.isNaN(Date.parse(raw.nextRunAt))) return null;
+    } else if (raw.nextRunAt !== null && raw.nextRunAt !== undefined) return null;
     const runsToday = isObj(raw.runsToday) && typeof raw.runsToday.date === "string" && raw.runsToday.date !== ""
       && Number.isInteger(raw.runsToday.count) && (raw.runsToday.count as number) >= 0
       ? { date: raw.runsToday.date as string, count: raw.runsToday.count as number }
       : { date: automationDateKey(this.#now()), count: 0 };
-    let lastOutcome: AutomationOutcome | undefined;
-    if (isObj(raw.lastOutcome) && (OUTCOME_KINDS as readonly string[]).includes(raw.lastOutcome.kind as string) && typeof raw.lastOutcome.at === "string") {
-      const o = raw.lastOutcome;
-      lastOutcome = {
-        kind: o.kind as AutomationOutcomeKind, at: o.at as string,
-        trigger: (TRIGGERS as readonly string[]).includes(o.trigger as string) ? (o.trigger as AutomationTrigger) : "schedule",
-        ...(typeof o.graphName === "string" ? { graphName: o.graphName } : {}),
-        ...(typeof o.message === "string" ? { message: o.message } : {}),
-      };
-    }
+    const lastOutcome = parseOutcome(raw.lastOutcome);
+    const eventState = parseEventState(raw.eventState);
+    const history = Array.isArray(raw.history) ? raw.history.map(parseOutcome).filter((o): o is AutomationOutcome => !!o).slice(-AUTOMATION_MAX_HISTORY) : undefined;
     return {
       id: raw.id as string,
       name: (raw.name as string).trim(),
       projectId: raw.projectId as string,
       enabled: raw.enabled !== false,
       target: cloneTarget(raw.target as AutomationTarget),
-      schedule: cloneSchedule(raw.schedule as AutomationSchedule),
+      ...(schedule ? { schedule } : {}),
+      ...(event ? { event } : {}),
+      ...(eventState ? { eventState } : {}),
       ...(cleanGoal(raw.goal) ? { goal: cleanGoal(raw.goal) } : {}),
-      nextRunAt: raw.nextRunAt as string,
+      nextRunAt: schedule ? (raw.nextRunAt as string) : null,
       lastRunAt: typeof raw.lastRunAt === "string" && !Number.isNaN(Date.parse(raw.lastRunAt)) ? raw.lastRunAt : null,
       ...(lastOutcome ? { lastOutcome } : {}),
+      ...(history?.length ? { history } : {}),
       runsToday,
       ...(typeof raw.lastTriggerKey === "string" && raw.lastTriggerKey !== "" ? { lastTriggerKey: raw.lastTriggerKey } : {}),
     };
@@ -189,25 +240,59 @@ export class AutomationService {
 
   // ---- timers --------------------------------------------------------------
 
-  #clearTimer(id: string): void {
-    const timer = this.#timers.get(id);
+  #clearTimer(key: string): void {
+    const timer = this.#timers.get(key);
     if (timer !== undefined) this.#timerClear(timer);
-    this.#timers.delete(id);
+    this.#timers.delete(key);
   }
 
-  #arm(rec: AutomationRecord): void {
-    this.#clearTimer(rec.id);
-    if (this.#closed || !rec.enabled) return;
+  #clearTimers(id: string): void {
+    for (const key of [...this.#timers.keys()]) if (key.startsWith(`${id}:`)) this.#clearTimer(key);
+  }
+
+  #setTimer(key: string, cb: () => void, ms: number): void {
+    const handle = this.#timerSet(() => {
+      this.#timers.delete(key);
+      cb();
+    }, Math.min(Math.max(ms, 1), MAX_TIMER_MS));
+    if (handle && typeof (handle as { unref?: unknown }).unref === "function") (handle as { unref: () => void }).unref();
+    this.#timers.set(key, handle);
+  }
+
+  #armSchedule(rec: AutomationRecord): void {
+    this.#clearTimer(`${rec.id}:schedule`);
+    if (this.#closed || !rec.enabled || !rec.schedule || rec.nextRunAt === null) return;
     const due = Date.parse(rec.nextRunAt) - this.#now().getTime();
     if (Number.isNaN(due)) return;
     // Cap at MAX_TIMER_MS (~24.9d; intervals allow 30d): the wake callback re-arms via
     // #fireDueLocked's not-yet-due tail, so a capped wake keeps the chain alive.
-    const handle = this.#timerSet(() => {
-      this.#timers.delete(rec.id);
+    this.#setTimer(`${rec.id}:schedule`, () => {
       void this.fireDue(this.#now()).catch((e) => this.#log(`automation timer failed: ${(e as Error).message}`));
-    }, Math.min(Math.max(due, 1), MAX_TIMER_MS));
-    if (handle && typeof (handle as { unref?: unknown }).unref === "function") (handle as { unref: () => void }).unref();
-    this.#timers.set(rec.id, handle);
+    }, due);
+  }
+
+  #armEvent(rec: AutomationRecord): void {
+    this.#clearTimer(`${rec.id}:event`);
+    const event = rec.event;
+    if (this.#closed || !rec.enabled || !event || event.type === "webhook") return;
+    const ms = event.type === "git-ref" ? event.everyMinutes * 60_000 : FINISH_POLL_MS;
+    this.#setTimer(`${rec.id}:event`, () => {
+      void this.pollEvent(rec.id).catch((e) => this.#log(`automation event poll failed: ${(e as Error).message}`));
+    }, ms);
+  }
+
+  #armDrain(rec: AutomationRecord): void {
+    this.#clearTimer(`${rec.id}:drain`);
+    if (this.#closed || !rec.enabled || !rec.eventState?.pending) return;
+    this.#setTimer(`${rec.id}:drain`, () => {
+      void this.drainQueue(rec.id).catch((e) => this.#log(`automation queue drain failed: ${(e as Error).message}`));
+    }, QUEUE_DRAIN_MS);
+  }
+
+  #arm(rec: AutomationRecord): void {
+    this.#armSchedule(rec);
+    this.#armEvent(rec);
+    this.#armDrain(rec);
   }
 
   /** Stop every timer. Fires already running finish; later arm() calls are no-ops. */
@@ -263,15 +348,18 @@ export class AutomationService {
       const v = input as AutomationCreateInput;
       const now = this.#now();
       const goal = cleanGoal(v.goal);
+      const schedule = v.schedule ? cloneSchedule(v.schedule) : undefined;
+      const event = this.#prepareEvent(v.event, undefined);
       const rec: AutomationRecord = {
         id: randomUUID(),
         name: v.name.trim(),
         projectId: v.projectId,
         enabled: v.enabled ?? true,
         target: cloneTarget(v.target),
-        schedule: cloneSchedule(v.schedule),
+        ...(schedule ? { schedule } : {}),
+        ...(event ? { event } : {}),
         ...(goal ? { goal } : {}),
-        nextRunAt: nextRunAfter(v.schedule, now).toISOString(),
+        nextRunAt: schedule ? nextRunAfter(schedule, now).toISOString() : null,
         lastRunAt: null,
         runsToday: { date: automationDateKey(now), count: 0 },
       };
@@ -288,26 +376,32 @@ export class AutomationService {
       const rec = this.#mustGetLocked(id);
       if (!isObj(patch)) throw new AutomationError("patch must be an object");
       const p = patch as Record<string, unknown>;
+      const schedule = p.schedule === null ? undefined : p.schedule !== undefined ? cloneSchedule(p.schedule as AutomationSchedule) : rec.schedule;
+      const event = p.event === null ? undefined : p.event !== undefined ? this.#prepareEvent(p.event as AutomationEvent, rec.event) : rec.event;
       const merged = {
         name: p.name !== undefined ? p.name : rec.name,
         projectId: p.projectId !== undefined ? p.projectId : rec.projectId,
         enabled: p.enabled !== undefined ? p.enabled : rec.enabled,
         target: p.target !== undefined ? p.target : rec.target,
-        schedule: p.schedule !== undefined ? p.schedule : rec.schedule,
+        schedule,
+        event,
         goal: p.goal === null ? undefined : p.goal !== undefined ? p.goal : rec.goal,
       };
       const errors = checkAutomation(merged);
       if (errors.length) throw new AutomationError(errors);
-      const scheduleChanged = JSON.stringify(rec.schedule) !== JSON.stringify(merged.schedule);
+      const scheduleChanged = JSON.stringify(rec.schedule) !== JSON.stringify(schedule);
+      const eventChanged = JSON.stringify(rec.event) !== JSON.stringify(event);
       const goal = cleanGoal(merged.goal);
       rec.name = (merged.name as string).trim();
       rec.projectId = merged.projectId as string;
       rec.enabled = merged.enabled as boolean;
       rec.target = cloneTarget(merged.target as AutomationTarget);
-      rec.schedule = cloneSchedule(merged.schedule as AutomationSchedule);
+      if (schedule) rec.schedule = schedule; else delete rec.schedule;
+      if (event) rec.event = event; else delete rec.event;
+      if (eventChanged) delete rec.eventState; // lastSeen belongs to the old watched ref/status
       if (goal) rec.goal = goal; else delete rec.goal;
       const now = this.#now();
-      if (scheduleChanged) rec.nextRunAt = nextRunAfter(rec.schedule, now).toISOString();
+      if (scheduleChanged) rec.nextRunAt = schedule ? nextRunAfter(schedule, now).toISOString() : null;
       await this.#saveLocked();
       await this.#reconcileLocked(rec, now);
       return structuredClone(rec);
@@ -319,7 +413,7 @@ export class AutomationService {
       await this.#loadLocked();
       this.#mustGetLocked(id);
       this.#records.delete(id);
-      this.#clearTimer(id);
+      this.#clearTimers(id);
       await this.#saveLocked();
     });
   }
@@ -336,10 +430,10 @@ export class AutomationService {
     });
   }
 
-  /** After an edit/enable: fire once when overdue (enabled only), otherwise just (re)arm. */
+  /** After an edit/enable: fire once when a scheduled automation is overdue (enabled only), otherwise just (re)arm. */
   async #reconcileLocked(rec: AutomationRecord, now: Date, trigger: AutomationTrigger = "schedule"): Promise<void> {
-    if (!rec.enabled) { this.#clearTimer(rec.id); return; }
-    if (Date.parse(rec.nextRunAt) <= now.getTime()) await this.#fireDueLocked(now, trigger);
+    if (!rec.enabled) { this.#clearTimers(rec.id); return; }
+    if (rec.schedule && rec.nextRunAt !== null && Date.parse(rec.nextRunAt) <= now.getTime()) await this.#fireDueLocked(now, trigger);
     else this.#arm(rec);
   }
 
@@ -371,6 +465,7 @@ export class AutomationService {
     const fired: AutomationRecord[] = [];
     for (const rec of [...this.#records.values()]) {
       if (!rec.enabled || this.#closed) continue;
+      if (!rec.schedule || rec.nextRunAt === null) continue; // event-only: nothing on the schedule clock
       const dueAt = Date.parse(rec.nextRunAt);
       if (Number.isNaN(dueAt)) continue;
       if (dueAt > now.getTime()) {
@@ -396,10 +491,12 @@ export class AutomationService {
 
   /** Next slot strictly after `now`, interval phase anchored at the previous slot. */
   #advanceLocked(rec: AutomationRecord, prevNextRunAt: string, now: Date): Date {
-    if (rec.schedule.type === "daily") return nextRunAfter(rec.schedule, now);
-    const step = rec.schedule.everyMinutes * 60_000;
+    const schedule = rec.schedule;
+    if (!schedule) throw new Error(`automation "${rec.name}" advanced without a schedule`);
+    if (schedule.type === "daily") return nextRunAfter(schedule, now);
+    const step = schedule.everyMinutes * 60_000;
     const anchor = Date.parse(prevNextRunAt);
-    let next = nextRunAfter(rec.schedule, new Date(Number.isNaN(anchor) ? now.getTime() : anchor));
+    let next = nextRunAfter(schedule, new Date(Number.isNaN(anchor) ? now.getTime() : anchor));
     while (next.getTime() <= now.getTime()) next = new Date(next.getTime() + step);
     return next;
   }
@@ -419,7 +516,11 @@ export class AutomationService {
   }
 
   /** One fire: cap check, claim+persist, execute, persist the outcome, record the action, rearm. Caller holds the serial lock. */
-  async #fireLocked(rec: AutomationRecord, trigger: AutomationTrigger, now: Date): Promise<AutomationOutcome> {
+  async #fireLocked(rec: AutomationRecord, trigger: AutomationTrigger, now: Date, opts: { overlap?: AutomationOverlapPolicy } = {}): Promise<AutomationOutcome> {
+    if (opts.overlap) {
+      const gate = await this.#overlapGateLocked(rec, opts.overlap, trigger, now);
+      if (gate) return gate;
+    }
     const at = now.toISOString();
     const prevNextRunAt = rec.nextRunAt;
     const dateKey = automationDateKey(now);
@@ -434,8 +535,9 @@ export class AutomationService {
     // slot on restart (the slot's nextRunAt is already past `now` after the claim).
     // A crash after the claim but before execution loses the slot — accepted, and far
     // better than a duplicate run. If the claim save fails we must not execute at all.
-    rec.lastTriggerKey = trigger === "manual" ? `manual:${at}` : `schedule:${prevNextRunAt}`;
-    if (trigger !== "manual") rec.nextRunAt = this.#advanceLocked(rec, prevNextRunAt, now).toISOString();
+    const scheduled = (trigger === "schedule" || trigger === "overdue") && rec.schedule !== undefined && prevNextRunAt !== null;
+    rec.lastTriggerKey = scheduled ? `schedule:${prevNextRunAt}` : `${trigger}:${at}`;
+    if (scheduled) rec.nextRunAt = this.#advanceLocked(rec, prevNextRunAt, now).toISOString();
     if (!capped) rec.runsToday.count++;
     await this.#saveLocked();
     if (capped) {
@@ -454,10 +556,171 @@ export class AutomationService {
     await this.#recordAction(handle, rec, outcome);
     rec.lastRunAt = at;
     rec.lastOutcome = outcome;
+    rec.history = [...(rec.history ?? []), outcome].slice(-AUTOMATION_MAX_HISTORY);
     // Trigger key / nextRunAt / runsToday were claimed above; persist the outcome now.
     await this.#saveLocked();
     this.#arm(rec);
     return outcome;
+  }
+
+  // ---- event triggers --------------------------------------------------------
+
+  /** Clone an event, generating the webhook URL secret when it is new (or kept from `prev`). */
+  #prepareEvent(event: AutomationEvent | undefined, prev: AutomationEvent | undefined): AutomationEvent | undefined {
+    if (!event) return undefined;
+    const e = structuredClone(event);
+    if (e.type === "webhook" && !e.token) e.token = prev?.type === "webhook" ? prev.token : randomBytes(32).toString("base64url");
+    return e;
+  }
+
+  /** Persist an outcome that started nothing (queued, debounced, refused overlap). Caller holds the lock. */
+  async #recordOutcomeLocked(rec: AutomationRecord, outcome: AutomationOutcome): Promise<void> {
+    rec.lastOutcome = outcome;
+    rec.history = [...(rec.history ?? []), outcome].slice(-AUTOMATION_MAX_HISTORY);
+    await this.#saveLocked();
+  }
+
+  async #statusLocked(rec: AutomationRecord, graphName: string): Promise<LiveRunState["status"] | null> {
+    const handle = await this.#engineFor(rec.projectId).catch(() => null);
+    if (!handle?.run.runView) return null;
+    return (await handle.run.runView(graphName).catch(() => null))?.status ?? null;
+  }
+
+  /** The graph this automation most recently acted on: the graph target, or the last template instance. */
+  #activeGraph(rec: AutomationRecord): string | undefined {
+    return rec.target.kind === "graph" ? rec.target.name : rec.lastOutcome?.graphName;
+  }
+
+  /**
+   * Overlap gate for an event fire. Returns an outcome when the fire was refused/queued,
+   * null when the normal start path should proceed (not running, or cancelled first).
+   */
+  async #overlapGateLocked(rec: AutomationRecord, policy: AutomationOverlapPolicy, trigger: AutomationTrigger, now: Date): Promise<AutomationOutcome | null> {
+    const graphName = this.#activeGraph(rec);
+    if (!graphName) return null;
+    const status = await this.#statusLocked(rec, graphName);
+    if (status !== "running") return null;
+    const at = now.toISOString();
+    if (policy === "skip") return null; // the normal start path records skipped-running
+    if (policy === "queue-one") {
+      if (rec.eventState?.pending) {
+        const outcome: AutomationOutcome = { kind: "skipped-running", at, trigger, graphName, message: `already queued one fire for "${graphName}"` };
+        await this.#recordOutcomeLocked(rec, outcome);
+        return outcome;
+      }
+      rec.eventState = { ...rec.eventState, pending: { trigger, at } };
+      const outcome: AutomationOutcome = { kind: "queued", at, trigger, graphName, message: `graph "${graphName}" is running; one fire queued` };
+      await this.#recordOutcomeLocked(rec, outcome);
+      this.#armDrain(rec);
+      return outcome;
+    }
+    // cancel-running: stop the current run, then let the normal start path start the new one.
+    const handle = await this.#engineFor(rec.projectId).catch(() => null);
+    const paused = handle?.run.pauseRun
+      ? await handle.run.pauseRun(graphName).catch((e: unknown) => ({ ok: false as const, error: (e as Error).message }))
+      : { ok: false as const, error: "the engine cannot pause a run" };
+    if (paused.ok) return null;
+    const outcome: AutomationOutcome = { kind: "error", at, trigger, graphName, message: `could not cancel "${graphName}": ${paused.error}` };
+    await this.#recordOutcomeLocked(rec, outcome);
+    return outcome;
+  }
+
+  /** Fire an event trigger: debounce, then the normal fire path with the trigger's overlap policy. Caller holds the lock. */
+  async #fireEventLocked(rec: AutomationRecord, trigger: AutomationTrigger, now: Date): Promise<AutomationOutcome> {
+    const debounce = rec.event?.debounceSeconds ?? 0;
+    const last = rec.eventState?.lastEventAt ? Date.parse(rec.eventState.lastEventAt) : NaN;
+    if (debounce > 0 && !Number.isNaN(last) && now.getTime() - last < debounce * 1000) {
+      const outcome: AutomationOutcome = { kind: "debounced", at: now.toISOString(), trigger, message: `inside the ${debounce}s debounce window` };
+      await this.#recordOutcomeLocked(rec, outcome);
+      return outcome;
+    }
+    rec.eventState = { ...rec.eventState, lastEventAt: now.toISOString() };
+    return this.#fireLocked(rec, trigger, now, { overlap: rec.event?.overlap ?? "skip" });
+  }
+
+  /**
+   * Incoming webhook: authenticate the URL token (constant-time), verify the optional
+   * HMAC-SHA256 signature of the raw body, then fire the matching automation.
+   */
+  handleWebhook(token: string, body: string, signature?: string): Promise<AutomationOutcome> {
+    return this.#serial(async () => {
+      await this.#loadLocked();
+      if (Buffer.byteLength(body) > AUTOMATION_WEBHOOK_MAX_BYTES)
+        throw new AutomationError(`webhook body too large (max ${AUTOMATION_WEBHOOK_MAX_BYTES} bytes)`, 413);
+      let match: AutomationRecord | undefined;
+      for (const rec of this.#records.values()) {
+        if (rec.event?.type === "webhook" && rec.event.token && safeEqual(rec.event.token, token)) match = rec;
+      }
+      if (!match || !match.enabled) throw new AutomationError("no such webhook", 404);
+      const event = match.event as Extract<AutomationEvent, { type: "webhook" }>;
+      if (event.hmacSecret) {
+        const given = (signature ?? "").trim().replace(/^sha256=/i, "").toLowerCase();
+        const expected = createHmac("sha256", event.hmacSecret).update(body).digest("hex");
+        if (!given || !safeEqual(expected, given)) throw new AutomationError("invalid webhook signature", 401);
+      }
+      return this.#fireEventLocked(match, "webhook", this.#now());
+    });
+  }
+
+  /** Poll one automation's event source (the timer callback, and a deterministic test seam). */
+  pollEvent(id: string): Promise<AutomationRecord | null> {
+    return this.#serial(async () => {
+      await this.#loadLocked();
+      const rec = this.#records.get(id);
+      if (!rec) return null;
+      const event = rec.event;
+      if (!rec.enabled || !event || event.type === "webhook") { this.#arm(rec); return structuredClone(rec); }
+      const now = this.#now();
+      try {
+        if (event.type === "git-ref") {
+          const handle = await this.#engineFor(rec.projectId).catch(() => null);
+          const rev = handle ? await this.#readGitRef(handle.projectDir, event.branch).catch(() => null) : null;
+          const prev = rec.eventState?.lastSeen;
+          if (prev === undefined) {
+            // First poll only records the current ref: a pre-existing commit is not a change.
+            rec.eventState = { ...rec.eventState, lastSeen: rev ?? "" };
+            await this.#saveLocked();
+          } else if (rev && rev !== prev) {
+            rec.eventState = { ...rec.eventState, lastSeen: rev };
+            await this.#saveLocked();
+            await this.#fireEventLocked(rec, "git-ref", now);
+          }
+        } else {
+          const status = await this.#statusLocked(rec, event.graphName);
+          if (status !== null) {
+            const prev = rec.eventState?.lastSeen;
+            rec.eventState = { ...rec.eventState, lastSeen: status };
+            const matches = event.status === "any" ? TERMINAL_STATUSES.has(status) : status === event.status;
+            if (prev !== undefined && prev !== status && matches) {
+              await this.#saveLocked();
+              await this.#fireEventLocked(rec, "graph-finished", now);
+            } else await this.#saveLocked();
+          }
+        }
+      } finally {
+        this.#arm(rec);
+      }
+      return structuredClone(rec);
+    });
+  }
+
+  /** Run the one queued fire once the target is no longer running (the drain timer, and a test seam). */
+  drainQueue(id: string): Promise<AutomationRecord> {
+    return this.#serial(async () => {
+      await this.#loadLocked();
+      const rec = this.#mustGetLocked(id);
+      const pending = rec.eventState?.pending;
+      if (!pending || !rec.enabled) { this.#arm(rec); return structuredClone(rec); }
+      const graphName = this.#activeGraph(rec);
+      const status = graphName ? await this.#statusLocked(rec, graphName) : null;
+      if (status === "running") { this.#arm(rec); return structuredClone(rec); }
+      const rest = { ...rec.eventState };
+      delete rest.pending;
+      rec.eventState = rest;
+      await this.#saveLocked();
+      await this.#fireLocked(rec, pending.trigger, this.#now(), { overlap: "skip" });
+      return structuredClone(rec);
+    });
   }
 
   async #executeLocked(

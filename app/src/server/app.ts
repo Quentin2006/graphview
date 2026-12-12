@@ -1919,6 +1919,22 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   // unsandboxed run_command, and an automation's startRun.
   const OTHER_HOST_EXEC_RE = /^\/graphs\/[^/]+\/(?:nodes\/[^/]+\/held|architect\/messages)$|^\/automations\/[^/]+\/run-now$/;
 
+  // Automation webhook ingress: the per-automation URL token is the credential, so the route is not
+  // project-scoped and needs no bearer auth (host/origin guards and the body limit still apply).
+  // Registered before the /api/:pid forwarder, which would otherwise treat "automations" as a project.
+  app.post("/api/automations/webhook/:token", async (c) => {
+    if (!automations) return c.json({ errors: ["automations are not available on this server"] }, 503);
+    const body = await c.req.text();
+    try {
+      const outcome = await automations.handleWebhook(c.req.param("token"), body, c.req.header("x-graphview-signature"));
+      return c.json({ ok: true, outcome });
+    } catch (e) {
+      if (e instanceof AutomationError) return c.json({ errors: e.errors }, e.status);
+      console.error(`[graphview] automation webhook error: ${(e as Error).name}`);
+      return c.json({ errors: ["internal error"] }, 500);
+    }
+  });
+
   // Every graph route again, under <prefix>/:pid/...; forwarded with the prefix stripped.
   // The same forwarder serves the legacy /api/projects mount and the versioned /api/v1/projects alias.
   const forwardProjectApi = (apiPrefix: string) => {

@@ -1620,6 +1620,20 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         : c.json({ errors: ["no held action for that node and taskId"] }, 404);
     });
 
+    // Undo one auto-pilot approval (only reversible ones: a local milestone merge still at the base tip).
+    api.post("/graphs/:name/autopilot/:id/undo", async (c) => {
+      const name = c.req.param("name");
+      const id = c.req.param("id");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!/^[0-9a-f-]{1,64}$/i.test(id)) return c.json({ errors: ["bad auto-pilot decision id"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      if (typeof engine.run.undoAutopilot !== "function") return c.json({ errors: ["undo is not available"] }, 409);
+      return keyed(name, async () => {
+        const undone = await engine.run.undoAutopilot(name, id);
+        return undone.ok ? c.json({ ok: true }) : c.json({ errors: [undone.error] }, 409);
+      });
+    });
+
     api.post("/graphs/:name/nodes/:node/retry", async (c) => {
       const name = c.req.param("name");
       const node = c.req.param("node");

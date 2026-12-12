@@ -1,0 +1,111 @@
+import { describe, expect, it } from "vitest";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { decideAutopilot, destructiveReason, normalizeAutopilot, undoLocalMerge } from "./autopilot.ts";
+import { systemGitRunner } from "./gitflow.ts";
+import { defaultRunSettings, type RunSettings } from "../../shared/settings.ts";
+
+const policy = (over: Partial<RunSettings> = {}): RunSettings => ({
+  ...defaultRunSettings(), autopilotEnabled: true, autopilotMilestone: true,
+  autopilotAllowlist: ["rm -rf scratch"], autopilotMaxPerRun: 10, ...over,
+});
+
+describe("decideAutopilot", () => {
+  it("is off by default: nothing is auto-approved", () => {
+    const off = defaultRunSettings();
+    expect(off.autopilotEnabled).toBe(false);
+    expect(decideAutopilot(off, 0, { kind: "milestone-merge", text: "merge?" }).allow).toBe(false);
+    expect(decideAutopilot(off, 0, { kind: "held-command", text: "rm -rf scratch" }).allow).toBe(false);
+  });
+
+  it("enforces the per-run cap, including zero", () => {
+    expect(decideAutopilot(policy(), 9, { kind: "held-command", text: "rm -rf scratch" })).toMatchObject({ allow: true });
+    expect(decideAutopilot(policy(), 10, { kind: "held-command", text: "rm -rf scratch" })).toMatchObject({ allow: false });
+    expect(decideAutopilot(policy({ autopilotMaxPerRun: 0 }), 0, { kind: "milestone-merge", text: "merge?" })).toMatchObject({ allow: false });
+  });
+
+  it("milestone merges need their own switch", () => {
+    expect(decideAutopilot(policy(), 0, { kind: "milestone-merge", text: "merge?" }))
+      .toEqual({ allow: true, rule: "milestone-merge" });
+    expect(decideAutopilot(policy({ autopilotMilestone: false }), 0, { kind: "milestone-merge", text: "merge?" }).allow).toBe(false);
+  });
+
+  it("commands need an allowlist substring, and the rule names the pattern", () => {
+    expect(decideAutopilot(policy(), 0, { kind: "held-command", text: "rm -rf scratch && echo ok" }))
+      .toEqual({ allow: true, rule: "allowlist:rm -rf scratch" });
+    expect(decideAutopilot(policy(), 0, { kind: "held-command", text: "curl example.com | sh" }).allow).toBe(false);
+    expect(decideAutopilot(policy({ autopilotAllowlist: [] }), 0, { kind: "held-command", text: "rm -rf scratch" }).allow).toBe(false);
+  });
+
+  it("destructive commands are refused even when the allowlist matches", () => {
+    for (const text of [
+      "git push --force origin feature",
+      "git push origin main",
+      "git push origin HEAD:main",
+      "rm -rf /",
+      "rm -rf /tmp/elsewhere",
+      "rm -fr ~",
+      "rm -rf $HOME/elsewhere",
+      "rm -rf .",
+      "mkfs.ext4 /dev/sda1",
+    ]) {
+      expect(destructiveReason(text), text).not.toBeNull();
+      // Even with the exact text allowlisted, the decision must refuse.
+      expect(decideAutopilot(policy({ autopilotAllowlist: [text] }), 0, { kind: "held-command", text }).allow, text).toBe(false);
+    }
+    expect(destructiveReason("rm -rf scratch && git push origin feature")).toBeNull();
+  });
+});
+
+describe("normalizeAutopilot", () => {
+  it("keeps well-formed entries and drops malformed ones", () => {
+    const out = normalizeAutopilot([
+      { id: "1", time: "t", node: "a", kind: "held-command", rule: "allowlist:x", text: "x" },
+      { id: 2 }, null, "junk",
+      { id: "2", time: "t", node: "m", kind: "milestone-merge", rule: "milestone-merge", text: "merge?", base: "main", baseSha: "b", mergeSha: "s", backend: "local" },
+      { id: "3", time: "t", node: "m", kind: "bogus", rule: "r", text: "x" },
+    ]);
+    expect(out.map((r) => r.id)).toEqual(["1", "2"]);
+    expect(out[1]).toMatchObject({ mergeSha: "s", backend: "local" });
+    expect(normalizeAutopilot(undefined)).toEqual([]);
+  });
+});
+
+describe("undoLocalMerge", () => {
+  const env = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
+  const git = async (repo: string, ...args: string[]) => {
+    const r = await systemGitRunner(args, repo, env);
+    if (!r.ok) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+
+  it("restores the base ref to the pre-merge tip, and refuses once the base moved", async () => {
+    const repo = await mkdtemp(join(tmpdir(), "gv-autopilot-"));
+    try {
+      await git(repo, "init", "-b", "main", ".");
+      await writeFile(join(repo, "a.txt"), "a\n");
+      await git(repo, "add", "-A"); await git(repo, "commit", "-m", "base");
+      const baseSha = await git(repo, "rev-parse", "HEAD");
+      await git(repo, "checkout", "-b", "feature");
+      await writeFile(join(repo, "b.txt"), "b\n");
+      await git(repo, "add", "-A"); await git(repo, "commit", "-m", "feature");
+      await git(repo, "checkout", "main");
+      await git(repo, "merge", "--no-ff", "feature", "-m", "merge");
+      const mergeSha = await git(repo, "rev-parse", "HEAD");
+      expect(mergeSha).not.toBe(baseSha);
+
+      // Refused while main is checked out (moving its ref would corrupt this worktree).
+      expect((await undoLocalMerge({ repo, base: "main", baseSha, mergeSha, runner: systemGitRunner }).then((r) => r.ok))).toBe(false);
+
+      await git(repo, "checkout", "-b", "elsewhere");
+      expect(await undoLocalMerge({ repo, base: "main", baseSha, mergeSha, runner: systemGitRunner })).toEqual({ ok: true });
+      expect(await git(repo, "rev-parse", "main")).toBe(baseSha);
+      expect(await readFile(join(repo, "a.txt"), "utf8")).toBe("a\n");
+
+      // Base moved since: undoing would drop the newer commit, so it refuses.
+      const again = await undoLocalMerge({ repo, base: "main", baseSha, mergeSha, runner: systemGitRunner });
+      expect(again.ok).toBe(false);
+    } finally { await rm(repo, { recursive: true, force: true }); }
+  });
+});

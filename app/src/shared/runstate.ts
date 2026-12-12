@@ -211,6 +211,33 @@ export type ArchitectAction = {
   details: string;
 };
 
+/** Which approval gate an auto-pilot decision answered. */
+export type AutopilotKind = "milestone-merge" | "held-command";
+
+/** One auto-pilot approval, logged in the run record. `rule` names the policy that fired. */
+export type AutopilotRec = {
+  id: string;
+  /** ISO time. */
+  time: string;
+  node: string;
+  kind: AutopilotKind;
+  /** e.g. "milestone-merge" or "allowlist:<pattern>". */
+  rule: string;
+  /** The command, or the merge description the gate showed. */
+  text: string;
+  /** Milestone merges only: base branch, its pre-merge tip and the merge commit once known. */
+  base?: string;
+  baseSha?: string;
+  mergeSha?: string;
+  backend?: "local" | "github";
+  /** ISO time the decision was undone, when reversible actions support it. */
+  undoneAt?: string;
+};
+
+/** True when the UI may offer Undo for this entry (a local milestone merge, still in effect). */
+export const autopilotUndoable = (rec: AutopilotRec): boolean =>
+  rec.kind === "milestone-merge" && rec.backend === "local" && !!rec.mergeSha && !!rec.base && !!rec.baseSha && !rec.undoneAt;
+
 /** The current graph PR, not a record of individual node submissions. */
 export type GraphPrInfo = {
   backend: "local" | "github";
@@ -252,6 +279,8 @@ export interface LiveRunState {
   proposalCounts?: { pending: number };
   /** Active per-"provider/model" quota cooldown ends (ISO), keyed by model ref. */
   providerCooldowns?: Record<string, string>;
+  /** Auto-pilot approvals taken during this run, oldest first. Absent on old runs / when none fired. */
+  autopilot?: AutopilotRec[];
 }
 
 /** Raise items still waiting for the user (not for the Architect). */

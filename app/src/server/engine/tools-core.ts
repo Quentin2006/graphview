@@ -9,7 +9,7 @@
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { rm } from "node:fs/promises";
 import type { Graph, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { AskOption, GraphPrInfo, NodeUsage, RunSegment } from "../../shared/runstate.ts";
+import type { AskOption, AutopilotKind, GraphPrInfo, NodeUsage, RunSegment } from "../../shared/runstate.ts";
 import type { SkillStore } from "../skills.ts";
 import { commitAll, mergeIntoTarget, type GitRunner } from "./gitflow.ts";
 import { createPr, findGraphPr, mergePr, pushBranch, waitForMergeability, type GhRunner, type GraphPullRequest } from "./github.ts";
@@ -143,6 +143,9 @@ export interface NodeToolHost {
   autoReviewHost(req: HostReviewRequest): Promise<HostReviewVerdict | null>;
   recordHostReviewAllow(graph: string, node: string, command: string, reason: string): Promise<void>;
   signalGateAllow(api: any, key: string, context: any): Promise<void>;
+  /** Auto-pilot: record an approval for this gate if policy allows; returns the rule fired, else null (park for the user). */
+  tryAutopilot(graph: string, node: string, kind: AutopilotKind, text: string,
+    extra?: { base?: string; baseSha?: string; backend?: "local" | "github" }): Promise<string | null>;
   transcriptTail(conversationId: number): Promise<string[]>;
 }
 
@@ -311,7 +314,10 @@ export class NodeToolService {
         if (state?.kind === "value" && !state.value.allow) return holdCheck(`The user denied the check command: ${node.output.check}`);
         if (state === undefined) {
           let reviewerAllowed = false;
-          if (isolationSettings().hostReview === "auto") {
+          if (await this.host.tryAutopilot(name, where.node, "held-command", node.output.check!)) {
+            await signalGateAllow(api, key, context);
+            reviewerAllowed = true;
+          } else if (isolationSettings().hostReview === "auto") {
             const verdict = await autoReviewHost({
               graph: name, node: where.node, command: node.output.check,
               cwd: rec.workspaceDir ?? projectDir,
@@ -567,13 +573,20 @@ export class NodeToolService {
         if (state.merged) return completeMilestone(name, where.node, rec, refs, "The graph PR was already merged.", state.merged);
       }
       if (runSettings().mergeNeedsApproval && decision === undefined) {
-        await api.commit(async (tx) => {
-          const doc = await runDoc(tx, name);
-          pushHeld(doc, { id: `held-merge-${taskId}`, node: where.node, conversationId: Number(api.conversationId), taskId,
-            text: `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?`, reason: "graph PR merge" });
-        }, context);
-        this.host.fireHeld(name, where.node, `held-merge-${taskId}`, `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?`, taskId);
-        return park([GateDecision.key(key)]);
+        // Past this point the reviewer approved and the milestone check passed: policy may answer.
+        const mergeText = `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?`;
+        const rule = await this.host.tryAutopilot(name, where.node, "milestone-merge", mergeText,
+          { base: refs.base, baseSha: refs.baseSha, backend: refs.github ? "github" : "local" });
+        if (rule) await signalGateAllow(api, key, context);
+        else {
+          await api.commit(async (tx) => {
+            const doc = await runDoc(tx, name);
+            pushHeld(doc, { id: `held-merge-${taskId}`, node: where.node, conversationId: Number(api.conversationId), taskId,
+              text: mergeText, reason: "graph PR merge" });
+          }, context);
+          this.host.fireHeld(name, where.node, `held-merge-${taskId}`, mergeText, taskId);
+          return park([GateDecision.key(key)]);
+        }
       }
       if (decision !== undefined && (decision.kind !== "value" || !decision.value.allow))
         return hold("merge-denied", "The user denied the merge. The graph branch was not merged.");
@@ -596,7 +609,7 @@ export class NodeToolService {
         return mergeIntoTarget({ hostRepo: projectDir, head: refs.sha, target: refs.base, runner: gitRunner });
       });
       if (!merged.ok) return hold("base-moved", merged.error);
-      return completeMilestone(name, where.node, rec, refs, `Graph branch merged into ${refs.base}. ${summary}`);
+      return completeMilestone(name, where.node, rec, refs, `Graph branch merged into ${refs.base}. ${summary}`, merged.sha);
     }
 
     // The whole tail (validation + check + commit) holds the graph's lock: parallel checks never overlap.

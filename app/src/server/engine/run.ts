@@ -27,7 +27,8 @@ import {
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import type { ArchitectAction, AskOption, AutopilotKind, AutopilotRec, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import { decideAutopilot, normalizeAutopilot, undoLocalMerge } from "./autopilot.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
@@ -505,6 +506,10 @@ export type RunDocState = {
   /** Canonical push-event ids already claimed for dispatch (event id → ISO), the PR2 dedupe ledger. */
   notifiedKeys?: Record<string, string>;
   subgraphs?: Record<string, { prefix: string; depth: number; exits: string[]; nodes: string[] }>;
+  /** Auto-pilot approvals taken during this run, oldest first, capped (see MAX_AUTOPILOT_LOG). */
+  autopilot?: AutopilotRec[];
+  /** Total auto-approvals ever recorded in this doc (the log truncates; the cap must not). */
+  autopilotTotal?: number;
 };
 
 /** A node proposal's candidate, built by the server from a whitelist (never a full GraphNode). */
@@ -529,7 +534,7 @@ const RUN_DOC_SCHEMA = 3;
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {}, subgraphs: {} }),
+  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {}, subgraphs: {}, autopilot: [] }),
   checkpointWhen: () => false,
 });
 
@@ -843,6 +848,8 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
     notifiedKeys: Object.fromEntries(Object.entries(doc.notifiedKeys ?? {}).filter(([, v]) => typeof v === "string")),
     subgraphs: doc.subgraphs ?? {},
+    autopilot: normalizeAutopilot(doc.autopilot),
+    autopilotTotal: Math.max(doc.autopilotTotal ?? 0, normalizeAutopilot(doc.autopilot).length),
   };
   pruneRunDocHistory(full);
   return full;
@@ -1709,6 +1716,8 @@ export interface RunApi {
   watchRun(name: string, listener: (run: LiveRunState | null) => void): Promise<() => Promise<void>>;
   answerQuestion(name: string, node: string, taskId: number, text: string): Promise<boolean>;
   decideHeld(name: string, node: string, taskId: number, allow: boolean): Promise<boolean>;
+  /** Undo one auto-pilot approval by log id. Only reversible decisions (a local milestone merge still at the base tip) can be undone. */
+  undoAutopilot(name: string, id: string): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Re-run a node: by default continue its conversation; `fresh: true` starts a new one. */
   retryNode(name: string, node: string, opts?: { fresh?: boolean }): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Re-run a node and its transitive downstream over forward edges (upstream untouched), then start the run. Target attempt+1 like retry (only if it had attempts); downstream attempt resets to 0 and conversations are discarded (usage folded). No run record yet: behaves like startRun. Refused while the graph is running; `unknown` for a missing graph/node. Previous lane outputs remain on disk until overwritten. */
@@ -3321,6 +3330,12 @@ export function createRunEngine(opts: RunEngineOptions): {
       else if (d.graphPr?.headSha === refs.sha) d.graphPr.state = "merged";
       d.nodes[nodeId].branch = refs.head;
       d.notes = [...new Set([...d.notes, ...warnings])];
+      // Stamp the merge commit onto the auto-pilot entry that approved this merge, so Undo can revert it.
+      if (mergedSha) {
+        const pending = [...(d.autopilot ?? [])].reverse()
+          .find((a) => a.node === nodeId && a.kind === "milestone-merge" && !a.mergeSha);
+        if (pending) pending.mergeSha = mergedSha;
+      }
       markDone(d, nodeId, [summary, ...warnings].join("\n"), []);
     }, ctx);
     await fireLifecycleHook("node_done", name, nodeId);
@@ -3349,7 +3364,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       return { text: r.output[0]!.text };
     },
     fetchRemoteBase, commitResolverTree, resolverStatus, joinHeads, applyJoinBranches,
-    autoReviewHost, recordHostReviewAllow, signalGateAllow, transcriptTail,
+    autoReviewHost, recordHostReviewAllow, signalGateAllow, transcriptTail, tryAutopilot,
   });
 
   async function nodeToolCtx(conversationId: number): Promise<NodeToolContext | null> {
@@ -3435,7 +3450,10 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (state?.kind === "value" && !state.value.allow) return text("The user denied this command. Do not retry it as-is.", true);
         if (state === undefined) {
           let reviewerAllowed = false;
-          if (where && isolationSettings().hostReview === "auto") {
+          if (where && await tryAutopilot(where.graph, where.node, "held-command", command)) {
+            await signalGateAllow(api, key, context);
+            reviewerAllowed = true;
+          } else if (where && isolationSettings().hostReview === "auto") {
             const verdict = await autoReviewHost({
               graph: where.graph, node: where.node, command,
               cwd: rec?.workspaceDir ?? projectDir,
@@ -3765,6 +3783,46 @@ export function createRunEngine(opts: RunEngineOptions): {
         ? { decision: v.decision, reason: String(v.reason ?? "") } : null;
     } catch { return null; }
     finally { if (onAbort) req.signal?.removeEventListener("abort", onAbort); }
+  }
+
+  // shortcut: the log keeps the newest 200 decisions; autopilotTotal counts every decision ever
+  // recorded, so a long run that truncates the log never regains approval budget.
+  const MAX_AUTOPILOT_LOG = 200;
+
+  /**
+   * Auto-pilot: answer one held gate when policy allows. Decides twice — a cheap read first, then
+   * again inside the commit that appends the log entry, so parallel nodes cannot both spend the
+   * last slot under autopilotMaxPerRun. Returns the rule that fired, or null to park for the user.
+   * The caller then signals the gate allow (replays re-read the signal, never re-decide).
+   */
+  async function tryAutopilot(graph: string, node: string, kind: AutopilotKind, text: string,
+    extra?: { base?: string; baseSha?: string; backend?: "local" | "github" }): Promise<string | null> {
+    const first = decideAutopilot(runSettings(), (await readRun(graph))?.autopilotTotal ?? 0, { kind, text });
+    if (!first.allow) return null;
+    let rule: string | null = null;
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, graph);
+      d.autopilot ??= [];
+      d.autopilotTotal = Math.max(d.autopilotTotal ?? 0, d.autopilot.length);
+      const again = decideAutopilot(runSettings(), d.autopilotTotal, { kind, text });
+      if (!again.allow) return;
+      d.autopilotTotal += 1;
+      d.autopilot = [...d.autopilot, {
+        id: randomUUID(), time: new Date().toISOString(), node, kind, rule: again.rule, text: text.slice(0, 500),
+        ...(extra?.base ? { base: extra.base } : {}),
+        ...(extra?.baseSha ? { baseSha: extra.baseSha } : {}),
+        ...(extra?.backend ? { backend: extra.backend } : {}),
+      }].slice(-MAX_AUTOPILOT_LOG);
+      rule = again.rule;
+    }, ctx).catch(() => {});
+    if (!rule) return null;
+    await recordAction(graph, {
+      tool: "autopilot",
+      title: `Auto-pilot approved ${kind === "milestone-merge" ? "milestone merge" : "command"} for ${node}`,
+      reasoning: rule,
+      details: text.slice(0, 200),
+    }).catch(() => {});
+    return rule;
   }
 
   async function recordHostReviewAllow(graph: string, node: string, command: string, reason: string): Promise<void> {
@@ -5966,6 +6024,7 @@ Do the work now.`;
       ...(doc.finishedAt ? { finishedAt: doc.finishedAt } : {}),
       ...(doc.previousStatus ? { previousStatus: doc.previousStatus } : {}),
       ...(doc.actions.length ? { actions: doc.actions } : {}),
+      ...(doc.autopilot?.length ? { autopilot: doc.autopilot } : {}),
       ...(graphUsage ? { usage: graphUsage } : {}),
       ...(graphBudget ? { budget: graphBudget } : {}),
       ...(doc.replan ? { replan: {
@@ -6485,6 +6544,25 @@ Do the work now.`;
         await tx.signal(taskId as never, GateDecision, heldSignalKey(item.id), { allow });
       }, ctx);
       return true;
+    },
+
+    async undoAutopilot(name, id) {
+      const rec = (await readRun(name))?.autopilot?.find((a) => a.id === id);
+      if (!rec) return { ok: false, error: "no such auto-pilot decision" };
+      if (rec.undoneAt) return { ok: false, error: "this auto-approval was already undone" };
+      if (rec.kind !== "milestone-merge" || !rec.mergeSha || !rec.base || !rec.baseSha)
+        return { ok: false, error: "only auto-approved milestone merges with a merge commit can be undone" };
+      if (rec.backend === "github")
+        return { ok: false, error: "merged on GitHub; revert the merge on GitHub instead" };
+      const undone = await undoLocalMerge({ repo: projectDir, base: rec.base, baseSha: rec.baseSha, mergeSha: rec.mergeSha, runner: gitRunner });
+      if (!undone.ok) return undone;
+      const at = new Date().toISOString();
+      await harness.commit(async (tx) => {
+        const entry = (await runDoc(tx, name)).autopilot?.find((a) => a.id === id);
+        if (entry && !entry.undoneAt) entry.undoneAt = at;
+      }, ctx);
+      await recordAction(name, { tool: "autopilot", title: `Undid auto-approved merge for ${rec.node}`, reasoning: "base branch restored", details: rec.text.slice(0, 200) }).catch(() => {});
+      return { ok: true };
     },
 
     async retryNode(name, node, opts) {

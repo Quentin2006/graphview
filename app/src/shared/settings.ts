@@ -198,6 +198,8 @@ export const RUN_NUMBER_SPECS = {
   maxNodeProposalsPerRun: { default: 10, min: 0, max: 100, label: "Node proposals per run" },
   // remote workers: how many times a lost worker re-queues its lane before the node goes to the inbox
   workerLossMaxRequeues: { default: 3, min: 0, max: 20, label: "Workers: re-queue a lost lane at most N times" },
+  // auto-pilot approval policies (off by default; hard cap per run, 0 = never auto-approve)
+  autopilotMaxPerRun: { default: 10, min: 0, max: 1000, label: "Auto-pilot: max auto-approvals per run" },
 } as const satisfies Record<string, NumberSpec>;
 
 export type RunNumberKey = keyof typeof RUN_NUMBER_SPECS;
@@ -208,6 +210,8 @@ export const DEFAULT_PUBLISHED_PORTS: readonly number[] = [3000, 3001, 4000, 417
 /** Bounds of the list settings. */
 export const RESUME_DELAYS_BOUNDS = { minCount: 1, maxCount: 20, min: 0, max: 3_600_000 } as const;
 export const PUBLISHED_PORTS_BOUNDS = { maxCount: 50, min: 1024, max: 65535 } as const;
+/** Bounds of the auto-pilot command allowlist: short substrings, at most 20 distinct entries. */
+export const AUTOPILOT_ALLOWLIST_BOUNDS = { maxCount: 20, maxLength: 200 } as const;
 
 /** The global run settings. One object, one accessor (runSettings() on the server). */
 export type RunSettings = { [K in RunNumberKey]: number } & {
@@ -225,9 +229,15 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   publishedPorts: number[];
   /** Run Postgres/Redis sidecars for graphs that declare services. Default false in PR1. */
   serviceSidecars: boolean;
+  /** Auto-pilot approval policies master switch (off by default). */
+  autopilotEnabled: boolean;
+  /** Auto-approve a milestone merge once its checks passed and the reviewer approved. */
+  autopilotMilestone: boolean;
+  /** Substrings: a held command containing one is auto-approved (destructive commands never are). */
+  autopilotAllowlist: string[];
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars", "autopilotEnabled", "autopilotMilestone", "autopilotAllowlist"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
@@ -239,11 +249,14 @@ export function defaultRunSettings(): RunSettings {
   out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
   out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
   out.serviceSidecars = false;
+  out.autopilotEnabled = false;
+  out.autopilotMilestone = false;
+  out.autopilotAllowlist = [];
   return out as unknown as RunSettings;
 }
 
 /** Run settings whose value is a boolean. */
-export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled"];
+export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "autopilotEnabled", "autopilotMilestone"];
 
 /** Why `value` is not a valid value of run setting `key`, or null. */
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {
@@ -259,6 +272,14 @@ export function runSettingProblem(key: keyof RunSettings, value: unknown): strin
     const b = PUBLISHED_PORTS_BOUNDS;
     if (!Array.isArray(value) || value.length > b.maxCount || value.some((n) => !Number.isInteger(n) || n < b.min || n > b.max) || new Set(value).size !== value.length)
       return `${key} must be a list of at most ${b.maxCount} distinct ports between ${b.min} and ${b.max}`;
+    return null;
+  }
+  if (key === "autopilotAllowlist") {
+    const b = AUTOPILOT_ALLOWLIST_BOUNDS;
+    if (!Array.isArray(value) || value.length > b.maxCount
+      || value.some((s) => typeof s !== "string" || !s.trim() || s.trim().length > b.maxLength || /[\u0000-\u001f\u007f]/.test(s))
+      || new Set(value.map((s) => String(s).trim())).size !== value.length)
+      return `${key} must be a list of at most ${b.maxCount} distinct non-empty strings of at most ${b.maxLength} characters`;
     return null;
   }
   const spec = (RUN_NUMBER_SPECS as Record<string, NumberSpec>)[key];

@@ -234,6 +234,9 @@ function makeProjectApi(projectId: string) {
       post(`${nodePath(name, node)}/answer`, { taskId, text }).then((r) => json<{ ok: true }>(r)),
     decideHeld: (name: string, node: string, taskId: number, allow: boolean) =>
       post(`${nodePath(name, node)}/held`, { taskId, allow }).then((r) => json<{ ok: true }>(r)),
+    /** Undo one auto-pilot approval by log id (409 when not reversible). */
+    undoAutopilot: (name: string, id: string) =>
+      post(`${graphPath(name)}/autopilot/${id}/undo`, {}).then((r) => json<{ ok: true }>(r)),
     /** Retry a failed node. By default the existing conversation resumes; `fresh` starts a new one. */
     retryNode: (name: string, node: string, opts?: { fresh?: boolean }) =>
       post(`${nodePath(name, node)}/retry`, opts?.fresh ? { fresh: true } : undefined).then((r) => json<{ ok: true }>(r)),

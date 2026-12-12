@@ -96,6 +96,30 @@ export type SettingsApi = Hono & { dispose(): void };
 const PROBE_MAX_BYTES = 5_000_000;
 const MAX_EVENTS = 200;
 
+/** Read a body up to max bytes, aborting the stream once it is exceeded. Returns null when too large. */
+async function readLimited(res: Response, max: number): Promise<string | null> {
+  const declared = Number(res.headers.get("content-length"));
+  if (res.body && Number.isFinite(declared) && declared > max) {
+    await res.body.cancel().catch(() => {});
+    return null;
+  }
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
 interface PendingPrompt { prompt: LoginPrompt; resolve(text: string): void; reject(e: Error): void }
 interface Session {
   id: string;
@@ -574,31 +598,9 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       await res.body?.cancel().catch(() => {});
       return bad(c, "the model list is too large", 502);
     }
-    let text: string;
-    if (!res.body) {
-      try { text = await res.text(); } catch { return bad(c, "the server closed the connection", 502); }
-      if (new TextEncoder().encode(text).byteLength > PROBE_MAX_BYTES) return bad(c, "the model list is too large", 502);
-    } else {
-      const reader = res.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          total += value.byteLength;
-          if (total > PROBE_MAX_BYTES) {
-            await reader.cancel().catch(() => {});
-            return bad(c, "the model list is too large", 502);
-          }
-          chunks.push(value);
-        }
-      } catch { return bad(c, "the server closed the connection", 502); } finally { reader.releaseLock(); }
-      const buf = new Uint8Array(total);
-      let off = 0;
-      for (const chunk of chunks) { buf.set(chunk, off); off += chunk.byteLength; }
-      text = new TextDecoder().decode(buf);
-    }
+    let text: string | null;
+    try { text = await readLimited(res, PROBE_MAX_BYTES); } catch { return bad(c, "the server closed the connection", 502); }
+    if (text === null) return bad(c, "the model list is too large", 502);
     let json: unknown;
     try { json = JSON.parse(text); } catch { return bad(c, `${baseUrl}/models did not return JSON`, 502); }
     const result = parseEndpointModelList(json);

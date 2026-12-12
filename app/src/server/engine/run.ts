@@ -26,6 +26,7 @@ import {
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
+import type { ContainerRuntimeSetting } from "../../shared/settings.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
@@ -203,12 +204,16 @@ export const Grant = defineSignal({ name: "gv.grant", version: 1, schema: obj({ 
 export const RunPoke = defineSignal({ name: "gv.poke", version: 1, schema: obj({ ok: bool() }) });
 export const PickDone = defineSignal({ name: "gv.pick-done", version: 1, schema: obj({ branch: str(), changed: arr(str()), conflicts: arr(str()) }) });
 /** Runtime isolation settings. Tests set a provider directly; the server sets it from SettingsService. */
-export interface IsolationRuntimeSettings { prBackend: "auto" | "github" | "local"; hostReview?: "ask" | "auto" }
-let settingsProvider: () => IsolationRuntimeSettings = () => ({ prBackend: "auto", hostReview: "ask" });
+export interface IsolationRuntimeSettings {
+  prBackend: "auto" | "github" | "local";
+  hostReview?: "ask" | "auto";
+  containerRuntime?: ContainerRuntimeSetting;
+}
+let settingsProvider: () => IsolationRuntimeSettings = () => ({ prBackend: "auto", hostReview: "ask", containerRuntime: "auto" });
 export function setIsolationSettingsProvider(fn: () => IsolationRuntimeSettings): void { settingsProvider = fn; }
-const isolationSettings = (): IsolationRuntimeSettings & { hostReview: "ask" | "auto" } => {
+const isolationSettings = (): IsolationRuntimeSettings & { hostReview: "ask" | "auto"; containerRuntime: ContainerRuntimeSetting } => {
   const s = settingsProvider();
-  return { prBackend: s.prBackend, hostReview: s.hostReview ?? "ask" };
+  return { prBackend: s.prBackend, hostReview: s.hostReview ?? "ask", containerRuntime: s.containerRuntime ?? "auto" };
 };
 
 /** One host-gate escalation sent to the auto-reviewer. `command`/transcript text is untrusted agent output. */
@@ -5474,7 +5479,10 @@ Do the work now.`;
           if (graphForGit.nodes.some((n) => nodeKind(n) === "milestone") && !(savedBase && savedBase !== "HEAD")
             && (!baseRef.ok || !baseRef.stdout.trim()))
             return { ok: false, error: "This graph has a milestone, which needs a named base branch, but the project is on a detached HEAD. Check out a branch (such as main) and start the graph again." };
-          const setup = await setupGraph({ graph: graphForGit, projectDir, dataDir, gitRunner, podmanRunner });
+          const setup = await setupGraph({
+            graph: graphForGit, projectDir, dataDir, gitRunner, podmanRunner,
+            containerRuntime: isolationSettings().containerRuntime,
+          });
           if (!setup.ok) return { ok: false, error: setup.error };
           const baseHead = await gitRunner(["rev-parse", "HEAD"], projectDir);
           await harness.commit(async (tx) => {

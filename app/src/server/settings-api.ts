@@ -118,6 +118,11 @@ export async function containerRuntimeStatus(selected: ContainerRuntimeSetting, 
   return { selected, resolved, podman, docker };
 }
 
+/** Deprecated /api/podman/status alias: probe only Podman, so its latency never depends on Docker. */
+export async function podmanRuntimeStatus(refresh = false): Promise<RuntimeStatus> {
+  return runtimeStatus(await detectRuntime("podman", undefined, refresh));
+}
+
 const PROBE_MAX_BYTES = 5_000_000;
 const MAX_EVENTS = 200;
 

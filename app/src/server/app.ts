@@ -35,7 +35,7 @@ import { createGlobalLibraryApi, mountProjectLibrary } from "./library-api.ts";
 import { buildExportBundle } from "./export.ts";
 import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
-import { containerRuntimeStatus } from "./settings-api.ts";
+import { containerRuntimeStatus, podmanRuntimeStatus } from "./settings-api.ts";
 import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
@@ -1641,7 +1641,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     c.json(await containerRuntimeStatus(runtimeSetting(), c.req.query("refresh") === "1")));
   // Deprecated one-release alias: the Podman slice, for existing clients and tests.
   app.get("/api/podman/status", async (c) =>
-    c.json((await containerRuntimeStatus(runtimeSetting(), c.req.query("refresh") === "1")).podman));
+    c.json(await podmanRuntimeStatus(c.req.query("refresh") === "1")));
 
   if (settings) setIsolationSettingsProvider(() => settings.settings.isolation());
 

@@ -6,6 +6,8 @@ const DELETED_KEYS = [
   "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars",
   "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars",
 ] as const;
+/** Hidden until their editor ships. */
+const FANOUT_HIDDEN_KEYS = ["fanOutEnabled", "fanoutMaxItems", "fanoutMaxListBytes"] as const;
 
 describe("run settings form", () => {
   it("renders every non-hidden setting exactly once across visible and advanced groups", () => {
@@ -19,7 +21,7 @@ describe("run settings form", () => {
     ]);
   });
   it("keeps deleted fields out of the UI but in the specs and defaults", () => {
-    expect([...RUN_HIDDEN_KEYS]).toEqual([...DELETED_KEYS, "serviceSidecars"]);
+    expect([...RUN_HIDDEN_KEYS]).toEqual([...DELETED_KEYS, "serviceSidecars", ...FANOUT_HIDDEN_KEYS]);
     const rendered = [...RUN_GROUPS, ...RUN_ADVANCED_GROUPS].flatMap((g) => g.keys);
     const defaults = defaultRunSettings();
     for (const key of DELETED_KEYS) {

@@ -11,6 +11,7 @@ const KIND_LABELS: Record<NodeKind, string> = {
   join: "Join",
   milestone: "Milestone",
   condition: "Condition",
+  fanout: "Fan-out",
   subgraph: "Subgraph",
 };
 
@@ -26,6 +27,7 @@ export function kindGlyph(n: GraphNode): string {
     case "join": return "⑃";
     case "milestone": return "⚑";
     case "condition": return "◇";
+    case "fanout": return "⋔";
     default: return "";
   }
 }
@@ -33,9 +35,10 @@ export function kindGlyph(n: GraphNode): string {
 /** Short secondary line under the card title. */
 export function kindCardDetail(n: GraphNode): string {
   const kind = nodeKind(n);
-  if (kind === "join") return n.join?.mode === "pick-one" ? "pick one" : "merge all";
+  if (kind === "join") return n.join?.mode === "reduce" ? "reduce" : n.join?.mode === "pick-one" ? "pick one" : "merge all";
   if (kind === "milestone") return "graph PR";
   if (kind === "condition") return conditionRoutesLabel(n);
+  if (kind === "fanout") return n.fanout?.listFile ?? "";
   return "";
 }
 
@@ -59,6 +62,7 @@ export function joinModeLabel(n: GraphNode): string {
   if (nodeKind(n) !== "join") return "";
   const j = n.join;
   if (!j) return "merge all";
+  if (j.mode === "reduce") return "reduce";
   return j.mode === "pick-one" ? (j.pickBy === "user" ? "pick one · by user" : "pick one · by agent") : "merge all";
 }
 

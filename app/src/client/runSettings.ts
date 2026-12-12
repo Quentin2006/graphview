@@ -40,6 +40,8 @@ export const RUN_ADVANCED_GROUPS: ReadonlyArray<{ title: string; help: string; k
 export const RUN_HIDDEN_KEYS: readonly Key[] = [
   "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars",
   "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars", "serviceSidecars",
+  // Fan-out ships its editor later; the flag and caps exist now.
+  "fanOutEnabled", "fanoutMaxItems", "fanoutMaxListBytes",
 ];
 
 /** Advanced keys whose shared label prefix (e.g. "Read tool: ") is dropped under their subhead. */
@@ -51,6 +53,7 @@ const DROP_LABEL_PREFIX = new Set<Key>([
 
 export function runFieldInfo(key: Key): { label: string; help: string } {
   if (key === "mergeNeedsApproval") return { label: "Require approval to merge", help: "Merging into the base branch waits for your approval in the inbox." };
+  if (key === "fanOutEnabled") return { label: "Enable fan-out", help: "Fan-out and reduce nodes are experimental; graphs using them stay unrunnable until this is on." };
   if (key === "replanOnDone") return { label: "Replan after each completed step", help: "The Architect may adjust the not-yet-started part of the graph after a step finishes. Off by default." };
   if (key === "allowNodeProposals") return { label: "Let agent steps propose new steps", help: "A running agent can propose extra steps; the Architect decides whether to adopt them. Off by default." };
   if (key === "globalSchedulerEnabled") return { label: "Enable server-wide scheduling", help: "Apply the global node cap across every graph and project. Off by default." };

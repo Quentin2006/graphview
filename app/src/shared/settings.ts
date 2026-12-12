@@ -148,6 +148,9 @@ export const RUN_NUMBER_SPECS = {
   loopBudget: { default: 10, min: 1, max: 100, label: "Stop a loop after N passes" },
   parallelCap: { default: 2, min: 1, max: 256, label: "Nodes running at once" },
   globalParallelCap: { default: 200, min: 1, max: 1000, label: "Nodes running at once (all graphs)" },
+  // fan-out (one fanout node expands its list into that many branch instances)
+  fanoutMaxItems: { default: 32, min: 1, max: 200, label: "Fan-out: max items per list" },
+  fanoutMaxListBytes: { default: 256 * 1024, min: 1_024, max: 16 * 1024 * 1024, unit: "bytes", label: "Fan-out: max list file size" },
   checkTimeoutSec: { default: 600, min: 1, max: 3600, unit: "seconds", label: "Check command: timeout" },
   // subagents (a node's spawn_subagent call)
   subagentTimeoutSec: { default: 120, min: 5, max: 3600, unit: "seconds", label: "Subagent: timeout" },
@@ -213,6 +216,8 @@ export const PUBLISHED_PORTS_BOUNDS = { maxCount: 50, min: 1024, max: 65535 } as
 export type RunSettings = { [K in RunNumberKey]: number } & {
   /** A merge into the base branch waits for the user in the inbox. */
   mergeNeedsApproval: boolean;
+  /** Fan-out and reduce nodes are experimental: off keeps such graphs unrunnable. */
+  fanOutEnabled: boolean;
   /** The Architect may replan the remaining graph after a node completes. */
   replanOnDone: boolean;
   /** Agent nodes may propose new nodes (the Architect still adopts them). */
@@ -227,12 +232,13 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   serviceSidecars: boolean;
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "fanOutEnabled", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
   for (const k of RUN_NUMBER_KEYS) out[k] = RUN_NUMBER_SPECS[k].default;
   out.mergeNeedsApproval = true;
+  out.fanOutEnabled = false;
   out.replanOnDone = false;
   out.allowNodeProposals = false;
   out.globalSchedulerEnabled = false;
@@ -243,7 +249,7 @@ export function defaultRunSettings(): RunSettings {
 }
 
 /** Run settings whose value is a boolean. */
-export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled"];
+export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "fanOutEnabled", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled"];
 
 /** Why `value` is not a valid value of run setting `key`, or null. */
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {

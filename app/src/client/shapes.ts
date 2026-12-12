@@ -107,6 +107,7 @@ const SHAPES: Record<NodeKind, NodeShape> = {
   condition: "hexagon",
   join: "funnel",
   milestone: "flag",
+  fanout: "square",
   subgraph: "square",
 };
 

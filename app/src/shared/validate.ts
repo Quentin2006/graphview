@@ -473,7 +473,7 @@ function checkServices(value: unknown, errors: string[]): void {
 }
 
 // ---- shape ---------------------------------------------------------------
-const KIND_FIELDS = ["join", "condition", "subgraph"] as const;
+const KIND_FIELDS = ["join", "condition", "fanout", "subgraph"] as const;
 
 /** Node fields that no longer exist. New proposals using them are rejected; old graph.json files are cleaned by loadGraph. */
 export const REMOVED_NODE_FIELDS = ["command", "timeoutSec", "maxAttempts", "review", "milestone"] as const;
@@ -556,8 +556,8 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
         if (def) kind = def.base;
         else errors.push(`${w}: kind "${kindId}" is not an installed extension kind`);
       } else if (n.kind !== undefined) {
-        if (n.kind !== "agent" && n.kind !== "join" && n.kind !== "milestone" && n.kind !== "condition" && n.kind !== "subgraph")
-          errors.push(`${w}: kind must be one of "agent", "condition", "join", "milestone", "subgraph"${n.kind === "command" ? " (command nodes were removed)" : ""}`);
+        if (n.kind !== "agent" && n.kind !== "join" && n.kind !== "milestone" && n.kind !== "condition" && n.kind !== "fanout" && n.kind !== "subgraph")
+          errors.push(`${w}: kind must be one of "agent", "condition", "join", "milestone", "fanout", "subgraph"${n.kind === "command" ? " (command nodes were removed)" : ""}`);
         else kind = n.kind;
       }
       // Options are only meaningful for a known extension kind.
@@ -573,12 +573,12 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
         }
       }
       // Fields that belong to exactly one kind are errors on every other kind.
-      const owner: Record<string, NodeKind> = { join: "join", condition: "condition", subgraph: "subgraph" };
+      const owner: Record<string, NodeKind> = { join: "join", condition: "condition", fanout: "fanout", subgraph: "subgraph" };
       for (const f of KIND_FIELDS) {
         if (n[f] === undefined) continue;
         if (kind !== owner[f]) errors.push(`${w}: "${f}" is only allowed on ${owner[f]} nodes (kind is "${kindId}")`);
       }
-      if (n.model !== undefined && kind === "milestone") errors.push(`${w}: model is not allowed on milestone nodes`);
+      if (n.model !== undefined && (kind === "milestone" || kind === "fanout")) errors.push(`${w}: model is not allowed on ${kind} nodes`);
       if (n.model !== undefined && kind === "subgraph") errors.push(`${w}: model is not allowed on subgraph nodes`);
       if (n.isolation !== undefined && kind !== "agent")
         errors.push(`${w}: isolation is only allowed on agent nodes (kind is "${kindId}")`);
@@ -601,8 +601,8 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
         const j = n.join;
         if (j !== undefined && !isObj(j)) errors.push(`${w}: join must be an object`);
         else if (j !== undefined) {
-          if (j.mode !== "merge-all" && j.mode !== "pick-one")
-            errors.push(`${w}: join.mode must be "merge-all" or "pick-one"`);
+          if (j.mode !== "merge-all" && j.mode !== "pick-one" && j.mode !== "reduce")
+            errors.push(`${w}: join.mode must be "merge-all", "pick-one" or "reduce"`);
           if (j.pickBy !== undefined && j.pickBy !== "agent" && j.pickBy !== "user")
             errors.push(`${w}: join.pickBy must be "agent" or "user"`);
           if (j.criteria !== undefined && typeof j.criteria !== "string") errors.push(`${w}: join.criteria must be a string`);
@@ -610,10 +610,24 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
             errors.push(`${w}: join.pickBy is required when join.mode is "pick-one"`);
           if (j.mode === "merge-all" && j.pickBy !== undefined)
             errors.push(`${w}: join.pickBy is forbidden when join.mode is "merge-all"`);
+          if (j.mode === "reduce" && (j.pickBy !== undefined || j.criteria !== undefined))
+            errors.push(`${w}: join.pickBy and join.criteria are forbidden when join.mode is "reduce"`);
           if (j.pickBy === "agent" && (j.criteria === undefined || (typeof j.criteria === "string" && !j.criteria.trim())))
             errors.push(`${w}: join.criteria is required when join.pickBy is "agent"`);
           if (j.pickBy === "user" && j.criteria !== undefined)
             errors.push(`${w}: join.criteria is only allowed when join.pickBy is "agent"`);
+        }
+      }
+      if (kind === "fanout") {
+        const f = n.fanout;
+        if (f === undefined) errors.push(`${w}: fanout is required on fanout nodes`);
+        else if (!isObj(f)) errors.push(`${w}: fanout must be an object`);
+        else {
+          if (typeof f.listFile !== "string" || !f.listFile.trim()) errors.push(`${w}: fanout.listFile must be a non-empty string`);
+          else { const pr = pathProblem(f.listFile); if (pr) errors.push(`${w}: fanout.listFile "${f.listFile}" ${pr}`); }
+          if (f.keyBy !== undefined && (typeof f.keyBy !== "string" || !f.keyBy.trim()))
+            errors.push(`${w}: fanout.keyBy must be a non-empty string`);
+          for (const k of Object.keys(f)) if (k !== "listFile" && k !== "keyBy") errors.push(`${w}: unknown field "${k}" in fanout`);
         }
       }
       if (!isObj(n.input) || !Array.isArray(n.input.files) || !n.input.files.every((f) => typeof f === "string"))
@@ -627,10 +641,13 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
           errors.push(`${w}: must declare at least one output file`);
         if (kind === "milestone" && !noOutputs)
           errors.push(`${w}: milestone output.files must be []`);
+        if (kind === "fanout" && !noOutputs)
+          errors.push(`${w}: fanout output.files must be []`);
         for (const f of n.output.files as string[]) { const pr = pathProblem(f, "output"); if (pr) errors.push(`${w}: output path "${f}" ${pr}`); }
         if (n.output.summary !== true) errors.push(`${w}: output.summary must be true`);
         if (n.output.check != null && typeof n.output.check !== "string") errors.push(`${w}: output.check must be a string or null`);
         if (n.output.check != null && kind === "condition") errors.push(`${w}: output.check is not allowed on condition nodes`);
+        if (n.output.check != null && kind === "fanout") errors.push(`${w}: output.check is not allowed on fanout nodes`);
         if (n.output.check != null && kind === "subgraph") errors.push(`${w}: output.check is not allowed on subgraph nodes`);
         if (kind === "condition" && !noOutputs) errors.push(`${w}: condition output.files must be []`);
       }
@@ -707,6 +724,144 @@ function branchMembers(spaces: Record<string, string>, g: Graph): Array<[string,
     m.get(w)!.push(n.id);
   }
   return [...m];
+}
+
+// ---- fanout groups --------------------------------------------------------
+/** Any placeholder spelling, spaced or not: "{{index}}" and "{{ index }}". */
+const PLACEHOLDER_RE = /\{\{\s*([a-z]+)\s*\}\}/g;
+
+/** Placeholder names in a string, with the exact spelling used. */
+function placeholders(s: string): Array<{ raw: string; name: string }> {
+  return [...s.matchAll(PLACEHOLDER_RE)].map((m) => ({ raw: m[0], name: m[1]! }));
+}
+
+/** Does a path/title/prompt use a placeholder a fanout instance substitutes? */
+function hasFanoutPlaceholder(s: string): boolean {
+  return placeholders(s).some((p) => p.name === "index" || p.name === "key");
+}
+
+/** Every location in the graph whose text contains "{{item}}" in any spelling (never substituted). */
+function itemTemplateUses(v: unknown, at = "graph", out: string[] = []): string[] {
+  if (typeof v === "string") { if (placeholders(v).some((p) => p.name === "item")) out.push(at); }
+  else if (Array.isArray(v)) v.forEach((x, i) => itemTemplateUses(x, `${at}[${i}]`, out));
+  else if (isObj(v)) for (const [k, x] of Object.entries(v)) itemTemplateUses(x, `${at}.${k}`, out);
+  return out;
+}
+
+/** Every index/key placeholder in the graph, with its location and exact spelling. */
+function fanoutPlaceholderUses(v: unknown, at = "graph", out: Array<{ at: string; raw: string; name: string }> = []): Array<{ at: string; raw: string; name: string }> {
+  if (typeof v === "string") {
+    for (const p of placeholders(v)) if (p.name === "index" || p.name === "key") out.push({ at, ...p });
+  } else if (Array.isArray(v)) v.forEach((x, i) => fanoutPlaceholderUses(x, `${at}[${i}]`, out));
+  else if (isObj(v)) for (const [k, x] of Object.entries(v)) fanoutPlaceholderUses(x, `${at}.${k}`, out);
+  return out;
+}
+
+/**
+ * Structural rules of a fanout group (v1): producer → fanout → body (agents only, DAG, one exit
+ * set) → reduce join. Also enforces the placeholder rules. Adds errors, never throws.
+ */
+function checkFanoutGroups(g: Graph, parents: Map<string, string[]>, byId: Map<string, GraphNode>, isBack: Set<GraphEdge>, errors: string[]): void {
+  const fanouts = g.nodes.filter((n) => nodeKind(n) === "fanout");
+  const reduces = g.nodes.filter((n) => nodeKind(n) === "join" && n.join?.mode === "reduce");
+  const reduceIds = new Set(reduces.map((r) => r.id));
+  const outEdges = new Map<string, GraphEdge[]>(g.nodes.map((n) => [n.id, []]));
+  const inEdges = new Map<string, GraphEdge[]>(g.nodes.map((n) => [n.id, []]));
+  for (const e of g.edges) { outEdges.get(e.from)?.push(e); inEdges.get(e.to)?.push(e); }
+  const reduceOwner = new Map<string, string>(); // reduce id -> fanout id
+  const allBody = new Set<string>();
+
+  for (const f of fanouts) {
+    const ins = inEdges.get(f.id) ?? [];
+    const outs = outEdges.get(f.id) ?? [];
+    const producer = ins.length === 1 ? byId.get(ins[0]!.from) : undefined;
+    if (ins.length !== 1) errors.push(`node "${f.id}": a fanout must have exactly one incoming edge (from its producer); it has ${ins.length}`);
+    else {
+      if (ins[0]!.fork === true || ins[0]!.route !== undefined) errors.push(`edge ${ins[0]!.from} → ${f.id}: a fanout's incoming edge must be a plain edge`);
+      if (!producer || nodeKind(producer) !== "agent") errors.push(`node "${f.id}": a fanout's producer must be an agent node`);
+    }
+    if (outs.length !== 1) errors.push(`node "${f.id}": a fanout must have exactly one outgoing edge (to its body entry); it has ${outs.length}`);
+    else {
+      const e = outs[0]!;
+      if (e.fork === true || e.route !== undefined) errors.push(`edge ${f.id} → ${e.to}: a fanout's outgoing edge must be a plain edge`);
+      const entry = byId.get(e.to);
+      if (!entry || nodeKind(entry) !== "agent") errors.push(`node "${f.id}": a fanout's body entry must be an agent node`);
+    }
+    const listFile = f.fanout?.listFile;
+    if (listFile && producer && !producer.output.files.some((o) => covers(o, listFile)))
+      errors.push(`node "${f.id}": fanout.listFile "${listFile}" is not produced by its producer "${producer.id}"`);
+
+    const entry = outs.length === 1 ? outs[0]!.to : undefined;
+    if (!entry || reduceIds.has(entry)) continue;
+    // The body is everything reachable from the entry before a reduce join: the isolation,
+    // mount and kind rules apply to side nodes too, not only nodes on a path to the reduce.
+    const body = new Set<string>();
+    const stack = [entry];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (body.has(id) || reduceIds.has(id)) continue;
+      body.add(id);
+      for (const e of outEdges.get(id) ?? []) stack.push(e.to);
+    }
+    const targets = new Set<string>();
+    for (const id of body) for (const e of outEdges.get(id) ?? [])
+      if (!body.has(e.to) && reduceIds.has(e.to)) targets.add(e.to);
+    for (const id of body) {
+      const n = byId.get(id)!;
+      if (nodeKind(n) !== "agent") errors.push(`node "${id}": a fanout body may only contain agent nodes (kind is "${nodeKind(n)}")`);
+      if (effectiveIsolation(n) !== "container") errors.push(`node "${id}": fanout body nodes must be container-isolated`);
+      if ((n.mounts ?? []).some((m) => m.mode === "rw")) errors.push(`node "${id}": fanout body nodes may not have rw mounts`);
+      allBody.add(id);
+    }
+    // The fanout is the only way into the body; anything else entering it runs outside the instances.
+    for (const id of body) for (const p of parents.get(id) ?? [])
+      if (!body.has(p) && p !== f.id)
+        errors.push(`node "${id}": a fanout body node may only be entered from the fanout or another body node (parent "${p}")`);
+    for (const e of isBack) if (body.has(e.from) || body.has(e.to)) errors.push(`edge ${e.from} → ${e.to}: a fanout body may not contain a loop`);
+
+    for (const id of body) for (const e of outEdges.get(id) ?? []) {
+      if (body.has(e.to) || reduceIds.has(e.to)) continue;
+      errors.push(`node "${id}": a fanout body may only lead to its reduce join (it leads to "${e.to}")`);
+    }
+    const exits = [...body].filter((id) => !(outEdges.get(id) ?? []).some((e) => body.has(e.to)));
+    if (targets.size !== 1) errors.push(`node "${f.id}": the fanout body must feed exactly one reduce join; it feeds ${targets.size}`);
+    const reduceId = [...targets][0];
+    if (!reduceId) continue;
+    if (reduceOwner.has(reduceId)) errors.push(`node "${reduceId}": a reduce join may only belong to one fanout group ("${reduceOwner.get(reduceId)}" and "${f.id}")`);
+    else reduceOwner.set(reduceId, f.id);
+    const reduceParents = new Set(parents.get(reduceId) ?? []);
+    for (const x of exits) if (!reduceParents.has(x)) errors.push(`node "${reduceId}": body exit "${x}" does not feed the reduce join`);
+    for (const p of reduceParents) if (!exits.includes(p)) errors.push(`node "${reduceId}": parent "${p}" is not an exit of the fanout body`);
+    for (const x of exits) {
+      const n = byId.get(x)!;
+      for (const file of n.output.files) if (!hasFanoutPlaceholder(file))
+        errors.push(`node "${x}": a fanout body exit output "${file}" must contain {{index}} or {{key}} so instances do not write the same file`);
+    }
+  }
+  for (const r of reduces) if (!reduceOwner.has(r.id)) errors.push(`node "${r.id}": a reduce join must be fed by exactly one fanout group`);
+
+  // Placeholders outside a context an instance templates would never be substituted. Walk every
+  // string in the graph, not just the fields the engine happens to template today.
+  const substitutable = new Set<string>();
+  substitutable.add("graph.goal"); // user-facing prose, not templated
+  g.nodes.forEach((n, i) => {
+    // A reduce sits in the body's lane and declares the per-instance files it consumes.
+    if (nodeKind(n) === "join" && n.join?.mode === "reduce")
+      n.input.files.forEach((_, j) => substitutable.add(`graph.nodes[${i}].input.files[${j}]`));
+    if (!allBody.has(n.id)) return;
+    substitutable.add(`graph.nodes[${i}].title`);
+    substitutable.add(`graph.nodes[${i}].prompt`);
+    n.input.files.forEach((_, j) => substitutable.add(`graph.nodes[${i}].input.files[${j}]`));
+    n.output.files.forEach((_, j) => substitutable.add(`graph.nodes[${i}].output.files[${j}]`));
+    if (n.output.check != null) substitutable.add(`graph.nodes[${i}].output.check`);
+  });
+  for (const u of fanoutPlaceholderUses(g)) {
+    // Only the canonical spelling is substituted; "{{ index }}" would land verbatim.
+    if (u.raw !== `{{${u.name}}}`)
+      errors.push(`"${u.raw}" is not substituted; write {{${u.name}}} with no spaces (${u.at})`);
+    else if (!substitutable.has(u.at))
+      errors.push(`"{{index}}" and "{{key}}" are only allowed in a fanout body's title, prompt, input.files, output.files and output.check, a reduce's input.files, or the graph goal (${u.at})`);
+  }
 }
 
 // ---- graph rules ---------------------------------------------------------
@@ -826,6 +981,11 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
       errors.push(`edge ${e.from} → ${e.to}: route is only allowed on edges leaving a condition node`);
   }
 
+  // ---- fanout groups ----------------------------------------------------
+  checkFanoutGroups(g, parents, byId, isBack, errors);
+  for (const at of itemTemplateUses(g))
+    errors.push(`"{{item}}" is never substituted (${at}); item content is delivered as data in the first message`);
+
   // ---- fork groups and workspaces ---------------------------------------
   const forkEdges = fwd.filter((e) => e.fork === true);
   const forkEdgeInto = new Map<string, GraphEdge[]>();
@@ -903,7 +1063,8 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
     }
     const ps = parents.get(id)!;
     if (!ps.length) continue;
-    if (baseKind(n, kinds) === "join") {
+    // A reduce join stays in its body's workspace; a fork join returns to the branch parent's.
+    if (baseKind(n, kinds) === "join" && n.join?.mode !== "reduce") {
       const w = parentWorkspaceOf(spaces[ps[0]!]);
       if (ps.some((p) => parentWorkspaceOf(spaces[p]) !== w))
         errors.push(`node "${id}": a join's parents must all be branches of the same fork group`);
@@ -921,6 +1082,7 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
   const groupKeyBySource = new Map<string, string>();
   const joins = g.nodes.filter((n) => baseKind(n, kinds) === "join");
   for (const j of joins) {
+    if (j.join?.mode === "reduce") continue; // reduce joins belong to a fanout group, checked above
     const ps = parents.get(j.id)!;
     if (!ps.length) {
       errors.push(`node "${j.id}": a join must have parents (branches of a fork group)`);
@@ -992,6 +1154,7 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
   for (const n of g.nodes) {
     const upstream = [...anc(n.id)].map((id) => byId.get(id)!);
     for (const f of n.input.files) {
+      if (hasFanoutPlaceholder(f)) continue; // substituted per instance; the pattern was already path-checked
       if (!upstream.some((u) => u.output.files.some((o) => covers(o, f))))
         errors.push(`node "${n.id}": input "${f}" is not produced by any upstream node; remove it if it is an existing repo file (no declaration needed), or add an edge from a node that produces it`);
     }
@@ -1315,7 +1478,11 @@ export function validatePart(
   if (errors.length) return { ok: false, errors };
 
   const byId = new Map(nodes.map((n) => [n.id, n]));
-  for (const n of nodes) if (nodeKind(n) === "milestone") errors.push(`node "${n.id}": milestone nodes are not allowed in a part`);
+  for (const n of nodes) {
+    if (nodeKind(n) === "milestone") errors.push(`node "${n.id}": milestone nodes are not allowed in a part`);
+    if (nodeKind(n) === "fanout") errors.push(`node "${n.id}": fanout nodes are not allowed in a part`);
+    if (nodeKind(n) === "join" && n.join?.mode === "reduce") errors.push(`node "${n.id}": reduce joins are not allowed in a part`);
+  }
 
   // entries / exits must name real nodes (and exit routes must be routes the node declares)
   const entryList = Array.isArray(entries) ? entries : [];
@@ -1410,7 +1577,8 @@ export function validatePart(
     }
     const ps = parents.get(id)!;
     if (!ps.length) continue;
-    if (nodeKind(n) === "join") {
+    // A reduce join stays in its body's workspace; a fork join returns to the branch parent's.
+    if (nodeKind(n) === "join" && n.join?.mode !== "reduce") {
       const w = parentWorkspaceOf(spaces[ps[0]!]!);
       if (ps.some((p) => parentWorkspaceOf(spaces[p]!) !== w)) errors.push(`node "${id}": a join's parents must all be branches of the same fork group`);
       spaces[id] = w;
@@ -1438,6 +1606,7 @@ export function validatePart(
 
   const groupKeyBySource = new Map<string, string>();
   for (const j of nodes.filter((n) => nodeKind(n) === "join")) {
+    if (j.join?.mode === "reduce") continue; // reduce joins are rejected in a part above
     const ps = parents.get(j.id)!;
     if (!ps.length) { errors.push(`node "${j.id}": a join must have parents (branches of a fork group)`); continue; }
     const sources = new Set<string>();
@@ -1559,7 +1728,8 @@ export function analyzeWorkspaces(full: Graph): WorkspaceAnalysis {
       const prefix = workspaceOf[src] === "main" ? src : workspaceOf[src];
       workspaceOf[id] = `${prefix}/${id}`;
       parentWs.set(workspaceOf[id], workspaceOf[src]);
-    } else if (nodeKind(byId.get(id)!) === "join") {
+    } else if (nodeKind(byId.get(id)!) === "join" && byId.get(id)!.join?.mode !== "reduce") {
+      // A reduce join stays in its body's lane, like validateGraph; a fork join returns to the branch parent's.
       workspaceOf[id] = parentWs.get(workspaceOf[parents.get(id)![0]!]) ?? "main";
     } else if (parents.get(id)!.length) workspaceOf[id] = workspaceOf[parents.get(id)![0]!];
     for (const t of out.get(id)!) {
@@ -1583,6 +1753,7 @@ export function analyzeWorkspaces(full: Graph): WorkspaceAnalysis {
     const branchWs = new Set(roots.map((r) => workspaceOf[r]));
     const join = g.nodes.find((n) =>
       nodeKind(n) === "join" &&
+      n.join?.mode !== "reduce" &&
       parents.get(n.id)!.length > 0 &&
       parents.get(n.id)!.every((p) => branchWs.has(workspaceOf[p]))
     )!;

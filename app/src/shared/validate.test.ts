@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, overlaps, routeEdges, SUBGRAPH_MAX_BYTES, validateGraph } from "./validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeMount } from "./types.ts";
+import { RUN_SETTINGS_KEYS } from "./settings.ts";
 
 const node = (id: string, input: string[], output: string[]): GraphNode => ({
   id, title: id, prompt: "p", input: { files: input }, output: { files: output, summary: true },
@@ -350,6 +351,19 @@ describe("node kinds and fork edges", () => {
     const m = withKind(node("m", [], []), { kind: "milestone", milestone: { scope: "graph" } } as any);
     expect(errs(base([m], [])).join("\n")).toMatch(/"milestone" was removed/);
     expect(errs({ ...base([node("a", [], ["a.md"])], []), parallelCap: 2 }).join("\n")).toMatch(/parallelCap was removed/);
+  });
+
+  it("rejects every global Run setting on a graph and on a node", () => {
+    for (const k of [...RUN_SETTINGS_KEYS, "resumeDelays"]) {
+      const onGraph = { ...base([node("a", [], ["a.md"])], []), [k]: 1 };
+      // parallelCap already has its own removal error on a graph; every other key must hit the run-setting error.
+      expect(errs(onGraph).join("\n"), `graph.${k}`).toMatch(k === "parallelCap" ? /parallelCap was removed/ : /is a global Run setting/);
+      const onNode = base([withKind(node("a", [], ["a.md"]), { [k]: 1 } as any)], []);
+      // maxAttempts already has its own removal error on a node.
+      expect(errs(onNode).join("\n"), `node.${k}`).toMatch(k === "maxAttempts" ? /"maxAttempts" was removed/ : /is a global Run setting/);
+    }
+    // the aliases/keys that used to be accepted keep a clean graph valid
+    expect(errs(base([node("a", [], ["a.md"])], []))).toEqual([]);
   });
 
   it("enforces pick-one pickBy and agent criteria", () => {
@@ -1004,6 +1018,7 @@ describe("isolation and mounts", () => {
     "~/.ssh", "~/.ssh/id_ed25519", "~//.ssh", "~//.ssh/id_ed25519", "~\\.ssh", "~/.aws/credentials", "~/.gnupg", "~/.kube/config",
     "~/.config/graphview", "~/.config/graphview/credentials.json", "~/.local/share", "~/.local/share/keyrings",
     "/etc/ssh", "/etc//ssh", "/etc/ssh/ssh_host_ed25519_key", "/etc/shadow", "/etc/ssl", "/root/.ssh", "/proc/self",
+    "/run", "/run/user/1000", "/run/user/1000/bus", "/var/run/user/1000",
   ])("rejects mounts inside protected secret locations %j", (path) => {
     expect(mountProblem(path)).toMatch(/protected/);
     expect(errs(withField({ mounts: [mount(path)] })).join()).toMatch(/protected/);
@@ -1027,6 +1042,32 @@ describe("isolation and mounts", () => {
     expect(errs(withField({ mounts: [mount("/tmp/x", "ro"), mount("/tmp/x/y", "ro")] }))).toEqual([]);
     expect(errs(withField({ mounts: ["nope"] as any })).join()).toMatch(/mounts\[0\] must be an object/);
     expect(errs(withField({ mounts: {} as any })).join()).toMatch(/mounts must be an array/);
+  });
+
+  it("canonicalises equivalent mount spellings before the protected, duplicate and mode checks", () => {
+    vi.stubEnv("HOME", "/home/user");
+    try {
+      for (const [path, reason] of [
+        ["/etc/.", /protected system directory/],
+        ["/etc/./", /protected system directory/],
+        ["//etc", /protected system directory/],
+        ["/usr/.", /protected system directory/],
+        ["/home/user/.", /home directory or filesystem root/],
+        ["//home/user", /home directory or filesystem root/],
+        ["/home/user/./.ssh", /protected home directory/],
+        ["/.", /home directory or filesystem root/],
+        ["/etc/ssl/.", /parent of the protected/],
+        ["~/./.ssh/.", /protected home directory/],
+      ] as Array<[string, RegExp]>) {
+        expect(mountProblem(path), path).toMatch(reason);
+      }
+      expect(errs(withField({ mounts: [mount("/tmp/x"), mount("/tmp/./x")] })).join()).toMatch(/duplicate mount path/);
+      expect(errs(withField({ mounts: [mount("/tmp/x", "rw"), mount("/tmp/./x/y", "ro")] })).join()).toMatch(/different modes/);
+      expect(errs(withField({ mounts: [mount("~/x", "rw"), mount("/home/user/x", "ro")] })).join()).toMatch(/duplicate mount path/);
+      expect(errs(withField({ mounts: [mount("~/x", "rw"), mount("/home/user/./x/y", "ro")] })).join()).toMatch(/different modes/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("rejects mounts on the wrong kinds", () => {
@@ -1168,6 +1209,29 @@ describe("loadGraph", () => {
     const raw = { ...base([{ ...node("a", [], ["a.md"]), maxAttempts: 3 } as GraphNode], []), parallelCap: 2 };
     expect(errs(raw).join("\n")).toMatch(/parallelCap was removed[\s\S]*"maxAttempts" was removed/);
     expect(errs(loadGraph(raw).graph)).toEqual([]);
+  });
+
+  it("drops global Run-setting fields on load so a graph saved before the fix still opens", () => {
+    const raw = { ...base([{ ...node("a", [], ["a.md"]), raiseAfter: 3 } as any], []), checkTimeoutSec: 30 };
+    expect(errs(raw).length).toBeGreaterThan(0); // invalid as a new proposal
+    const g = loadGraph(raw).graph as any;
+    expect(g.checkTimeoutSec).toBeUndefined();
+    expect(g.nodes[0].raiseAfter).toBeUndefined();
+    expect(errs(loadGraph(raw).graph)).toEqual([]);
+  });
+
+  it("drops global Run-setting fields inside subgraph child graphs too", () => {
+    const child = { ...base([{ ...node("leaf", [], ["sub.md"]), raiseAfter: 3 } as any], []), checkTimeoutSec: 30 };
+    const parent = base([{
+      id: "sub", title: "sub", prompt: "", input: { files: [] }, output: { files: ["sub.md"], summary: true },
+      kind: "subgraph", subgraph: { graph: child, exits: [{ node: "leaf" }] },
+    } as any], []);
+    expect(errs({ ...parent, checkTimeoutSec: 30 }).join("\n")).toMatch(/is a global Run setting/); // invalid as a new proposal
+    const g = loadGraph({ ...parent, checkTimeoutSec: 30 }).graph as any;
+    expect(g.checkTimeoutSec).toBeUndefined();
+    expect(g.nodes[0].subgraph.graph.checkTimeoutSec).toBeUndefined();
+    expect(g.nodes[0].subgraph.graph.nodes[0].raiseAfter).toBeUndefined();
+    expect(errs(g)).toEqual([]);
   });
 
   it("flags command nodes, timeoutSec, exitCodes and match as legacy with a reason, keeping them for display", () => {

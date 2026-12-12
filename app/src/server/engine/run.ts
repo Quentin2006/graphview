@@ -373,6 +373,8 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  /** User stopped this one running node: it waits (scheduler must not restart it) until Retry/Resume clears it. */
+  stopped?: boolean;
   // --- incremental re-run provenance (additive; null/empty on legacy records, fpVersion 0) ---
   specFp?: string | null;
   inputFp?: string | null;
@@ -745,6 +747,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    stopped: r.stopped ?? false,
     specFp: r.specFp ?? null,
     inputFp: r.inputFp ?? null,
     outputFp: r.outputFp ?? null,
@@ -923,26 +926,17 @@ export class LockManager {
 }
 
 // ---- command classification ------------------------------------------------------------
-// Best effort, not an sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
+// Best effort, not a sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
-// shortcut: OUTSIDE_WRITE misses $VAR and ~/ outside paths, quoted attached flags
-// (e.g. -t"$DIR"/x), other writers (install/dd/rsync/…) and script indirection;
-// upgrade to shell parsing/a sandbox if those bypasses must be closed.
-// CD_OUTSIDE is best effort too: a cd through $VAR, a script or a subshell is not tracked.
+// shortcut: shell introspection stops at unknown variables ($DIR), aliases, functions,
+// `find -exec`, xargs arguments fed on stdin and script indirection. The cwd is tracked
+// conservatively: after a cd/pushd that may leave the project, every later relative write
+// counts as outside and it never returns (the project root is not known here).
+// `env -C /tmp rm x` is still not resolved; upgrade to a sandbox when those bypasses must
+// be closed.
 
 // fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
-// The attached -t alternative requires preceding whitespace so a path component
-// ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
-const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
-// A cd/pushd to an absolute, parent or home path moves the working directory outside the project
-// for the rest of the command, so a later relative write lands outside without any path separator.
-const CD_OUTSIDE = /(?:^|[;&|]\s*)(?:builtin\s+)?(?:cd|pushd)\s+(?:--\s+)?['"]?(?:~|\/|\.\.(?:\/|['"]?(?:\s|$|[;&|])))/;
-const WRITE_CMD = /(?:^|[;&|]\s*)(?:[A-Za-z_][\w]*=\S*\s+)*(?:sudo\s+)?(?:rm|mv|cp|mkdir|touch|tee|ln|rmdir)\b/;
-const cdThenWrite = (command: string): boolean => {
-  const m = CD_OUTSIDE.exec(command);
-  return !!m && WRITE_CMD.test(command.slice(m.index + m[0].length));
-};
 // A single pipe (not `||`) into a shell or scripting interpreter runs whatever the left side prints,
 // whatever fetched it, so every source is held. Publishing is irreversible, so all package managers are.
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|(?<!\|)\|(?!\|)\s*(?:sudo\s+)?(?:\S*\/)?(?:(?:ba|z|da|a|k)?sh|python[0-9.]*|node|deno|bun|perl|ruby|php)\b|\b(npm|pnpm|yarn|bun)\s+publish\b/;
@@ -985,13 +979,412 @@ function unwrap(command: string): string {
   return s;
 }
 
+type Token = { kind: "word" | "op"; value: string };
+
+/** Shell words and operators, plus the bodies of `$(…)` and backtick substitutions.
+ * Quotes are removed, comments are dropped, redirections stay separate, and heredoc bodies
+ * fed to an interpreter come back in `scripts`. */
+function shellTokens(command: string): { tokens: Token[]; substitutions: string[]; scripts: string[] } {
+  const tokens: Token[] = [];
+  const substitutions: string[] = [];
+  const scripts: string[] = [];
+  let heredocs: Array<{ delim: string; stripTabs: boolean; expand: boolean }> = [];
+  let segmentStart = 0;
+  let word = "";
+  let hasWord = false;
+  const push = () => { if (hasWord) { tokens.push({ kind: "word", value: word }); word = ""; hasWord = false; } };
+  const appendSubstitution = (start: number): number => {
+    const sub = readSubstitution(command, start);
+    if (!sub) return start;
+    substitutions.push(sub.inner);
+    hasWord = true;
+    word += command.slice(start, sub.end + 1);
+    return sub.end;
+  };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    if (c === "#" && !hasWord) { // comment runs to the end of the line
+      while (i + 1 < command.length && command[i + 1] !== "\n") i++;
+      continue;
+    }
+    if (c === "'") {
+      hasWord = true;
+      // Single quotes are literal: keep $ and ~ from reading as expansions downstream.
+      for (i++; i < command.length && command[i] !== "'"; i++) word += command[i] === "$" || command[i] === "~" ? "\\" + command[i] : command[i]!;
+      continue;
+    }
+    if (c === '"') {
+      hasWord = true;
+      for (i++; i < command.length && command[i] !== '"'; i++) {
+        if (command[i] === "\\" && command[i + 1] === "\n") { i++; continue; } // line continuation
+        if (command[i] === "\\" && i + 1 < command.length) { word += command[i]! + command[i + 1]!; i++; continue; }
+        if (command[i] === "`" || (command[i] === "$" && command[i + 1] === "(")) i = appendSubstitution(i);
+        else word += command[i]!;
+      }
+      continue;
+    }
+    if (c === "`" || (c === "$" && command[i + 1] === "(")) { i = appendSubstitution(i); continue; }
+    if (c === "\\" && command[i + 1] === "\n") { i++; continue; } // line continuation joins the lines
+    if (c === "\\" && i + 1 < command.length) { hasWord = true; word += command[++i]!; continue; }
+    if (c === "\n") {
+      push();
+      const owner = tokens.slice(segmentStart).filter((t) => t.kind === "word").map((t) => t.value);
+      tokens.push({ kind: "op", value: ";" }); // newline ends a command
+      segmentStart = tokens.length;
+      if (heredocs.length > 0) {
+        const bodies: string[] = [];
+        i = skipHeredocBodies(command, i, heredocs, substitutions, bodies);
+        if (runsScript(owner)) scripts.push(...bodies); // a shell executes the body, a pager does not
+        heredocs = [];
+      }
+      continue;
+    }
+    if (/\s/.test(c)) { push(); continue; }
+    if (!";|&()<>".includes(c)) { hasWord = true; word += c; continue; }
+    // 2> / 2>> : the digits are a file descriptor, not an argument.
+    if (hasWord && /^\d+$/.test(word)) { word = ""; hasWord = false; } else push();
+    const next = command[i + 1];
+    let op = c;
+    if (c === "&" && next === ">") op = command[i + 2] === ">" ? "&>>" : "&>";
+    else if (c === "&" && next === "&") op = "&&";
+    else if (c === "&" && next === "|") op = "|&";
+    else if (c === "|" && next === "|") op = "||";
+    else if (c === "|" && next === "&") op = "|&";
+    else if (c === ">" && next === ">") op = ">>";
+    else if (c === ">" && next === "|") op = ">|";
+    else if (c === ">" && next === "&") op = ">&";
+    else if (c === "<" && next === "<") op = command[i + 2] === "-" ? "<<-" : command[i + 2] === "<" ? "<<<" : "<<";
+    else if (c === "<" && next === "&") op = "<&";
+    else if (c === "<" && next === ">") op = "<>";
+    i += op.length - 1;
+    tokens.push({ kind: "op", value: op });
+    if (SEPARATOR.has(op)) segmentStart = tokens.length;
+    if (op === "<<" || op === "<<-") { // the delimiter word names the body that follows
+      let j = i + 1;
+      while (j < command.length && (command[j] === " " || command[j] === "\t")) j++;
+      let delim = "";
+      let quoted = false;
+      while (j < command.length && !/[\s;|&()<>]/.test(command[j]!)) {
+        const d = command[j]!;
+        if (d === "'" || d === '"') {
+          quoted = true;
+          for (j++; j < command.length && command[j] !== d; j++) delim += command[j];
+          if (j < command.length) j++;
+        } else if (d === "\\" && j + 1 < command.length) { quoted = true; delim += command[j + 1]; j += 2; }
+        else { delim += d; j++; }
+      }
+      if (delim) heredocs.push({ delim, stripTabs: op === "<<-", expand: !quoted });
+      i = j - 1;
+    }
+  }
+  push();
+  return { tokens, substitutions, scripts };
+}
+
+/** End index of a `$(…)` or backtick substitution starting at `start`, honouring quotes. */
+function readSubstitution(s: string, start: number): { inner: string; end: number } | undefined {
+  if (s[start] === "`") {
+    let inner = "";
+    for (let i = start + 1; i < s.length; i++) {
+      if (s[i] === "\\" && i + 1 < s.length) { inner += s[i]! + s[i + 1]!; i++; continue; }
+      if (s[i] === "`") return { inner, end: i };
+      inner += s[i]!;
+    }
+    return undefined;
+  }
+  if (s[start] !== "$" || s[start + 1] !== "(") return undefined;
+  let depth = 1;
+  let inner = "";
+  for (let i = start + 2; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\" && i + 1 < s.length) { inner += c + s[i + 1]!; i++; continue; }
+    if (c === "'" || c === '"') {
+      inner += c; i++;
+      while (i < s.length && s[i] !== c) {
+        if (c === '"' && s[i] === "\\" && i + 1 < s.length) { inner += s[i]! + s[i + 1]!; i += 2; continue; }
+        inner += s[i]; i++;
+      }
+      if (i < s.length) inner += s[i];
+      continue;
+    }
+    if (c === "(") depth++;
+    else if (c === ")") { depth--; if (depth === 0) return { inner, end: i }; }
+    inner += c;
+  }
+  return undefined;
+}
+
+/** Index of the last line of the heredoc bodies that start after `newline`.
+ * An unquoted delimiter still expands command substitutions in the body, so those are collected. */
+function skipHeredocBodies(command: string, newline: number, heredocs: Array<{ delim: string; stripTabs: boolean; expand: boolean }>, substitutions: string[], bodies: string[]): number {
+  let pos = newline + 1;
+  for (const h of heredocs) {
+    let body = "";
+    while (pos <= command.length) {
+      const end = command.indexOf("\n", pos);
+      const lineEnd = end === -1 ? command.length : end;
+      const line = h.stripTabs ? command.slice(pos, lineEnd).replace(/^\t+/, "") : command.slice(pos, lineEnd);
+      if (line === h.delim) { pos = end === -1 ? command.length + 1 : end; break; }
+      body += command.slice(pos, lineEnd) + "\n";
+      if (end === -1) { pos = command.length + 1; break; }
+      pos = end + 1;
+    }
+    bodies.push(body);
+    if (!h.expand) continue;
+    for (let j = 0; j < body.length; j++) {
+      if (body[j] !== "`" && !(body[j] === "$" && body[j + 1] === "(")) continue;
+      const sub = readSubstitution(body, j);
+      if (sub) { substitutions.push(sub.inner); j = sub.end; }
+    }
+  }
+  return pos - 1;
+}
+
+const SEPARATOR = new Set([";", ";;", "&&", "||", "|", "|&", "&", "(", ")"]);
+// Reserved words and braces delimit compound-command bodies, which are just more commands.
+const RESERVED = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "select", "function", "{", "}", "!", "[[", "]]"]);
+const OUTPUT_REDIRECT = new Set([">", ">>", ">|", "&>", "&>>", ">&", "<>"]);
+
+/** A path that cannot be inside the project: absolute, escaping a relative path,
+ * home or $HOME, or any relative path when the cwd has already left the project. */
+function outsidePath(word: string, cwdOutside = false): boolean {
+  if (/^~(?:\/|$)/.test(word) || /^~[^/]/.test(word)) return true; // ~ and ~user are home directories
+  if (/^\$(?:HOME|\{HOME\})(?:\/|$)/.test(word)) return true;
+  if (word.startsWith("/")) return word !== "/dev/null" && word !== "/dev/stdout" && word !== "/dev/stderr";
+  let depth = 0; // lexical normalisation: a/../../b climbs above the starting point
+  for (const part of word.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") { if (--depth < 0) return true; } else depth++;
+  }
+  return cwdOutside;
+}
+
+/** Non-flag operands, skipping the separate values of flags listed in valueFlags. */
+function operands(args: string[], valueFlags: string[] = []): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") { out.push(...args.slice(i + 1)); break; }
+    if (!a.startsWith("-") || a === "-") { out.push(a); continue; }
+    const eq = a.indexOf("=");
+    if (valueFlags.includes(eq < 0 ? a : a.slice(0, eq)) && eq < 0) i++;
+  }
+  return out;
+}
+
+/** The value of a flag, attached (`-t/x`, `--dir=/x`) or separate (`-t /x`). */
+function flagValue(args: string[], long: string, short: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === `--${long}`) return args[i + 1];
+    if (a.startsWith(`--${long}=`)) return a.slice(long.length + 3);
+    if (a === `-${short}`) return args[i + 1];
+    if (a.startsWith("-") && !a.startsWith("--")) {
+      const j = a.indexOf(short);
+      if (j > 0) return a.slice(j + 1) || args[i + 1];
+    }
+  }
+  return undefined;
+}
+
+function hasFlag(args: string[], long: string, short: string): boolean {
+  return args.some((a) => a === `--${long}` || a.startsWith(`--${long}=`) ||
+    (a.startsWith("-") && !a.startsWith("--") && a.slice(1).includes(short)));
+}
+
+/** The value of a long flag only (`--dir=/x` or `--dir /x`). */
+function longFlagValue(args: string[], long: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === `--${long}`) return args[i + 1];
+    if (a.startsWith(`--${long}=`)) return a.slice(long.length + 3);
+  }
+  return undefined;
+}
+
+// Commands that run another command: descend into what they wrap. Options that take a
+// separate value are skipped so the wrapped command is not mistaken for an option value.
+const WRAPPERS = new Set(["sudo", "doas", "pkexec", "env", "time", "nice", "nohup", "xargs", "command", "builtin", "exec", "timeout", "setsid", "stdbuf", "busybox", "ionice", "chrt", "taskset", "flock", "strace"]);
+const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
+  sudo: new Set(["-a", "-C", "-c", "-D", "-g", "-h", "-p", "-R", "-r", "-T", "-t", "-u", "-U", "--chdir", "--close-from", "--command-timeout", "--group", "--host", "--login-class", "--prompt", "--role", "--type", "--other-user", "--user"]),
+  doas: new Set(["-u", "-C"]),
+  pkexec: new Set(["--user"]),
+  env: new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+  time: new Set(["-f", "-o", "--format", "--output"]),
+  nice: new Set(["-n", "--adjustment"]),
+  xargs: new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof", "--max-args", "--max-chars", "--max-lines", "--max-procs", "--process-slot-var", "--replace"]),
+  exec: new Set(["-a"]),
+  timeout: new Set(["-s", "-k", "--signal", "--kill-after"]),
+  stdbuf: new Set(["-i", "-o", "-e", "--input", "--output", "--error"]),
+  ionice: new Set(["-c", "-n", "-p", "--class", "--classdata", "--pid"]),
+  chrt: new Set(["-T", "-P", "-p"]),
+  taskset: new Set(["-p"]),
+  flock: new Set(["-w", "-E", "-c", "--timeout", "--conflict-exit-code", "--command"]),
+  strace: new Set(["-o", "-e", "-p", "-s", "-u", "-E", "-I", "-b", "-a", "-X", "--output", "--trace", "--attach", "--string-limit", "--user", "--inject", "--signal"]),
+};
+// Positional arguments a wrapper takes before the wrapped command: timeout DURATION,
+// taskset MASK, chrt PRIORITY, flock LOCKFILE.
+const WRAPPER_POSITIONALS: Record<string, number> = { timeout: 1, taskset: 1, chrt: 1, flock: 1 };
+
+// tar letters that consume the next argument; only f (archive) and C (directory) matter here.
+const TAR_VALUE = new Set(["b", "C", "f", "F", "g", "H", "I", "K", "L", "N", "T", "V", "X"]);
+
+/** tar's write targets, including the classic dashless option word (`tar czf …`). */
+function tarWritesOutside(args: string[], cwdOutside = false): boolean {
+  let create = false;
+  let extract = false;
+  let file: string | undefined;
+  let dir: string | undefined;
+  let classic = true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") continue;
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const opt = eq < 0 ? a : a.slice(0, eq);
+      const inline = eq < 0 ? undefined : a.slice(eq + 1);
+      if (opt === "--extract" || opt === "--get") extract = true;
+      if (opt === "--create") create = true;
+      if (opt === "--file") file = inline ?? args[++i];
+      if (opt === "--directory") dir = inline ?? args[++i];
+      continue;
+    }
+    const bundle = a.startsWith("-") ? a.slice(1) : classic && /^[a-zA-Z]+$/.test(a) ? a : undefined;
+    if (bundle === undefined) continue;
+    classic = false;
+    for (const letter of bundle) {
+      const value = TAR_VALUE.has(letter) ? args[++i] : undefined;
+      if (letter === "c") create = true;
+      if (letter === "x") extract = true;
+      if (letter === "f") file = value;
+      if (letter === "C") dir = value;
+    }
+  }
+  return (extract && dir !== undefined && outsidePath(dir, cwdOutside)) || (create && file !== undefined && outsidePath(file, cwdOutside));
+}
+
+/** The words after leading assignments and launcher wrappers: the command that actually runs. */
+function commandWords(words: string[]): string[] {
+  let i = 0;
+  while (i < words.length) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!)) { i++; continue; } // VAR=value prefix
+    const wrapper = words[i]!.split("/").pop()!;
+    if (!WRAPPERS.has(wrapper)) break;
+    i++;
+    const valueFlags = WRAPPER_VALUE_FLAGS[wrapper];
+    while (i < words.length && words[i]!.startsWith("-") && words[i] !== "-") {
+      const opt = words[i]!;
+      i++;
+      if (opt === "--") break;
+      if (!opt.includes("=") && valueFlags?.has(opt)) i++; // separate option value
+    }
+    i += WRAPPER_POSITIONALS[wrapper] ?? 0; // timeout's DURATION, taskset's MASK, ...
+  }
+  return words.slice(i);
+}
+
+/** Interpreters that execute a heredoc or here-string as a script. */
+const INTERPRETERS = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish", "python", "python3", "node", "deno", "bun", "perl", "ruby", "php"]);
+
+/** Whether these command words run an interpreter, so its stdin is a script rather than data. */
+function runsScript(words: string[]): boolean {
+  return INTERPRETERS.has((commandWords(words)[0] ?? "").split("/").pop()!);
+}
+
+/** Whether this simple command writes to a target outside the project. */
+function segmentWritesOutside(words: string[], cwdOutside = false): boolean {
+  const command = commandWords(words);
+  const name = (command[0] ?? "").split("/").pop()!;
+  const args = command.slice(1);
+  const out = (path: string) => outsidePath(path, cwdOutside);
+  const anyOutside = (paths: string[]) => paths.some(out);
+  switch (name) {
+    case "rm": case "rmdir": case "mkdir": case "touch": case "tee": case "shred": case "unlink":
+      return anyOutside(operands(args));
+    case "chmod": case "chown":
+      return anyOutside(operands(args).slice(1)); // mode/owner comes first
+    case "truncate":
+      return anyOutside(operands(args, ["-s", "--size"]));
+    case "cp": case "ln": case "install": {
+      const dir = flagValue(args, "target-directory", "t");
+      if (dir !== undefined) return out(dir);
+      const ops = operands(args);
+      return ops.length > 0 && out(ops[ops.length - 1]!); // destination is the last operand
+    }
+    case "mv": { // mv consumes its sources, so an outside source is deleted too
+      const dir = flagValue(args, "target-directory", "t");
+      return anyOutside(operands(args)) || (dir !== undefined && out(dir));
+    }
+    case "rsync": {
+      const dir = longFlagValue(args, "target-directory"); // rsync -t means times, not target-directory
+      if (dir !== undefined) return out(dir);
+      const ops = operands(args);
+      return ops.length > 0 && out(ops[ops.length - 1]!);
+    }
+    case "dd": {
+      const of = args.find((a) => a.startsWith("of="));
+      return of ? out(of.slice(3)) : false;
+    }
+    case "sed": {
+      if (!hasFlag(args, "in-place", "i")) return false;
+      return anyOutside(operands(args).slice(1)); // first operand is the script
+    }
+    case "tar":
+      return tarWritesOutside(args, cwdOutside);
+    default:
+      return false;
+  }
+}
+
+/** Whether any simple command, substitution or redirection in the line targets a path outside the project. */
+function outsideWrite(command: string): boolean {
+  const { tokens, substitutions, scripts } = shellTokens(command);
+  let words: string[] = [];
+  let redirects: string[] = [];
+  let cwdOutside = false; // a previous cd/pushd may have left the project; never returns
+  const flush = (): boolean => {
+    const outside = redirects.some((r) => outsidePath(r, cwdOutside)) || segmentWritesOutside(words, cwdOutside);
+    const cmd = commandWords(words);
+    const name = (cmd[0] ?? "").split("/").pop()!;
+    if (name === "cd" || name === "pushd") {
+      const target = operands(cmd.slice(1))[0];
+      // Bare cd goes home; `cd -` and `pushd +N` go somewhere unknown.
+      if (target === undefined || target === "-" || target.startsWith("+") || outsidePath(target, cwdOutside)) cwdOutside = true;
+    }
+    words = [];
+    redirects = [];
+    return outside;
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t.kind === "word") {
+      // Reserved words only delimit a command at command position; elsewhere they are arguments.
+      if (RESERVED.has(t.value) && words.length === 0 && redirects.length === 0) continue;
+      words.push(t.value);
+      continue;
+    }
+    if (SEPARATOR.has(t.value)) { if (flush()) return true; continue; }
+    if (t.value === "<<<" && runsScript(words)) { // the here-string is the interpreter's script
+      const payload = tokens[i + 1];
+      if (payload?.kind === "word" && outsideWrite(payload.value)) return true;
+    }
+    const target = tokens[i + 1];
+    if (target?.kind === "word") {
+      i++;
+      const fdDup = (t.value === ">&" || t.value === "<&") && (/^\d+$/.test(target.value) || target.value === "-");
+      if (OUTPUT_REDIRECT.has(t.value) && !fdDup) redirects.push(target.value);
+    }
+  }
+  return flush() || substitutions.some(outsideWrite) || scripts.some(outsideWrite);
+}
+
 export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 
 export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
-  if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner) || cdThenWrite(command) || cdThenWrite(inner))
+  if (outsideWrite(command) || outsideWrite(inner))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {
@@ -1233,6 +1626,10 @@ export interface RunApi {
   seedRecords(name: string, seeds: Array<{ node: string; summary: string | null; outputFiles: string[] | null; route: string | null; routeReason: string | null; sha: string; defHash: string; usageArchived?: NodeUsage }>, lineage: RunLineage, base?: { baseBranch: string | null; baseCommit: string | null; graphStart: string | null }, dropped?: string[]): Promise<{ ok: true } | { ok: false; error: string }>;
   continueGraph(source: string, child: string, fromNode?: string): Promise<{ ok: true; seeded: string[]; dropped: string[] } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Stop ONE running node cooperatively (pauseRun's per-node path): it waits stopped until retry clears it. */
+  stopNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string; unknown?: boolean }>;
+  /** Skip a waiting/held/needs-user node; dead downstream settles as skipped via routingPass. */
+  skipNode(name: string, node: string): Promise<{ ok: true; skipped: string[] } | { ok: false; error: string; unknown?: boolean }>;
   runView(name: string): Promise<LiveRunState | null>;
   /** Same view, kept current by a document watch: a poll of every graph costs no snapshot read. Optional so fakes without it fall back to runView. */
   sidebarView?(name: string): Promise<LiveRunState | null>;
@@ -1534,6 +1931,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const rec = state.nodes[nodeId];
     closeSegment(rec, "failed");
     rec.status = "failed";
+    rec.stopped = false;
     rec.finishedAt = new Date().toISOString();
   }
 
@@ -1560,6 +1958,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (r.attempt >= r.maxAttempts) {
       raiseHeld(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
       r.status = "needs-user";
+      r.stopped = false;
       r.finishedAt = new Date().toISOString();
     } else if (retryableKinds.has(r.kind)) {
       closeSegment(r, "failed");
@@ -1570,6 +1969,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.lastCheckFailSha = null;
       r.noProgressChecks = 0;
       r.status = "waiting";
+      r.stopped = false;
       r.failure = why;
       r.nextNotes = repairNotes(why, r.kind);
       r.submitted = false;
@@ -1691,6 +2091,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         // The attempt continues in a new stretch: this one ends at the failed check, not across the wait.
         closeSegment(r, "failed");
         r.status = "waiting";
+        r.stopped = false;
         r.submitted = false;
         r.failure = why;
       }
@@ -1709,6 +2110,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!rec) return;
     closeSegment(rec, "done");
     rec.status = "done";
+    rec.stopped = false;
     rec.summary = summary;
     rec.outputFiles = files;
     rec.finishedAt = new Date().toISOString();
@@ -2883,7 +3285,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   const bashTool = defineTool({
     name: "bash",
-    description: "Run a shell command in the project folder. Git history commands and writes outside the project are blocked; risky commands wait for Allow/Deny; install/test/build commands wait for a per-graph lock.",
+    description: "Run a shell command in the project folder. Git history commands and writes outside the project (absolute, parent-relative, ~ or $HOME targets, including redirections) are blocked by a best-effort shell check, not a sandbox; risky commands wait for Allow/Deny; install/test/build commands wait for a per-graph lock.",
     parameters: obj({ command: str(), timeout: opt(num({ description: "Timeout in seconds" })) }),
     replay: "safe",
     outputLimits: { retain: "tail" },
@@ -4006,6 +4408,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (d.nodes[nodeId]?.status === "running") {
           closeSegment(d.nodes[nodeId], "paused");
           d.nodes[nodeId].status = "waiting";
+          d.nodes[nodeId].stopped = false;
           d.nodes[nodeId].submitted = false;
           d.nodes[nodeId].resumeAt = null;
           // A deferred join keeps an existing conversation: no transcript is thrown away.
@@ -4322,6 +4725,7 @@ Do the work now.`;
     // The loop starts a new stretch of work for every node it reopens.
     closeSegment(r, "superseded");
     r.status = "waiting";
+    r.stopped = false;
     r.submitted = false;
     r.finishedAt = null;
     r.failure = null;
@@ -5005,6 +5409,7 @@ Do the work now.`;
               const r = d.nodes[id];
               if (r && r.status === "waiting") {
                 r.status = "skipped";
+                r.stopped = false;
                 r.finishedAt = new Date().toISOString();
                 r.summary = "skipped: upstream route was not taken";
               }
@@ -5061,7 +5466,7 @@ Do the work now.`;
           // one incoming edge is live. Roots (no incoming edges) start unconditionally.
           if (nodeKind(node) === "milestone" && !milestoneReady(graph, node.id, liveStatusOf, milestoneReachByNode)) continue;
           const previous = afterFails.nodes[node.id];
-          if (afterFails.status !== "running" || !previous || liveStatusOf(node.id) !== "waiting") continue;
+          if (afterFails.status !== "running" || !previous || liveStatusOf(node.id) !== "waiting" || previous.stopped) continue;
           if (previous.rewinding && rewindingInFlight.has(`${name}/${node.id}`)) continue;
           // Per-provider circuit breaker: a node on a cooling-down provider/model waits; others start normally.
           if (LLM_KINDS.has(nodeKind(node)) && Object.keys(afterFails.providerCooldowns ?? {}).length) {
@@ -5103,7 +5508,7 @@ Do the work now.`;
             if (d.status !== "running" || prev?.status !== "waiting" || prev.seq !== previous.seq) return;
             d.nodes[node.id] = {
               ...prev,
-              failure: null, status: "running", submitted: false, seq, rewinding: false,
+              failure: null, status: "running", submitted: false, stopped: false, seq, rewinding: false,
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
@@ -5170,7 +5575,7 @@ Do the work now.`;
           return;
         }
         const nowStatus = (id: string): NodeStatus => now?.nodes[id]?.status ?? "waiting";
-        const hasRunnable = waiting.some((n) => (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) &&
+        const hasRunnable = waiting.some((n) => !now?.nodes[n.id]?.stopped && (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) &&
           (forwardIncoming.get(n.id) ?? []).every((e) => ["done", "skipped"].includes(nowStatus(e.from)) || deadSources.has(e.from)));
         if (allRunning.length === 0 && !hasRunnable) {
           const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
@@ -5390,6 +5795,7 @@ Do the work now.`;
         ...(r.resumes || r.lastModelError ? { maxResumes: maxResumes() } : {}), ...(r.resumeAt ? { resumeAt: r.resumeAt } : {}),
         ...(r.lastModelError ? { lastModelError: r.lastModelError } : {}), ...(r.status !== "running" && r.conversationId !== null ? { resumable: true } : {}),
         ...(r.isolation ? { isolation: r.isolation } : {}), ...(r.lane ? { lane: r.lane } : {}),
+        ...(r.stopped ? { stopped: true } : {}),
         ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}), ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
         ...(r.specFp ? { specFp: r.specFp } : {}), ...(r.inputFp ? { inputFp: r.inputFp } : {}), ...(r.outputFp ? { outputFp: r.outputFp } : {}),
         ...(r.cacheState === "materialized" ? { cached: true } : {}), ...(r.staleReasons?.length ? { staleReasons: r.staleReasons } : {}),
@@ -5712,6 +6118,12 @@ Do the work now.`;
       const doc = await readRun(name);
       if (doc?.runTaskId && (await taskState(doc.runTaskId)) === "live") return { ok: true };
       await reconcileSubgraphDoc(name);
+      // Resume run: clear user-stopped nodes so the new scheduler restarts them. Not in createRunTask:
+      // wakeRun (used by stopNode itself) recreates the scheduler and must not un-stop a node.
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        for (const r of Object.values(d.nodes)) if (r.status === "waiting") r.stopped = false;
+      }, ctx);
       if (!(await createRunTask(name))) return { ok: false, error: FINISHED_START_ERROR };
       return { ok: true };
     },
@@ -5763,6 +6175,7 @@ Do the work now.`;
             cur.freshNext = true;
           }
           cur.submitted = false;
+          cur.stopped = false;
           cur.resumeAt = null;
           markSuperseded(name, id, cur.seq);
           // A fresh requestId/notify key: pi-durable keys a submission once, and the old key already settled on abort.
@@ -5788,6 +6201,91 @@ Do the work now.`;
       // Aborted tool tasks may have died holding the graph's command lock; hand it to the live tasks.
       await lockFor(name).reconcile(ctx);
       return { ok: true };
+    },
+
+    // One-node version of pauseRun's node path: supersede+abort, leave the node waiting+stopped so the
+    // scheduler (still running for other nodes) does not restart it. Retry/Resume clears `stopped`.
+    async stopNode(name, node) {
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"`, unknown: true };
+      if (!nodeOf(graph, node)) return { ok: false, error: `no such node "${node}"`, unknown: true };
+      const doc = await readRun(name);
+      const rec = doc?.nodes[node];
+      if (!doc || !rec) return { ok: false, error: `node "${node}" has no run yet`, unknown: true };
+      if (rec.status !== "running") return { ok: false, error: `node "${node}" is not running` };
+      markSuperseded(name, node, rec.seq);
+      const committed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node];
+        if (!r || r.status !== "running" || r.seq !== rec.seq) return false;
+        r.status = "waiting";
+        r.stopped = true;
+        r.submitted = false;
+        r.resumeAt = null;
+        r.seq = rec.seq + 1;
+        r.notifyKey = `node.${node}.${rec.seq + 1}`;
+        if (r.kind === "milestone") {
+          const folded = recUsageView(r) ?? normalizeNodeUsage(r.usageArchived);
+          r.usageArchived = folded; r.usage = folded; r.conversationId = null; r.freshNext = true;
+        }
+        r.resumeNote = `[Graphview] This node was stopped by the user. When it is resumed, continue where you left off, keep your existing work intact and finish with ${finishTool(r.kind)}.`;
+        d.inbox = d.inbox.map((i) => (i.node === node && !i.resolved && i.kind !== "raise" ? { ...i, resolved: true } : i));
+        return true;
+      }, ctx);
+      if (!committed) return { ok: false, error: `node "${node}" changed while it was being stopped` };
+      await abortConversation(rec);
+      await checkpointLane(name, node, "pause");
+      await recordAction(name, { tool: "stop_node", title: `Stopped node ${node}`, reasoning: "", details: "" });
+      await wakeRun(name).catch(() => {});
+      return { ok: true };
+    },
+
+    async skipNode(name, node) {
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"`, unknown: true };
+      if (!nodeOf(graph, node)) return { ok: false, error: `no such node "${node}"`, unknown: true };
+      const doc = await readRun(name);
+      const rec = doc?.nodes[node];
+      if (!doc || !rec) return { ok: false, error: `node "${node}" has no run yet`, unknown: true };
+      if (!["waiting", "held", "needs-user"].includes(rec.status))
+        return { ok: false, error: `node "${node}" is ${rec.status} and cannot be skipped` };
+      markSuperseded(name, node, rec.seq);
+      await abortConversation(rec);
+      let skipped: string[] = [node];
+      const committed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node];
+        if (!r || !["waiting", "held", "needs-user"].includes(r.status)) return false;
+        const now = new Date().toISOString();
+        r.status = "skipped";
+        r.stopped = false;
+        r.submitted = false;
+        r.resumeAt = null;
+        r.seq = (r.seq ?? 0) + 1;
+        r.notifyKey = `node.${node}.${r.seq}`;
+        r.finishedAt = now;
+        r.summary = "skipped: user skipped this node";
+        r.failure = null;
+        for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
+        // Same settle as route skipping: downstream whose incoming are all settled-dead becomes skipped.
+        const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, e]) => [id, e.status]));
+        const routes = Object.fromEntries(Object.entries(d.nodes).map(([id, e]) => [id, e.route ?? undefined]));
+        for (const id of routingPass(graph, statuses, routes).skip) {
+          const s = d.nodes[id];
+          if (s && s.status === "waiting") {
+            s.status = "skipped"; s.stopped = false; s.finishedAt = now;
+            s.summary = "skipped: upstream node was skipped";
+            for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
+            skipped.push(id);
+          }
+        }
+        if (d.status === "attention" || d.status === "done") d.status = "running";
+        return true;
+      }, ctx);
+      if (!committed) return { ok: false, error: `node "${node}" changed while it was being skipped` };
+      await recordAction(name, { tool: "skip_node", title: `Skipped node ${node}`, reasoning: "", details: skipped.length > 1 ? `also skipped: ${skipped.slice(1).join(", ")}` : "" });
+      await wakeRun(name).catch(() => {});
+      return { ok: true, skipped };
     },
 
     async runView(name) { return toView(await readRun(name)); },
@@ -5972,6 +6470,7 @@ Do the work now.`;
             const child = d.nodes[e.to];
             if (e.from !== node || child?.kind !== "condition" || child.status === "running" || child.loopPending) continue;
             child.status = "waiting";
+            child.stopped = false;
             child.route = null;
             child.routeReason = null;
             child.summary = null;
@@ -5991,9 +6490,10 @@ Do the work now.`;
             roots.push(e.to);
           }
           const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, entry]) => [id, entry.status]));
-          for (const id of reopenSkipped(graph, roots, statuses)) d.nodes[id].status = "waiting";
+          for (const id of reopenSkipped(graph, roots, statuses)) { const reopened = d.nodes[id]; if (reopened) { reopened.status = "waiting"; reopened.stopped = false; } }
         }
         r.status = "waiting";
+        r.stopped = false;
         r.route = null;
         r.routeReason = null;
         r.loopPending = false;
@@ -6137,6 +6637,7 @@ Do the work now.`;
           if (!r) continue;
           closeSegment(r, "superseded");
           r.status = "waiting";
+          r.stopped = false;
           r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
           // Fresh budget and handoff, like resetLoop: stale raise counts would trip the next pass.
           r.loopPasses = {}; r.checkFailures = 0; r.loopNote = null; r.loopCompactionId = null;
@@ -6164,7 +6665,7 @@ Do the work now.`;
         }
         // Routes reopened by resetting a condition in the closure (retryNode does the same).
         for (const id of reopenSkipped(graph, reset, statuses)) {
-          if (d.nodes[id]) d.nodes[id].status = "waiting";
+          if (d.nodes[id]) { d.nodes[id].status = "waiting"; d.nodes[id].stopped = false; }
           if (!seen.has(id)) { seen.add(id); reset.push(id); }
         }
         if (d.status === "attention" || d.status === "done") d.status = "running";
@@ -6270,6 +6771,7 @@ Do the work now.`;
           // retry-ready, and the next start is a first message carrying the rewind note. The
           // attempt is NOT advanced here — Retry (or Run) composes with the restored tree.
           r.status = "waiting";
+          r.stopped = false;
           r.rewinding = false;
           r.route = null;
           r.routeReason = null;

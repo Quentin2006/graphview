@@ -5,7 +5,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { basename, join, resolve } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
-import { loadGraph, validateGraph } from "../shared/validate.ts";
+import { loadGraph, stripGlobalRunSettings, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
@@ -621,7 +621,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         try { source = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")); }
         catch (e) { return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422); }
         if (!source) return c.json({ errors: ["no such graph"] }, 404);
-        const src = source;
+        const src = stripGlobalRunSettings(source);
         return allocate(async () => {
           const wanted = wantedName ?? (sanitizeName(`${name}-copy`) || `${name}-copy`);
           const newName = uniqueName(wanted, await graphNames());
@@ -713,7 +713,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       let wanted = unreservedSlug(sanitizeName(fromName) || sanitizeName(fromGoal) || "imported-graph");
       return allocate(async () => {
         const newName = uniqueName(wanted, await graphNames());
-        const checked = validateGraph({ ...rec, name: newName });
+        const checked = validateGraph({ ...stripGlobalRunSettings(rec), name: newName });
         if (!checked.ok) return c.json({ errors: checked.errors }, 400);
         const title = humanizeGraphId(newName);
         const destDir = join(projectDir, ".graph", newName);
@@ -1521,6 +1521,32 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return keyed(name, async () => {
         const retried = await engine.run.retryNode(name, node, { fresh });
         return retried.ok ? c.json({ ok: true }) : c.json({ errors: [retried.error] }, 409);
+      });
+    });
+
+    // Stop ONE running node (cooperatively, via the engine's pause machinery); other nodes keep running.
+    api.post("/graphs/:name/nodes/:node/stop", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
+      if (typeof engine.run.stopNode !== "function") return c.json({ errors: ["stopping a node is not available"] }, 409);
+      return keyed(name, async () => {
+        const stopped = await engine.run.stopNode(name, node);
+        return stopped.ok ? c.json({ ok: true, live: await engine.run.runView(name) }) : c.json({ errors: [stopped.error] }, stopped.unknown ? 404 : 409);
+      });
+    });
+
+    // Skip a waiting/held node; dead downstream settles as skipped in the engine.
+    api.post("/graphs/:name/nodes/:node/skip", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
+      if (typeof engine.run.skipNode !== "function") return c.json({ errors: ["skipping a node is not available"] }, 409);
+      return keyed(name, async () => {
+        const skipped = await engine.run.skipNode(name, node);
+        return skipped.ok ? c.json({ ok: true, skipped: skipped.skipped, live: await engine.run.runView(name) }) : c.json({ errors: [skipped.error] }, skipped.unknown ? 404 : 409);
       });
     });
 

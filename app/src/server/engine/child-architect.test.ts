@@ -75,6 +75,25 @@ it("routes a subtree raise to the deepest child Architect, not the parent", { ti
   expect(t.seen.parent.some((s) => s.includes("background event"))).toBe(false);
 });
 
+it("routes a raise from a parent node that shares the child's prefix to the parent Architect", { timeout: 30_000 }, async () => {
+  let parentId = -1, childId = -1;
+  const graph = graphOf([subgraphNode("sub", childGraph([agent("leaf", "SUBMIT")]), ["leaf"]), agent("sub--x", "SUBMIT", ["missing.txt"])]);
+  const t = await setup(graph, async (f, built) => {
+    await f.open({
+      graphOfConversation: async (id) => id === parentId ? graph.name : null,
+      conversationOfGraph: async (name) => name === graph.name ? parentId : null,
+      subgraphOfConversation: async (id) => id === childId ? { graph: graph.name, node: "sub" } : null,
+      conversationOfSubgraph: async () => childId,
+    });
+    parentId = await f.engine.createArchitect({ graphName: graph.name, model: built.model });
+    childId = await f.engine.createArchitect({ graphName: graph.name, model: built.model, subgraph: { node: "sub", goal: "Child goal" } });
+  });
+  await t.fixture.start();
+  await until("the parent Architect to be told about sub--x", () => t.seen.parent.find((s) => s.includes("background event")));
+  // The child shares the prefix but not the subtree: it must never see this raise.
+  expect(t.seen.child.some((s) => s.includes("background event"))).toBe(false);
+});
+
 it("falls back to the graph Architect when the subtree has none", { timeout: 30_000 }, async () => {
   let parentId = -1;
   const graph = graphOf([subgraphNode("sub", childGraph([agent("bad", "SUBMIT", ["missing.txt"])]), ["bad"])]);
@@ -164,6 +183,31 @@ it("scopes a child Architect's inspect_run to its subtree's exact nodes and inbo
   expect(result.result).toContain("## sub--bad");
   expect(result.result).not.toContain("sub--x");
   expect(result.result).toContain("inbox (1):");
+});
+
+it("keeps notify_user's default target inside a child Architect's subtree", { timeout: 60_000 }, async () => {
+  let childId = -1;
+  // "sub--x" is held before the subtree's node, so an unscoped default would pick it.
+  const graph = graphOf([
+    agent("sub--x", "SUBMIT", ["missing.txt"]),
+    subgraphNode("sub", childGraph([agent("bad", "SUBMIT", ["also-missing.txt"])]), ["bad"]),
+  ]);
+  const t = await setup(graph, async (f, built) => {
+    await f.open({ subgraphOfConversation: async (id) => id === childId ? { graph: graph.name, node: "sub" } : null });
+    childId = await f.engine.createArchitect({ graphName: graph.name, model: built.model, subgraph: { node: "sub", goal: "Child goal" } });
+    await writeChildArchitect(f.repo, graph.name, "sub", { conversationId: childId, goal: "Child goal", model: "faux/faux" });
+  });
+  await t.fixture.start();
+  await until("both nodes held", async () => {
+    const v = await t.fixture.view();
+    return v?.nodes["sub--x"]?.status === "held" && v?.nodes["sub--bad"]?.status === "held" ? v : undefined;
+  });
+  t.plan("notify_user", { message: "I cannot fix this", reasoning: "needs a human" });
+  await t.fixture.engine.sendMessage(childId, "tell the user");
+  const result = await t.tool(childId, "notify_user");
+  expect(result.status).toBe("done");
+  const notice = (await t.fixture.view()).inbox.find((i) => i.reason === "architect-notice");
+  expect(notice?.node).toBe("sub--bad");
 });
 
 it("resolves a subgraph node whose id contains -- by exact id, not by splitting", async () => {

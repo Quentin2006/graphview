@@ -502,7 +502,7 @@ Do not write a chat reply for the user unless you need to say something that not
    * `access: "parent"` tools (pause/resume/edit) stay with the graph Architect; scoped tools may target only
    * node ids in the child's exact subtree.
    */
-  const controlTool = (name: string, description: string, parameters: any, act: (g: string, a: any) => Promise<{ title: string; details: string; reply: string } | { error: string }>, access: "parent" | "scoped" = "scoped") =>
+  const controlTool = (name: string, description: string, parameters: any, act: (g: string, a: any, scope?: ReadonlySet<string>) => Promise<{ title: string; details: string; reply: string } | { error: string }>, access: "parent" | "scoped" = "scoped") =>
     defineTool({
       name, description, parameters,
       replay: "unsafe",
@@ -515,7 +515,7 @@ Do not write a chat reply for the user unless you need to say something that not
             const target = typeof a.node === "string" ? a.node : undefined;
             if (target !== undefined && !g.scope.nodes.has(target)) return text(`error: node "${target}" is outside this subgraph's scope`, true);
           }
-          const done = await act(g.name, a);
+          const done = await act(g.name, a, g.scope?.nodes);
           if ("error" in done) return text(`error: ${done.error}`, true);
           await run.api.recordAction(g.name, { tool: name, title: done.title, reasoning: String(a.reasoning ?? "").trim(), details: done.details });
           return text(done.reply);
@@ -571,10 +571,10 @@ Do not write a chat reply for the user unless you need to say something that not
     });
   const notifyUserTool = controlTool("notify_user",
     "Tell the user something they must act on (a problem you cannot fix): adds a needs-you item to the graph's inbox and sends a desktop notification. Use it for raises you cannot resolve.",
-    obj({ message: str({ description: "What happened, what you tried, what you need." }), node: opt(str({ description: "The node it is about; default: the node in question." })), reasoning: reasoningArg }), async (g, a) => {
+    obj({ message: str({ description: "What happened, what you tried, what you need." }), node: opt(str({ description: "The node it is about; default: the node in question." })), reasoning: reasoningArg }), async (g, a, scope) => {
       const message = String(a.message ?? "").trim();
       if (!message) return { error: "message must not be empty" };
-      const r = await run.api.notifyUser(g, a.node ? String(a.node) : null, message);
+      const r = await run.api.notifyUser(g, a.node ? String(a.node) : null, message, scope);
       return r.ok ? { title: `Notified you: ${message.split(/\r?\n/)[0]!.slice(0, 100)}`, details: message, reply: `the user was notified about ${r.node}` } : { error: r.error };
     });
 

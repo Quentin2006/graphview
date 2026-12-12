@@ -989,7 +989,7 @@ const AUTONOMY_LABELS: Record<ArchitectControlTool, string> = {
 const AUTONOMY_OPTION_LABELS: Record<ArchitectAutonomy, string> = { auto: "Auto (act at once)", ask: "Ask me first", never: "Never" };
 
 /** One dial per Architect run-control tool: auto / ask / never, saved straight to the run settings. */
-function AutonomyDials({ run, onSaved }: { run: RunSettings; onSaved: OnRunSaved }) {
+export function AutonomyDials({ run, onSaved }: { run: RunSettings; onSaved: OnRunSaved }) {
   const [saving, setSaving] = useState<ArchitectControlTool | "">("");
   const [error, setError] = useState("");
   const dials = run.architectAutonomy ?? {};
@@ -1009,7 +1009,7 @@ function AutonomyDials({ run, onSaved }: { run: RunSettings; onSaved: OnRunSaved
       <div className="set-row" key={tool}>
         <div className="set-row-label"><label className="set-row-name" htmlFor={`autonomy-${tool}`}>{AUTONOMY_LABELS[tool]}</label></div>
         <div className="set-row-ctl">
-          <select id={`autonomy-${tool}`} value={dials[tool] ?? "auto"} disabled={saving === tool}
+          <select id={`autonomy-${tool}`} value={dials[tool] ?? "auto"} disabled={saving !== ""}
             onChange={(e) => void save(tool, e.target.value as ArchitectAutonomy)}>
             {ARCHITECT_AUTONOMY.map((v) => <option key={v} value={v}>{AUTONOMY_OPTION_LABELS[v]}</option>)}
           </select>

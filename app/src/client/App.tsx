@@ -82,6 +82,13 @@ const bootLink = ((): DeepLink | null => {
 interface Current { projectId: string; name: string | null }
 
 /** Count raised nodes even if there is no corresponding inbox item in the snapshot. */
+/** Activity-list prefix for a held inbox item; mirrors the node panel's headings. */
+export function heldPrefix(reason: string | undefined): string {
+  return reason === "graph PR merge" ? "Held merge: "
+    : reason === "architect control" ? "Architect approval: "
+    : "Held command: ";
+}
+
 function countRunAttention(run: LiveRunState | null): number {
   if (!run) return 0;
   const open = run.inbox.filter((i) => !i.resolved);
@@ -1488,7 +1495,7 @@ export function App() {
         failedRows.push(row("failed", why.slice(0, 120)));
       } else if (attention[n.id] || isHeldStatus(st)) {
         const it = inbox.find((i) => i.node === n.id && i.kind !== "failed");
-        const prefix = it && it.kind === "held" ? (it.reason === "graph PR merge" ? "Held merge: " : "Held command: ") : "";
+        const prefix = it && it.kind === "held" ? heldPrefix(it.reason) : "";
         attentionRows.push(row("attention", it ? prefix + it.text.slice(0, 120) : ST[st]?.label ?? ""));
       } else if (st === "running") runningRows.push(row("running", ""));
       else if (st === "done") doneRows.push(row("done", ""));

@@ -12,7 +12,7 @@ import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
 import {
   applyProposal, architectStatePaths, createArchitectForGraph, deleteGraphState, discardProposal, ensureSubgraphArchitect, listArchitectNames, maxAttachments, readArchitect, readChildArchitect, readProposal, readProposalChecked,
-  sendArchitectMessage, writeArchitect, writeChildArchitect, type ArchitectMeta, type Proposal,
+  readProposalHistory, sendArchitectMessage, writeArchitect, writeChildArchitect, type ArchitectMeta, type Proposal,
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
 import { isPreviewAsset, previewHeaders, readPreviewFile } from "./preview.ts";
@@ -1125,6 +1125,15 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         await writeChildArchitect(projectDir, name, node, { ...meta, model });
         return c.json({ ok: true, model });
       });
+    });
+
+    // Every proposal the Architect stored for this graph, newest first (pending one included).
+    api.get("/graphs/:name/proposal/history", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!(await readArchitect(projectDir, name).catch(() => null))) return c.json({ errors: ["no such graph"] }, 404);
+      const history = await readProposalHistory(projectDir, name);
+      return c.json({ history: history.reverse() });
     });
 
     api.post("/graphs/:name/proposal/approve", async (c) => {

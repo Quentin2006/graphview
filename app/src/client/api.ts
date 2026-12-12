@@ -229,6 +229,9 @@ function makeProjectApi(projectId: string) {
       return `${graphPath(graphName)}/files/${rel}${nodeId ? `?node=${encodeURIComponent(nodeId)}` : ""}`;
     },
     architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
+    /** Past proposals for this graph, newest first (the pending one included when present). */
+    proposalHistory: (name: string) =>
+      fetch(`${graphPath(name)}/proposal/history`).then((r) => json<{ history: Proposal[] }>(r)).then((b) => b.history),
     approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
     discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
     run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),

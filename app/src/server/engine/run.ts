@@ -42,6 +42,8 @@ import { formatModel, parseModel, type ModelRef } from "./settings.ts";
 import { readJson, canonical } from "../fsutil.ts";
 import { redactSecrets } from "../export.ts";
 import type { SkillStore } from "../skills.ts";
+import type { KnowledgeStore } from "../knowledge.ts";
+import { knowledgeSection } from "../../shared/knowledge.ts";
 import {
   laneDir, laneExists, legacyNestedGroups, legacyRequireGit, mapLegacyWorkspaces, mapWorkspaces, prepareLegacyForkGroups,
   removeGraphLanes, removeLegacyWorktrees, setupGraph,
@@ -1600,13 +1602,16 @@ function safeFile(root: string, rel: string): boolean {
   } catch { return false; }
 }
 
+/** Entries that are never node outputs: VCS data, Graphview state and dependencies. */
+export const EXCLUDED_OUTPUT_NAMES: ReadonlySet<string> = new Set([".git", ".graph", "node_modules"]);
+
 /** Walk the project without following symlinks; only ordinary files are candidates for glob outputs. */
 async function projectFiles(root: string, limit = runSettings().walkMaxFiles): Promise<string[]> {
   const out: string[] = [];
   const walk = async (dir: string): Promise<void> => {
     for (const e of await readdir(dir, { withFileTypes: true })) {
       if (out.length >= limit) return;
-      if (e.isSymbolicLink() || [".git", ".graph", "node_modules"].includes(e.name)) continue;
+      if (e.isSymbolicLink() || EXCLUDED_OUTPUT_NAMES.has(e.name)) continue;
       const full = join(dir, e.name);
       if (e.isDirectory()) await walk(full);
       else if (e.isFile()) out.push(normalizePath(full.slice(resolve(root).length + 1)));
@@ -1665,6 +1670,8 @@ export interface RunEngineOptions {
   worktreeRoot: string;
   /** Optional skill store; without one the engine behaves exactly as before. */
   skills?: Pick<SkillStore, "defaults" | "resolveWithUnknown" | "list" | "get">;
+  /** Optional project knowledge store; its approved entries are appended to every node's instructions. */
+  knowledge?: Pick<KnowledgeStore, "list">;
   /** Engine data dir (lanes and image cache); defaults to projectDataDir(projectDir). */
   dataDir?: string;
   /** Injected Podman CLI runner: tests never need Podman. */
@@ -4039,8 +4046,11 @@ export function createRunEngine(opts: RunEngineOptions): {
    */
   /** Skills are resolved once, when a node conversation is created, so a restart does not change its prompt. */
   async function withSkills(node: GraphNode, instructions: string): Promise<string> {
+    // Approved project knowledge reaches every node kind, condition and milestone included.
+    const knowledge = opts.knowledge ? knowledgeSection(await opts.knowledge.list().catch(() => [])) : "";
+    const withKnowledge = (s: string) => knowledge ? `${s}\n\n${knowledge}` : s;
     const store = opts.skills;
-    if (!store || nodeKind(node) === "milestone" || nodeKind(node) === "condition") return instructions;
+    if (!store || nodeKind(node) === "milestone" || nodeKind(node) === "condition") return withKnowledge(instructions);
     const defaults = await store.defaults(projectDir);
     const { skills, unknown } = node.skills?.length
       ? await store.resolveWithUnknown(node.skills, projectDir)
@@ -4050,7 +4060,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const all = [...defaults, ...skills].filter((s) => !s.architect && !seen.has(s.name) && !!seen.add(s.name));
     const blocked = skills.filter((s) => s.architect).map((s) => s.name);
     const section = nodeSkillsSection(all, unknown, blocked);
-    return `${instructions}\n\n${section}\n- Use the load_skill tool to list skills or read one in full.`;
+    return withKnowledge(`${instructions}\n\n${section}\n- Use the load_skill tool to list skills or read one in full.`);
   }
 
   // ---- incremental re-run fingerprints (recording only in this PR; see fingerprint.ts) -------------------

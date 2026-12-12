@@ -15,6 +15,7 @@ const load = (p: string) =>
   JSON.parse(readFileSync(new URL(`../../../docs/schemas/${p}`, import.meta.url), "utf8")) as Schema & Record<string, any>;
 const graphSchema = load("graph.schema.json");
 const hooksSchema = load("hooks.schema.json");
+const lanesSchema = load("lanes.schema.json");
 const src = (p: string) => readFileSync(new URL(p, import.meta.url), "utf8");
 
 function resolveRef(root: any, ref: string): Schema {
@@ -228,5 +229,11 @@ describe("JSON schemas vs code", () => {
     expect(schemaErrs(hooksSchema, ok)).toEqual([]);
     const bad = { events: { node_failed: [{ timeoutMs: 10 }] } };
     expect(schemaErrs(hooksSchema, bad).length).toBeGreaterThan(0);
+  });
+
+  it("accepts a valid lanes.json sample and rejects a non-string seed path", () => {
+    const ok = { $schema: "../docs/schemas/lanes.schema.json", setup: "npm ci", teardown: "docker compose down", seed: [".env.local"], timeoutMs: 1000 };
+    expect(schemaErrs(lanesSchema, ok)).toEqual([]);
+    expect(schemaErrs(lanesSchema, { seed: [1] }).length).toBeGreaterThan(0);
   });
 });

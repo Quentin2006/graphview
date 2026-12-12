@@ -347,3 +347,33 @@ Every payload is a JSON object carrying an `event` field plus:
 - Notification hook stdout/stderr (last ~2k chars) is recorded as a `hook` entry in the run's action log when a
   handler produced output or failed; failures also warn on the server console. A `tool_pre` denial reason reaches the
   model directly as the blocked tool result.
+
+## 8.1 Lane setup, teardown and seeding (`.graph/lanes.json`)
+
+Every node runs in a lane clone, so a project can prepare each clone before its first node and clean it up before it is
+deleted. Declare it in `.graph/lanes.json` (optional; the same trust class as `hooks.json`):
+
+```jsonc
+{
+  "$schema": "../docs/schemas/lanes.schema.json",
+  "setup": "npm install && cp .env.example .env.local",
+  "teardown": "docker compose down",
+  "seed": [".env.local", ".env", "config/local.json"],
+  "timeoutMs": 120000
+}
+```
+
+- `setup` runs **once per lane clone**, after seeding and before the lane's first node starts. It runs with
+  `bash -lc` on the host, in the lane clone, with the server's environment plus `GRAPHVIEW_GRAPH`, `GRAPHVIEW_LANE`,
+  `GRAPHVIEW_PROJECT_DIR` and `GRAPHVIEW_LANE_DIR`. A non-zero exit is an error: that node does not start in a
+  half-prepared lane. The once-per-clone marker lives in the lane's `.git`, so a restart does not rerun it.
+- `teardown` runs **once per lane clone** before the lane directory is deleted on Finish, Reset or Forget, with the
+  same environment. It is best-effort: a failure only warns and never blocks cleanup.
+- `seed` copies project-relative files into each new lane clone. A file is copied only when it exists in the project,
+  is **gitignored there**, and is missing in the lane; existing lane files are never overwritten. Seeded paths are
+  added to the lane's local `.git/info/exclude`, so a secret such as `.env.local` can never be committed by a lane.
+  Absolute paths, `..` escapes and paths inside `.git` are ignored.
+- `timeoutMs` applies to each command: default 120 000, capped at 600 000.
+
+A missing or malformed file means no lane setup, with one warning for a malformed file. The JSON Schema is at
+[`docs/schemas/lanes.schema.json`](schemas/lanes.schema.json).

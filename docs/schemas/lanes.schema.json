@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "lanes.schema.json",
+  "title": "Graphview .graph/lanes.json",
+  "description": "Optional per-lane setup, teardown and gitignored-file seeding. Source of truth: app/src/server/engine/lane-setup.ts. Commands are trusted project-owner code: they run with bash -lc on the host, in the lane clone, with the server's environment plus GRAPHVIEW_GRAPH, GRAPHVIEW_LANE, GRAPHVIEW_PROJECT_DIR and GRAPHVIEW_LANE_DIR. setup runs once per lane clone before its first node; teardown runs once before the lane directory is deleted. seed paths are project-relative, must be gitignored in the project, are copied only when missing in the lane, and are excluded from lane commits. The loader is lenient: a missing/malformed file means no lane setup, invalid seed paths are dropped, and timeoutMs defaults to 120000 and is capped at 600000.",
+  "type": "object",
+  "properties": {
+    "setup": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Shell command run once per lane clone after seeding, before the lane's first node starts. A non-zero exit fails that node's lane preparation."
+    },
+    "teardown": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Shell command run once per lane clone before the lane directory is deleted on Finish, Reset or Forget. Best-effort: failures only warn."
+    },
+    "seed": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Project-relative files copied from the project into each new lane clone when they exist, are gitignored in the project, and are absent in the lane. Absolute paths, '..' escapes and paths inside .git are ignored."
+    },
+    "timeoutMs": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Per-command timeout in milliseconds. Default 120000, capped at 600000."
+    }
+  }
+}

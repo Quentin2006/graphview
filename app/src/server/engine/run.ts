@@ -56,6 +56,7 @@ import {
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
+import { setupLane, teardownLane } from "./lane-setup.ts";
 import {
   createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
 } from "./github.ts";
@@ -2858,6 +2859,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     const branch = rec.branch ?? previousOwner?.branch ?? (graph.edges.some((e) => e.fork && e.to === nodeId) ? `gv/${name}/f/${nodeId}` : `gv/${name}/l/${lane}`);
     const attached = await attachLaneClone({ hostRepo: projectDir, laneDir: dir, branch, from: base, runner: gitRunner, reattach: Boolean(rec.branch || previousOwner?.branch) });
     if (!attached.ok) return attached;
+    const preparedLane = await setupLane({ projectDir, laneDir: dir, graph: name, lane });
+    if (!preparedLane.ok) return preparedLane;
 
     const prior = doc.lanes[lane];
     try {
@@ -5908,8 +5911,13 @@ Do the work now.`;
   }
 
   /** Irreversible run cleanup. Idempotent: a restart re-runs it from the durable intent. */
-  async function cleanupRun(name: string, kind: CleanupIntent["kind"], doc: Pick<RunDocState, "forks"> | undefined) {
+  async function cleanupRun(name: string, kind: CleanupIntent["kind"], doc: Pick<RunDocState, "forks" | "lanes"> | undefined) {
     await removeGraphContainers(name);
+    for (const lane of Object.values(doc?.lanes ?? {})) {
+      await teardownLane({ projectDir, laneDir: lane.dir, graph: name, lane: lane.id }).catch((e) => {
+        console.warn(`[graphview] graph "${name}": teardown for lane "${lane.id}" failed: ${(e as Error).message}`);
+      });
+    }
     if (kind === "forget") {
       if (legacyHostTests()) await removeLegacyWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
       else await removeGraphLanes(dataDir, projectDir, name);

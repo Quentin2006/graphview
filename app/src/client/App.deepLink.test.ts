@@ -121,4 +121,26 @@ describe("App deep-link history", () => {
     expect(push).toHaveBeenCalledTimes(1);
     expect(window.location.pathname).toBe("/p/p1/g/beta/n/b1");
   });
+
+  it("restores the saved graph when the launch URL names only a project", async () => {
+    // The app itself rewrites the URL to /p/<project> when no graph is open, so
+    // reloading that URL must not discard the graph saved in localStorage.
+    localStorage.setItem("graphview:current", JSON.stringify({ projectId: "p1", name: "beta" }));
+    window.history.replaceState(null, "", "/p/p1");
+    vi.resetModules();
+    const fresh = await import("./App.tsx");
+    const { act: freshAct } = await import("react");
+    const { createRoot: freshCreateRoot } = await import("react-dom/client");
+    root = freshCreateRoot(container!);
+    await freshAct(async () => { root!.render(createElement(fresh.App)); });
+    await freshAct(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const nodeIds = [...container!.querySelectorAll<HTMLElement>(".react-flow__node")].map((el) => el.dataset.id);
+    expect(nodeIds).toContain("b1"); // beta's node, not the auto-opened first graph (alpha)
+    expect(window.location.pathname).toBe("/p/p1/g/beta");
+    expect(JSON.parse(localStorage.getItem("graphview:current")!)).toEqual({ projectId: "p1", name: "beta" });
+
+    await freshAct(async () => { root?.unmount(); });
+    root = null;
+  });
 });

@@ -511,17 +511,27 @@ export async function readFileTool(projectDir: string, p: string, offset?: numbe
   }
 }
 
-function git(cwd: string, args: string[]): Promise<string | null> {
+function git(cwd: string, args: string[], timeoutMs = 15_000): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile("git", args, { cwd, maxBuffer: 16 * 1024 * 1024, timeout: 15_000 }, (err, stdout) => resolve(err ? null : stdout));
+    execFile("git", args, { cwd, maxBuffer: 16 * 1024 * 1024, timeout: Math.max(1, timeoutMs) }, (err, stdout) => resolve(err ? null : stdout));
   });
 }
 
-/** Project files (relative, forward slashes), gitignore-aware: `git ls-files` in a repo, else a bounded walk. */
-export async function listProjectFiles(projectDir: string, walkMax: number = runSettings().walkMaxFiles): Promise<{ files: string[]; truncated: boolean }> {
+/**
+ * Project files (relative, forward slashes), gitignore-aware: `git ls-files` in a repo, else a bounded walk.
+ * `opts.timeoutMs` bounds the whole listing (git and walk included): on expiry it returns what it has with
+ * `truncated: true`.
+ */
+export async function listProjectFiles(
+  projectDir: string,
+  walkMax: number = runSettings().walkMaxFiles,
+  opts: { timeoutMs?: number } = {},
+): Promise<{ files: string[]; truncated: boolean }> {
   const MAX_WALK = walkMax;
+  const deadline = opts.timeoutMs === undefined ? undefined : Date.now() + opts.timeoutMs;
+  const expired = () => deadline !== undefined && Date.now() >= deadline;
   const root = await realpath(projectDir);
-  const out = await git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+  const out = expired() ? null : await git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], opts.timeoutMs ?? 15_000);
   let files: string[];
   let truncated = false;
   if (out !== null) {
@@ -530,7 +540,7 @@ export async function listProjectFiles(projectDir: string, walkMax: number = run
   } else {
     files = [];
     const walk = async (dir: string): Promise<void> => {
-      if (files.length >= MAX_WALK) { truncated = true; return; }
+      if (expired() || files.length >= MAX_WALK) { truncated = true; return; }
       // Pinned open per directory: a subdir swapped for an outside symlink is never walked into.
       let fh;
       try { ({ fh } = await openConfinedFile([root], dir ? dir.split("/") : [])); } catch { return; }
@@ -540,6 +550,7 @@ export async function listProjectFiles(projectDir: string, walkMax: number = run
       finally { await fh.close().catch(() => {}); }
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const e of entries) {
+        if (expired()) { truncated = true; return; }
         const rel = dir ? `${dir}/${e.name}` : e.name;
         if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) await walk(rel); }
         else if (e.isFile()) { if (files.length < MAX_WALK) files.push(rel); else truncated = true; }

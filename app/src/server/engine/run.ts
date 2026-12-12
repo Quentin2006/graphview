@@ -4277,8 +4277,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       const workspaceDir = rec.workspaceDir && rec.workspaceDir !== projectDir ? rec.workspaceDir : undefined;
       let instructions = await withSkills(node, opts.instructions ?? nodePrompt(node, workspaceDir, refsDir(name)));
       // The repo map is opt-in per graph (graph.repoMap) and only for kinds that work on the code.
+      // Index the node's own workspace (lane clone/mount), not the project root: that is its cwd.
       if (nodeRepoMap(graph, node)) {
-        instructions += `\n\n${repoMapSection(await buildRepoMap(projectDir))}`;
+        instructions += `\n\n${repoMapSection(await buildRepoMap(rec.workspaceDir ?? projectDir))}`;
       }
       const conv = await harness.createConversation({
         ownership: { kind: "ownerless" },

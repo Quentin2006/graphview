@@ -1,8 +1,8 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { buildRepoMap, nodeRepoMap, repoMapSection } from "./repomap.ts";
 import { architectPrompt } from "./prompt.ts";
 
@@ -46,11 +46,34 @@ describe("repo map", () => {
     expect(map).not.toContain("ignored.log");
     expect(map).not.toContain("escape.ts");
     expect(map).not.toContain("root:");
+    // Skipped candidates (escaping symlink, binary, ignored dirs) are not budget truncation.
+    expect(map).not.toContain("truncated to budget");
   });
 
-  it("respects the character budget", async () => {
-    const map = await buildRepoMap(repo, { budget: 120 });
-    expect(map.length).toBeLessThanOrEqual(120);
+  it("respects the character budget cap and floor", async () => {
+    const big = mkdtempSync(join(tmpdir(), "graphview-repomap-budget-"));
+    const g = (...args: string[]) => execFileSync("git", args, { cwd: big, encoding: "utf8" });
+    g("init", "-q");
+    g("config", "user.email", "test@example.com");
+    g("config", "user.name", "Test");
+    const stamp = new Date(2020, 0, 1);
+    for (let i = 0; i < 40; i++) {
+      const p = join(big, "src", `f${String(i).padStart(2, "0")}.ts`);
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, `export function symbol_${i}_a() {}\nexport function symbol_${i}_b() {}\n`);
+      // Equal mtimes: ordering falls back to path, so the early files are the ones that fit.
+      utimesSync(p, stamp, stamp);
+    }
+    g("add", "-A");
+    g("commit", "-qm", "big");
+
+    const capped = await buildRepoMap(big, { budget: 200 });
+    expect(capped.length).toBeLessThanOrEqual(200);
+    expect(capped).toContain("src/f00.ts");
+    expect(capped).not.toContain("src/f39.ts");
+
+    // The effective budget is floored at 200: a smaller request behaves like 200.
+    expect(await buildRepoMap(big, { budget: 50 })).toBe(await buildRepoMap(big, { budget: 200 }));
   });
 
   it("caches by HEAD sha", async () => {

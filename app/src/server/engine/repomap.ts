@@ -1,12 +1,14 @@
 // A compact, token-budgeted repo map for the Architect and (opt-in) node prompts.
-// Files come from git's own list (so .gitignore is honored), every path is realpath-checked
-// against the project root (symlinks never escape), and the whole build is bounded in time,
+// Files come from git's own list (so .gitignore is honored), every read goes through the
+// pinned, confined open (symlinks never escape), and the whole build is bounded in time,
 // files read and output size. The result is cached by HEAD sha: the map only changes when
 // the commit does.
 import { execFile } from "node:child_process";
-import { open, realpath, stat } from "node:fs/promises";
-import { basename, extname, join, relative, sep } from "node:path";
+import { realpath } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
+import { basename, extname } from "node:path";
 import { listProjectFiles } from "./confined.ts";
+import { openConfinedFile } from "./confined-open.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 
 /** Default output budget in characters (about 1.5k tokens at 4 chars/token). */
@@ -15,6 +17,9 @@ const MAX_FILES_READ = 400;
 const MAX_FILE_BYTES = 64 * 1024;
 const MAX_SYMBOLS_PER_FILE = 12;
 const TIME_BUDGET_MS = 1_500;
+// Bound on paths pulled from git (and the fallback walk) before filtering: keeps sorting and the
+// per-file loop finite even in a huge tree.
+const MAX_CANDIDATE_PATHS = 5_000;
 const MAX_CACHE_ENTRIES = 64;
 
 // Never indexed, even when tracked: runtime state, dependencies and build output.
@@ -49,11 +54,9 @@ const PY_IMPORT_RE = /^(?:from|import)\s+([\w.]+)/gm;
 // The map only changes when HEAD does, so one entry per (root, sha, budget) is enough.
 const cache = new Map<string, { key: string; map: string }>();
 
-const inside = (root: string, p: string) => p === root || p.startsWith(root + sep);
-
-function git(cwd: string, args: string[]): Promise<string | null> {
+function git(cwd: string, args: string[], timeoutMs: number): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile("git", args, { cwd, maxBuffer: 1024 * 1024, timeout: 5_000 }, (err, stdout) => resolve(err ? null : stdout));
+    execFile("git", args, { cwd, maxBuffer: 1024 * 1024, timeout: Math.max(1, timeoutMs) }, (err, stdout) => resolve(err ? null : stdout));
   });
 }
 
@@ -66,10 +69,8 @@ function indexable(rel: string): boolean {
   return !BINARY_EXT.has(extname(name).toLowerCase());
 }
 
-/** A text read capped at MAX_FILE_BYTES; null for a binary (NUL byte) or unreadable file. */
-async function readText(abs: string): Promise<string | null> {
-  let fh;
-  try { fh = await open(abs, "r"); } catch { return null; }
+/** A text read from an already-open handle, capped at MAX_FILE_BYTES; null for a binary (NUL byte) or unreadable file. */
+async function readText(fh: FileHandle): Promise<string | null> {
   try {
     const buf = Buffer.alloc(MAX_FILE_BYTES);
     const { bytesRead } = await fh.read(buf, 0, MAX_FILE_BYTES, 0);
@@ -78,8 +79,6 @@ async function readText(abs: string): Promise<string | null> {
     return slice.toString("utf8");
   } catch {
     return null;
-  } finally {
-    await fh.close();
   }
 }
 
@@ -120,35 +119,51 @@ function importedStems(text: string): string[] {
  */
 export async function buildRepoMap(projectDir: string, opts: { budget?: number } = {}): Promise<string> {
   try {
+    // One deadline covers rev-parse, the file listing, sorting and the read loop.
+    const deadline = Date.now() + TIME_BUDGET_MS;
+    const remaining = () => deadline - Date.now();
     const root = await realpath(projectDir);
     const budget = Math.max(200, Math.floor(opts.budget ?? DEFAULT_REPO_MAP_CHARS));
-    const sha = ((await git(root, ["rev-parse", "HEAD"])) ?? "").trim();
+    const sha = remaining() > 0 ? ((await git(root, ["rev-parse", "HEAD"], remaining())) ?? "").trim() : "";
     const key = `${sha}:${budget}`;
     const cached = sha ? cache.get(root) : undefined;
     if (cached?.key === key) return cached.map;
 
-    const started = Date.now();
-    const { files } = await listProjectFiles(root);
+    let timedOut = remaining() <= 0;
+    let capped = false;
+    let files: string[] = [];
+    if (!timedOut) {
+      const listing = await listProjectFiles(root, MAX_CANDIDATE_PATHS, { timeoutMs: remaining() });
+      files = listing.files;
+      capped = listing.truncated;
+    }
+    timedOut = timedOut || remaining() <= 0;
     const candidates = files
       .filter(indexable)
       .sort((a, b) => Number(CODE_EXT.has(extname(b).toLowerCase())) - Number(CODE_EXT.has(extname(a).toLowerCase())) || a.localeCompare(b));
 
     const entries: Array<{ path: string; symbols: string[]; refs: number; mtime: number; code: boolean }> = [];
     const referenced = new Map<string, number>();
-    for (const rel of candidates) {
-      if (entries.length >= MAX_FILES_READ || Date.now() - started > TIME_BUDGET_MS) break;
-      // Never follow a symlink out of the project.
-      let abs: string;
-      try { abs = await realpath(join(root, rel)); } catch { continue; }
-      if (!inside(root, abs)) continue;
-      let st;
-      try { st = await stat(abs); } catch { continue; }
-      if (!st.isFile()) continue;
-      const text = await readText(abs);
-      if (text === null) continue;
-      for (const stem of importedStems(text)) referenced.set(stem, (referenced.get(stem) ?? 0) + 1);
-      entries.push({ path: relative(root, abs).split(sep).join("/"), symbols: symbolsOf(text), refs: 0, mtime: st.mtimeMs, code: CODE_EXT.has(extname(abs).toLowerCase()) });
+    if (!timedOut) {
+      for (const rel of candidates) {
+        if (entries.length >= MAX_FILES_READ) { capped = true; break; }
+        if (remaining() <= 0) { timedOut = true; break; }
+        // Pinned, confined open: a symlink swapped in after any check cannot redirect the read outside the project.
+        let fh: FileHandle;
+        try { fh = (await openConfinedFile([root], rel.split("/"))).fh; } catch { continue; }
+        try {
+          const st = await fh.stat();
+          if (!st.isFile()) continue;
+          const text = await readText(fh);
+          if (text === null) continue;
+          for (const stem of importedStems(text)) referenced.set(stem, (referenced.get(stem) ?? 0) + 1);
+          entries.push({ path: rel, symbols: symbolsOf(text), refs: 0, mtime: st.mtimeMs, code: CODE_EXT.has(extname(rel).toLowerCase()) });
+        } finally {
+          await fh.close().catch(() => {});
+        }
+      }
     }
+    timedOut = timedOut || remaining() <= 0;
     for (const e of entries) e.refs = referenced.get(basename(e.path).replace(/\.[^.]+$/, "")) ?? 0;
 
     const times = entries.map((e) => e.mtime);
@@ -167,10 +182,14 @@ export async function buildRepoMap(projectDir: string, opts: { budget?: number }
       lines.push(line);
       length += line.length + 1;
     }
-    const truncated = lines.length < candidates.length;
-    const header = `${head} · ${lines.length} of ${entries.length} indexed files${truncated ? " (truncated to budget)" : ""}`;
+    // Budget truncation only when entries that could have been emitted were cut; a skipped
+    // symlink/binary/file cap is not the budget.
+    const budgetCut = lines.length < entries.length;
+    const notes = [budgetCut ? "truncated to budget" : "", timedOut ? "partial: time budget reached" : capped ? "scan capped" : ""].filter(Boolean);
+    const header = `${head} · ${lines.length} of ${entries.length} indexed files${notes.length ? ` (${notes.join("; ")})` : ""}`;
     const map = [header, ...lines].join("\n");
-    if (sha) {
+    // A time-capped map is not stable for this HEAD, so it is never cached.
+    if (sha && !timedOut) {
       if (cache.size >= MAX_CACHE_ENTRIES) cache.clear();
       cache.set(root, { key, map });
     }

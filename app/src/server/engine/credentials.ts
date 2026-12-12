@@ -119,3 +119,44 @@ export async function writeNotifyWebhookUrl(store: Pick<CredentialStore, "modify
 	if (url === null) await store.delete(NOTIFY_WEBHOOK_URL_KEY);
 	else await store.modify(NOTIFY_WEBHOOK_URL_KEY, async () => ({ type: "api_key", key: url }));
 }
+
+/** MCP bearer token, stored as an API-key credential and never returned through settings. */
+export const MCP_SERVER_TOKEN_KEY = "mcpServerToken";
+export const mcpCredentialKey = (serverId: string): string => `mcp:${serverId}`;
+
+/**
+ * Per-server secrets: env values for stdio, header values for HTTP. Stored as env in one API-key
+ * credential under `mcp:<id>` (headers as `header:<name>` env keys), so both use the one credential shape.
+ */
+export interface McpServerSecrets { env?: Record<string, string>; headers?: Record<string, string> }
+const HEADER_PREFIX = "header:";
+
+export async function readMcpServerSecrets(store: Pick<CredentialStore, "read">, serverId: string): Promise<McpServerSecrets | undefined> {
+	const cred = await store.read(mcpCredentialKey(serverId)).catch(() => undefined);
+	if (cred?.type !== "api_key" || !cred.env) return undefined;
+	const env: Record<string, string> = {};
+	const headers: Record<string, string> = {};
+	for (const [name, value] of Object.entries(cred.env)) {
+		if (name.startsWith(HEADER_PREFIX)) headers[name.slice(HEADER_PREFIX.length)] = value;
+		else env[name] = value;
+	}
+	return { ...(Object.keys(env).length ? { env } : {}), ...(Object.keys(headers).length ? { headers } : {}) };
+}
+
+/** Replace (`secrets`) or clear (`null`) a server's secrets. */
+export async function writeMcpServerSecrets(store: Pick<CredentialStore, "modify" | "delete">, serverId: string, secrets: McpServerSecrets | null): Promise<void> {
+	if (secrets === null) { await store.delete(mcpCredentialKey(serverId)); return; }
+	const env: Record<string, string> = { ...secrets.env };
+	for (const [name, value] of Object.entries(secrets.headers ?? {})) env[`${HEADER_PREFIX}${name}`] = value;
+	await store.modify(mcpCredentialKey(serverId), async () => ({ type: "api_key", env }));
+}
+
+export async function readMcpServerToken(store: Pick<CredentialStore, "read">): Promise<string | undefined> {
+	const cred = await store.read(MCP_SERVER_TOKEN_KEY).catch(() => undefined);
+	return cred?.type === "api_key" && cred.key ? cred.key : undefined;
+}
+
+export async function writeMcpServerToken(store: Pick<CredentialStore, "modify" | "delete">, token: string | null): Promise<void> {
+	if (token === null) await store.delete(MCP_SERVER_TOKEN_KEY);
+	else await store.modify(MCP_SERVER_TOKEN_KEY, async () => ({ type: "api_key", key: token }));
+}

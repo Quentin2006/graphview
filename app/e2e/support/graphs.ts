@@ -45,7 +45,7 @@ export const qaRetry = graph("qa-retry", "Retry a benign output check", [
 export const qaLoop = graph("qa-loop", "Repeat a build until the condition passes", [
   write("plan", "plan.md", "# Plan\nA small benign plan.\n"),
   write("build", "build.md", "# Build\nA deterministic build note.\n", ["plan.md"]),
-  condition("gate", [{ name: "pass", description: "build is acceptable" }, { name: "again", description: "repeat the build" }], "pass"),
+  { ...condition("gate", [{ name: "pass", description: "build is acceptable" }, { name: "again", description: "repeat the build" }], "pass"), prompt: "DIRECTIVE: ROUTE again|Repeat the build once; ROUTE pass|Build is acceptable" },
   write("finish", "finish.md", "# Finish\nCompleted.\n", ["build.md"]), milestone("review"),
 ], [edge("plan", "build", "plan.md"), edge("build", "gate", "build.md"), route("gate", "finish", "pass", "pass"), route("gate", "build", "again", "again"), edge("finish", "review", "finish.md")]);
 

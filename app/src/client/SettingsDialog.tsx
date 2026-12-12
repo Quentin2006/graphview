@@ -21,7 +21,7 @@ import { THEME_PREFS, useTheme, type ThemePref } from "./theme.ts";
 import type { Skill, SkillInput, SkillScope } from "../shared/skills.ts";
 import { SKILL_NAME_RE } from "../shared/skills.ts";
 import { globalSkills, projectSkills, skillsErrText, type ProjectSkillsApi } from "./skillsApi.ts";
-import { getNotifyPrefs, setNotifyPrefs, type NotifyPrefs, type QuietHours } from "./notifications.ts";
+import { getNotifyPrefs, mergeQuietHours, setNotifyPrefs, type NotifyPrefs, type QuietHours } from "./notifications.ts";
 import "./settings.css";
 
 type Tab = "models" | "run" | "containers" | "skills" | "automations" | "appearance";
@@ -347,7 +347,7 @@ function AppearanceTab({ onViewPrefChange }: {
 function NotificationsPrefs() {
   const [prefs, setPrefs] = useState(() => getNotifyPrefs());
   const save = (patch: Partial<NotifyPrefs>) => setPrefs(setNotifyPrefs(patch));
-  const saveQuiet = (patch: Partial<QuietHours>) => save({ quietHours: { ...prefs.quietHours, ...patch } });
+  const saveQuiet = (patch: Partial<QuietHours>) => save({ quietHours: mergeQuietHours(prefs.quietHours, patch) });
   const minutes = (v: string, fallback: number) => {
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;

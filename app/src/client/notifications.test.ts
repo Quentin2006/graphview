@@ -9,6 +9,9 @@ import {
   heldCount,
   heldUntil,
   inQuietHours,
+  mergeQuietHours,
+  pendingKey,
+  reconcilePending,
   disableNotifications,
   enableNotifications,
   type NotificationEvent,
@@ -284,6 +287,16 @@ describe("quiet hours", () => {
     expect(summarizeHeld([])).toBeNull();
     expect(summarizeHeld([{ id: "x", kind: "failed", key: "p/a", title: "t", body: "b" }])).toMatchObject({ kind: "digest", key: "p/a", title: "1 update while you were away" });
   });
+
+  it("treats a cleared time input as quiet hours off, keeping a valid window", () => {
+    const q = { enabled: true, start: "22:00", end: "08:00" };
+    expect(mergeQuietHours(q, { start: "" })).toEqual({ enabled: false, start: "22:00", end: "08:00" });
+    expect(mergeQuietHours(q, { end: "" })).toEqual({ enabled: false, start: "22:00", end: "08:00" });
+    // Re-enabling after a clear uses the kept valid window instead of an invalid clock.
+    expect(mergeQuietHours(mergeQuietHours(q, { start: "" }), { enabled: true })).toEqual({ enabled: true, start: "22:00", end: "08:00" });
+    // A normal edit leaves the window alone.
+    expect(mergeQuietHours(q, { start: "23:30" })).toEqual({ enabled: true, start: "23:30", end: "08:00" });
+  });
 });
 
 describe("escalation ladder", () => {
@@ -302,6 +315,16 @@ describe("escalation ladder", () => {
     expect(e.title).toBe("Still waiting (20 min): a needs you");
     expect(e.body).toBe("No answer yet · b");
     expect(e.id).toBe("i1");
+  });
+
+  it("keys pending items by graph, so one graph's item cannot shadow another's", () => {
+    const item = (id: string) => ({ id, node: "build", text: "stuck" });
+    const pending = new Map<string, { at: number; level: number; ev: NotificationEvent }>();
+    reconcilePending(pending, [snap("p/a", { userItems: [item("raise-build.1.needs-input")] }), snap("p/b", { userItems: [item("raise-build.1.needs-input")] })], 0);
+    expect([...pending.keys()].sort()).toEqual([pendingKey("p/a", "raise-build.1.needs-input"), pendingKey("p/b", "raise-build.1.needs-input")].sort());
+    // p/a resolves: only its entry goes, p/b keeps its own.
+    reconcilePending(pending, [snap("p/b", { userItems: [item("raise-build.1.needs-input")] })], 1000);
+    expect([...pending.keys()]).toEqual([pendingKey("p/b", "raise-build.1.needs-input")]);
   });
 });
 

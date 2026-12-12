@@ -225,6 +225,21 @@ export function getNotifyPrefs(): NotifyPrefs {
   }
 }
 
+/**
+ * Merge a quiet-hours edit. A cleared time input ("") means the window is off: keep the stored
+ * window valid (and disable it) instead of leaving an invalid clock that silently disables
+ * quiet hours until the next reload.
+ */
+export function mergeQuietHours(q: QuietHours, patch: Partial<QuietHours>): QuietHours {
+  const next = { ...q, ...patch };
+  if (next.start !== "" && next.end !== "") return next;
+  return {
+    enabled: false,
+    start: parseClock(next.start) === null ? DEFAULT_PREFS.quietHours.start : next.start,
+    end: parseClock(next.end) === null ? DEFAULT_PREFS.quietHours.end : next.end,
+  };
+}
+
 /** Merge a patch into the stored prefs; returns the resulting prefs. A `quietHours` patch replaces the whole window. */
 export function setNotifyPrefs(patch: Partial<NotifyPrefs>): NotifyPrefs {
   const next = { ...getNotifyPrefs(), ...patch };
@@ -323,6 +338,24 @@ export interface PendingNotify {
   /** Announcements so far (0 = the original one). */
   level: number;
   ev: NotificationEvent;
+}
+
+/** Inbox ids are only unique inside one graph, so pending items are keyed by graph too. */
+export function pendingKey(graphKey: string, itemId: string): string {
+  return `${graphKey}\u0000${itemId}`;
+}
+
+/** Keep pending escalation entries in step with the open needs-you items. */
+export function reconcilePending(pending: Map<string, PendingNotify>, snapshots: GraphSnapshot[], now: number): void {
+  const open = new Set<string>();
+  for (const g of snapshots) for (const item of g.userItems ?? []) open.add(pendingKey(g.key, item.id));
+  for (const id of [...pending.keys()]) if (!open.has(id)) pending.delete(id);
+  for (const g of snapshots) {
+    for (const item of g.userItems ?? []) {
+      const id = pendingKey(g.key, item.id);
+      if (!pending.has(id)) pending.set(id, { at: now, level: 0, ev: needsYouEvent(g, [], [item]) });
+    }
+  }
 }
 
 /**
@@ -467,9 +500,7 @@ export function useNotifier(snapshots: GraphSnapshot[], onOpen: (key: string) =>
       showNotification(ev, (k) => open.current(k), { now, snoozeUntil });
     }
     // Track what still waits for the user: escalation entries and the waiting budget.
-    const openIds = new Set<string>();
     for (const g of snapshots) {
-      for (const item of g.userItems ?? []) openIds.add(item.id);
       if (g.needYou > 0) {
         if (!waitingSince.current.has(g.key)) waitingSince.current.set(g.key, now);
       } else {
@@ -477,12 +508,7 @@ export function useNotifier(snapshots: GraphSnapshot[], onOpen: (key: string) =>
         budgetFired.current.delete(g.key);
       }
     }
-    for (const id of [...pending.current.keys()]) if (!openIds.has(id)) pending.current.delete(id);
-    for (const g of snapshots) {
-      for (const item of g.userItems ?? []) {
-        if (!pending.current.has(item.id)) pending.current.set(item.id, { at: now, level: 0, ev: needsYouEvent(g, [], [item]) });
-      }
-    }
+    reconcilePending(pending.current, snapshots, now);
   }, [snapshots]);
 
   useEffect(() => {

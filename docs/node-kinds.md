@@ -307,6 +307,7 @@ deliberately by being run — do not run graphs from projects whose hooks you ha
     "node_start":  [{ "command": "your-script-or-command" }],
     "node_done":   [{ "command": "..." }, { "url": "http://127.0.0.1:9000/hook", "timeoutMs": 5000 }],
     "node_failed": [{ "command": "..." }],
+    "run_started": [{ "url": "https://hooks.example.invalid/run", "headers": { "authorization": { "secret": "ops-hook-token" }, "x-source": "graphview" } }],
     "tool_pre":    [{ "command": "...", "timeoutMs": 500 }]
   }
 }
@@ -315,7 +316,9 @@ deliberately by being run — do not run graphs from projects whose hooks you ha
 The matching JSON Schema (draft 2020-12, mirroring `parseConfig` in `app/src/server/engine/hooks.ts`) is at [`docs/schemas/hooks.schema.json`](schemas/hooks.schema.json); the `$schema` line above gives editor autocomplete and is ignored by the loader.
 
 A handler is `{ "command": string }` (shell; wins if both keys are present) or `{ "url": string }` (HTTP POST,
-`content-type: application/json`). `timeoutMs` defaults to 10 000 and is capped at 60 000. Handlers for one event run
+`content-type: application/json`). HTTP handlers may set `headers`; each value is a literal string or an object of the
+form `{ "secret": "credential-id" }`, resolved from Graphview's stored API-key credentials for every send. Secret
+values are redacted from captured hook output. `timeoutMs` defaults to 10 000 and is capped at 60 000. Handlers for one event run
 **sequentially in file order**. The config is re-stat'ed on every fire and re-parsed when its mtime/size changes (no
 watcher; edits take effect on the next event). A missing file means no hooks; a malformed file is ignored with one
 warning per file version.
@@ -329,6 +332,11 @@ Every payload is a JSON object carrying an `event` field plus:
 | `node_start` | A node's conversation is submitted for the first time at a given seq — once per seq, including after a crash-heal restart (the single `startConversation` seam all kinds pass through; **milestones excluded in v1**) | `graph`, `node`, `kind`, `status` (`"running"`), `attempt` |
 | `node_done` | A node is committed `done` (submit accepted, clean join, route finalised, milestone completed) | above with `status: "done"`, plus `files` (recorded outputs) |
 | `node_failed` | A node is committed terminally `failed` (the `failNode` path only — not retryable attempt failures, check re-prompts, or `needs-user` at max attempts) | above with `status: "failed"`, plus `failure` (the failure text) |
+| `node_needs_input` | A node raises a question or is held for user input | `graph`, `node`, `kind`, `status`, `attempt` |
+| `run_started` | The graph run is first scheduled | `graph`, `status`, `runId`, `startedAt` |
+| `run_resumed` | A previously started graph run is scheduled again | same fields as `run_started` |
+| `run_paused` | The run pause has committed and running work has been stopped | `graph`, `status`, `runId`, `startedAt` |
+| `run_finished` | Finish cleanup commits the terminal `finished` status | above, plus `finishedAt` |
 | `tool_pre` | Before every node tool call executes (after the built-in not-running/classify blocks) | `graph`, `node`, `tool`, `input` (tool arguments), `attempt` |
 
 ### Deny and fail-open semantics

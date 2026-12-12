@@ -2113,12 +2113,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     );
   }
   const fireHeld = (graph: string, node: string, itemId: string, text: string, taskId: number): void => {
+    void fireLifecycleHook("node_needs_input", graph, node);
     void firePushEvent(pushEvent({
       id: itemId, kind: "needs-you", graph, node, itemId, taskId,
       title: "Graphview: approval needed", body: clipNotifyText(text),
     })).catch(() => {});
   };
   const fireQuestion = (graph: string, node: string, taskId: number, question: string, options?: Array<string | AskOption>): void => {
+    void fireLifecycleHook("node_needs_input", graph, node);
     void firePushEvent(pushEvent({
       id: `ask-${taskId}`, kind: "needs-you", graph, node, itemId: `ask-${taskId}`, taskId,
       title: "Graphview: question for you", body: clipNotifyText(question),
@@ -2126,7 +2128,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     })).catch(() => {});
   };
 
-  async function fireLifecycleHook(event: Exclude<HookEvent, "tool_pre">, name: string, nodeId: string): Promise<void> {
+  async function fireLifecycleHook(event: Exclude<HookEvent, "tool_pre" | "run_started" | "run_paused" | "run_resumed" | "run_finished">, name: string, nodeId: string): Promise<void> {
     try {
       const rec = (await readRun(name))?.nodes[nodeId];
       if (!rec) return;
@@ -2172,7 +2174,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         event, graph: name, node: nodeId, kind: rec.kind, status: rec.status, attempt: rec.attempt,
         ...(event === "node_done" ? { files: rec.outputFiles ?? [] } : {}),
         ...(event === "node_failed" && rec.failure ? { failure: rec.failure } : {}),
-      });
+      }, notifyStore);
       const out = hookOutputText(results);
       if (out) await recordAction(name, {
         tool: "hook", title: `Hook ${event}: ${nodeId}`, reasoning: `Lifecycle hook "${event}" for node "${nodeId}"`, details: out,
@@ -2180,6 +2182,17 @@ export function createRunEngine(opts: RunEngineOptions): {
     } catch (e) {
       console.warn(`[graphview] hooks: ${event} for ${name}/${nodeId} failed (fail-open): ${(e as Error).message}`);
     }
+  }
+
+  function fireRunHook(event: Extract<HookEvent, "run_started" | "run_paused" | "run_resumed" | "run_finished">, name: string): void {
+    trackServerNotify((async () => {
+      const doc = await readRun(name);
+      if (!doc) return;
+      const status = event === "run_paused" ? "paused" : event === "run_finished" ? "finished" : "running";
+      const results = await fireHooks(projectDir, event, { event, graph: name, status, runId: doc.runId, startedAt: doc.startedAt, ...(event === "run_finished" && doc.finishedAt ? { finishedAt: doc.finishedAt } : {}) }, notifyStore);
+      const out = hookOutputText(results);
+      if (out) await recordAction(name, { tool: "hook", title: `Hook ${event}`, reasoning: `Lifecycle hook "${event}" for graph "${name}"`, details: out }).catch(() => {});
+    })().catch((e) => console.warn(`[graphview] hooks: ${event} for ${name} failed (fail-open): ${(e as Error).message}`)));
   }
 
   /** The Architect's turn ended (or it was lost): a raise it did not resolve goes to the user. */
@@ -5132,6 +5145,7 @@ Do the work now.`;
   }
 
   async function createRunTask(name: string): Promise<boolean> {
+    const wasStarted = Boolean((await readRun(name))?.startedAt);
     const created = await harness.commit(async (tx) => {
       const doc = await runDoc(tx, name);
       // A run that finished between the caller's check and this commit must not leave `finished`
@@ -5155,6 +5169,7 @@ Do the work now.`;
       return true;
     }, ctx);
     if (!created) return false;
+    fireRunHook(wasStarted ? "run_resumed" : "run_started", name);
     harness.resume();
     return true;
   }
@@ -5659,6 +5674,7 @@ Do the work now.`;
       if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});
       // Aborted tool tasks may have died holding the graph's command lock; hand it to the live tasks.
       await lockFor(name).reconcile(ctx);
+      fireRunHook("run_paused", name);
       return { ok: true };
     },
 
@@ -6419,6 +6435,7 @@ Do the work now.`;
       }, ctx);
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
       for (const rec of Object.values(current?.nodes ?? doc.nodes)) dropConversationRoots(rec.conversationId);
+      fireRunHook("run_finished", name);
       evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },

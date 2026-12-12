@@ -198,6 +198,7 @@ describe("JSON schemas vs code", () => {
     const ok = { $schema: "../docs/schemas/hooks.schema.json", events: {
       node_start: [{ command: "echo start" }],
       node_done: [{ url: "https://example.invalid/hook", timeoutMs: 5000 }],
+      run_started: [{ url: "https://example.invalid/run", headers: { authorization: { secret: "hook-token" }, "x-source": "graphview" } }],
       tool_pre: [{ command: "check.sh", timeoutMs: 500 }],
     } };
     expect(schemaErrs(hooksSchema, ok)).toEqual([]);

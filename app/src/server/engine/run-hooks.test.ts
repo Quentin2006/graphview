@@ -83,6 +83,25 @@ const waitDone = () => until("run to finish", async () => {
 const startRun = async () => (await app!.request(`/api/graphs/g/run`, { method: "POST" })).status;
 
 describe("lifecycle hooks", () => {
+  it("fires run_started and run_finished with graph lifecycle payloads", async () => {
+    await setup("WRITE src/a.ts|ok; SUBMIT", {
+      events: {
+        run_started: [{ command: "node .graph/record.js" }],
+        run_finished: [{ command: "node .graph/record.js" }],
+      },
+    });
+    writeRecorder();
+    expect(await startRun()).toBe(200);
+    await waitDone();
+    const started = JSON.parse(readFileSync(join(dir, "hook-run_started.json"), "utf8"));
+    expect(started).toMatchObject({ event: "run_started", graph: "g", status: "running" });
+    expect((await engine!.run.finishGraph("g", true)).ok).toBe(true);
+    await until("run_finished hook", async () => existsSync(join(dir, "hook-run_finished.json")) ? true : null);
+    const finished = JSON.parse(readFileSync(join(dir, "hook-run_finished.json"), "utf8"));
+    expect(finished).toMatchObject({ event: "run_finished", graph: "g", status: "finished" });
+    expect(finished.finishedAt).toEqual(expect.any(String));
+  });
+
   it("node_start and node_done shell hooks receive the node payload", async () => {
     await setup("WRITE src/a.ts|ok; SUBMIT", {
       events: {

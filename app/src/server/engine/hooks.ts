@@ -5,11 +5,14 @@
 import { spawn } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import type { CredentialStore } from "@earendil-works/pi-ai";
+import { FileCredentialStore } from "./credentials.ts";
 
-export type HookEvent = "node_start" | "node_done" | "node_failed" | "tool_pre";
+export type HookEvent = "node_start" | "node_done" | "node_failed" | "node_needs_input" | "run_started" | "run_paused" | "run_resumed" | "run_finished" | "tool_pre";
 
 /** One handler: `command` (shell) wins if both are present; otherwise `url` (HTTP POST). */
-export interface HookHandler { command?: string; url?: string; timeoutMs?: number }
+export type HookHeaderValue = string | { secret: string };
+export interface HookHandler { command?: string; url?: string; headers?: Record<string, HookHeaderValue>; timeoutMs?: number }
 export interface HookConfig { events: Partial<Record<HookEvent, HookHandler[]>> }
 export interface HookHandlerResult {
   event: HookEvent;
@@ -27,7 +30,7 @@ export interface HookHandlerResult {
 }
 
 const EMPTY: HookConfig = { events: {} };
-const EVENTS: HookEvent[] = ["node_start", "node_done", "node_failed", "tool_pre"];
+const EVENTS: HookEvent[] = ["node_start", "node_done", "node_failed", "node_needs_input", "run_started", "run_paused", "run_resumed", "run_finished", "tool_pre"];
 export const HOOK_TIMEOUT_DEFAULT_MS = 10_000;
 export const HOOK_TIMEOUT_MAX_MS = 60_000;
 const CAPTURE_CAP = 16_384;
@@ -61,7 +64,16 @@ function parseConfig(raw: unknown, path: string): HookConfig {
       const command = typeof o.command === "string" && o.command ? o.command : undefined;
       const url = typeof o.url === "string" && o.url ? o.url : undefined;
       if (!command && !url) { dropped++; continue; }
-      handlers.push({ ...(command ? { command } : {}), ...(url && !command ? { url } : {}), timeoutMs: clampTimeout(o.timeoutMs) });
+      const headers: Record<string, HookHeaderValue> = {};
+      if (url && !command && o.headers && typeof o.headers === "object" && !Array.isArray(o.headers)) {
+        for (const [name, value] of Object.entries(o.headers as Record<string, unknown>)) {
+          if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) { dropped++; continue; }
+          if (typeof value === "string") headers[name] = value;
+          else if (value && typeof value === "object" && typeof (value as { secret?: unknown }).secret === "string" && (value as { secret: string }).secret) headers[name] = { secret: (value as { secret: string }).secret };
+          else dropped++;
+        }
+      }
+      handlers.push({ ...(command ? { command } : {}), ...(url && !command ? { url } : {}), ...(Object.keys(headers).length ? { headers } : {}), timeoutMs: clampTimeout(o.timeoutMs) });
     }
     if (handlers.length) out.events[ev] = handlers;
   }
@@ -139,11 +151,11 @@ function runShell(command: string, payloadJson: string, cwd: string, timeoutMs: 
 
 interface HttpOutcome { status?: number; body: string; error?: string; timedOut?: boolean }
 
-async function runHttp(url: string, payloadJson: string, timeoutMs: number, readBody: boolean): Promise<HttpOutcome> {
+async function runHttp(url: string, payloadJson: string, timeoutMs: number, readBody: boolean, headers: Record<string, string>): Promise<HttpOutcome> {
   try {
     const res = await fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       body: payloadJson,
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -162,7 +174,7 @@ async function runHttp(url: string, payloadJson: string, timeoutMs: number, read
  * (warn-logged), except an explicit tool_pre deny (shell exit 2 / HTTP `{decision:"deny"}`), which stops the
  * chain and lands in `result.deny`. Zero configured handlers = one stat, no work.
  */
-export async function fireHooks(projectDir: string, event: HookEvent, payload: Record<string, unknown>): Promise<HookHandlerResult[]> {
+export async function fireHooks(projectDir: string, event: HookEvent, payload: Record<string, unknown>, credentialStore: Pick<CredentialStore, "read"> = new FileCredentialStore()): Promise<HookHandlerResult[]> {
   const cfg = await loadHooks(projectDir).catch(() => EMPTY);
   const handlers = cfg.events[event] ?? [];
   if (!handlers.length) return [];
@@ -186,7 +198,22 @@ export async function fireHooks(projectDir: string, event: HookEvent, payload: R
           ...(r.timedOut ? { timedOut: true } : {}), ...(r.error ? { error: r.error } : {}), ...(deny ? { deny } : {}),
         };
       } else if (h.url) {
-        const r = await runHttp(h.url, payloadJson, timeoutMs, event === "tool_pre");
+        const headers: Record<string, string> = {};
+        const secrets: string[] = [];
+        for (const [name, value] of Object.entries(h.headers ?? {})) {
+          if (typeof value === "string") headers[name] = value;
+          else {
+            const credential = await credentialStore.read(value.secret).catch(() => undefined);
+            if (credential?.type !== "api_key" || !credential.key) throw new Error(`header secret "${value.secret}" is unavailable`);
+            headers[name] = credential.key;
+            secrets.push(credential.key);
+          }
+        }
+        const r = await runHttp(h.url, payloadJson, timeoutMs, event === "tool_pre", headers);
+        for (const secret of secrets) {
+          r.body = r.body.split(secret).join("[redacted]");
+          if (r.error) r.error = r.error.split(secret).join("[redacted]");
+        }
         let deny: string | undefined;
         if (event === "tool_pre" && r.status === 200 && r.body) {
           try {

@@ -22,6 +22,13 @@ describe("jsonAt", () => {
     expect(jsonAt({ a: 1 }, "missing")).toBeUndefined();
     expect(jsonAt(null, "a")).toBeUndefined();
   });
+
+  it("does not walk inherited object keys", () => {
+    expect(jsonAt({}, "toString")).toBeUndefined();
+    expect(jsonAt({}, "__proto__")).toBeUndefined();
+    expect(jsonAt({}, "constructor")).toBeUndefined();
+    expect(jsonAt({ toString: "own" }, "toString")).toBe("own");
+  });
 });
 
 describe("predicate conditions", () => {
@@ -80,6 +87,27 @@ describe("predicate conditions", () => {
     ]);
     const started = Date.now();
     expect(predicateRoute(node, evidence({ text: `${"a".repeat(50_000)}b` }))).toMatchObject({ route: "fallback" });
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it("rejects stacked quantifiers measured in review", () => {
+    const node = condition([
+      { name: "evil", description: "", when: { matches: "a*a*a*b" } },
+      { name: "dots", description: "", when: { matches: ".*.*=" } },
+      { name: "fallback", description: "", when: { matches: "a" } },
+    ]);
+    const started = Date.now();
+    expect(predicateRoute(node, evidence({ text: "a".repeat(100_000) }))).toMatchObject({ route: "fallback" });
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it("hard-bounds a pattern that slips past the guard", () => {
+    const node = condition([
+      { name: "evil", description: "", when: { matches: "a*b*a*b*a*b*a*b*a*b*c" } },
+      { name: "fallback", description: "", when: { matches: "a" } },
+    ]);
+    const started = Date.now();
+    expect(predicateRoute(node, evidence({ text: "a".repeat(100_000) }))).toMatchObject({ route: "fallback" });
     expect(Date.now() - started).toBeLessThan(1_000);
   });
 });

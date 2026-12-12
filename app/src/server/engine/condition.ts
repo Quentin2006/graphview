@@ -1,5 +1,6 @@
 // Pure routing / skip logic for condition nodes. No engine, database or shell access: the run scheduler
 // (run.ts) supplies durable statuses and commits the decisions these helpers make.
+import { Worker } from "node:worker_threads";
 import type { Graph, GraphEdge, GraphNode, RoutePredicate } from "../../shared/types.ts";
 import type { NodeStatus } from "../../shared/runstate.ts";
 import { withoutBackEdges, nodeKind } from "../../shared/validate.ts";
@@ -84,7 +85,7 @@ export function jsonAt(value: unknown, path: string): unknown {
       if (!Array.isArray(cur) || i >= cur.length) return undefined;
       cur = cur[i];
     } else {
-      if (cur === null || typeof cur !== "object" || !(step in (cur as object))) return undefined;
+      if (cur === null || typeof cur !== "object" || !Object.hasOwn(cur, step)) return undefined;
       cur = (cur as Record<string, unknown>)[step];
     }
   }
@@ -105,15 +106,109 @@ export function deepEqual(a: unknown, b: unknown): boolean {
 // A route's `matches` is project data: bound what it can make the schedule pass do.
 const MAX_PATTERN_LENGTH = 1_000;
 const MAX_TEXT_LENGTH = 100_000;
+const REGEX_TIMEOUT_MS = 250;
+
+/** True when a group containing a quantifier or alternation is itself quantified, at any depth. */
+function nestedQuantifiedGroup(source: string): boolean {
+  const groups: boolean[] = [];
+  const close = (inner: boolean, next: string | undefined, rest: string): boolean => {
+    const quantified = next === "*" || next === "+" || next === "?" || (next === "{" && /^\{\d+(?:,\d*)?\}/.test(rest));
+    if (inner && quantified) return true;
+    if (groups.length && (inner || quantified)) groups[groups.length - 1] = true;
+    return false;
+  };
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    if (c === "\\") { i++; continue; }
+    if (c === "[") {
+      for (i++; i < source.length && source[i] !== "]"; i++) if (source[i] === "\\") i++;
+      continue;
+    }
+    if (c === "(") groups.push(false);
+    else if (c === ")" && close(groups.pop() ?? false, source[i + 1], source.slice(i + 1))) return true;
+    else if ((c === "|" || c === "*" || c === "+" || c === "?" || c === "{") && groups.length) groups[groups.length - 1] = true;
+  }
+  return false;
+}
 
 /**
- * Heuristic guard against catastrophic backtracking: a quantified group that itself quantifies or
- * alternates can blow up exponentially. shortcut: not a full safe-regex analysis, upgrade to a
- * linear-time engine if routes need more expressive patterns.
+ * True when two quantified atoms sit next to each other and can match the same text: the same atom
+ * twice (`a*a*`, `.*.*`), or a broad atom (`.` or a group) next to another quantifier.
+ */
+function stackedQuantifiers(source: string): boolean {
+  let prev: { text: string; broad: boolean } | null = null;
+  for (let i = 0; i < source.length;) {
+    const c = source[i];
+    if (c === "|" || c === "^" || c === "$") { prev = null; i++; continue; }
+    let text: string;
+    let broad = false;
+    if (c === "\\") { text = source.slice(i, i + 2); i += 2; }
+    else if (c === "[") {
+      const start = i;
+      for (i++; i < source.length && source[i] !== "]"; i++) if (source[i] === "\\") i++;
+      text = source.slice(start, ++i);
+    } else if (c === "(") {
+      const start = i;
+      for (let depth = 0; i < source.length;) {
+        if (source[i] === "\\") { i += 2; continue; }
+        if (source[i] === "[") { for (i++; i < source.length && source[i] !== "]"; i++) if (source[i] === "\\") i++; i++; continue; }
+        if (source[i] === "(") depth++;
+        else if (source[i] === ")" && --depth === 0) { i++; break; }
+        i++;
+      }
+      text = source.slice(start, i);
+      broad = true;
+      if (stackedQuantifiers(text.slice(1, -1))) return true;
+    } else { text = c; broad = c === "."; i++; }
+    let quantified = false;
+    if (source[i] === "*" || source[i] === "+" || source[i] === "?") { quantified = true; i++; }
+    else if (source[i] === "{") {
+      const m = /^\{\d+(?:,\d*)?\}/.exec(source.slice(i));
+      if (m) { quantified = true; i += m[0].length; }
+    }
+    if (quantified && prev && (prev.text === text || prev.broad || broad)) return true;
+    prev = quantified ? { text, broad } : null;
+  }
+  return false;
+}
+
+/**
+ * Heuristic guard against catastrophic backtracking. shortcut: not a full safe-regex analysis; the
+ * wall-clock bound in regexTest is what makes any pattern that slips through harmless.
  */
 function riskyPattern(source: string): boolean {
-  const body = source.replace(/\\./g, "x").replace(/\[(?:\\.|[^\]])*\]/g, "x");
-  return /\([^()]*(?:[+*?]|\|)[^()]*\)[+*?{]/.test(body);
+  return nestedQuantifiedGroup(source) || stackedQuantifiers(source);
+}
+
+// Runs the regex off the main thread so a pathological pattern can be abandoned. SharedArrayBuffer
+// keeps the evaluation synchronous: the caller waits at most REGEX_TIMEOUT_MS.
+const REGEX_WORKER = `
+const { workerData } = require("node:worker_threads");
+const flag = new Int32Array(workerData.shared, 0, 1);
+const result = new Int32Array(workerData.shared, 4, 1);
+let ok = 0;
+try { ok = new RegExp(workerData.source).test(workerData.text) ? 1 : 0; } catch {}
+Atomics.store(result, 0, ok);
+Atomics.store(flag, 0, 1);
+Atomics.notify(flag, 0);
+`;
+
+/** Test a regex with a hard wall-clock bound; a timeout or worker failure counts as no match. */
+function regexTest(source: string, text: string): boolean {
+  const shared = new SharedArrayBuffer(8);
+  const flag = new Int32Array(shared, 0, 1);
+  const result = new Int32Array(shared, 4, 1);
+  let worker: Worker;
+  try {
+    worker = new Worker(REGEX_WORKER, { eval: true, execArgv: [], workerData: { source, text, shared } });
+  } catch {
+    return false;
+  }
+  try {
+    return Atomics.wait(flag, 0, 0, REGEX_TIMEOUT_MS) === "ok" && Atomics.load(result, 0) === 1;
+  } finally {
+    void worker.terminate();
+  }
 }
 
 /** Why this predicate matched (one line per field), or null when it did not. Fields are ANDed. */
@@ -125,9 +220,8 @@ export function predicateMatches(when: RoutePredicate, evidence: RouteEvidence):
   }
   if (when.matches !== undefined) {
     if (when.matches.length > MAX_PATTERN_LENGTH || riskyPattern(when.matches)) return null;
-    let re: RegExp;
-    try { re = new RegExp(when.matches); } catch { return null; } // the validator rejects this; never route on it
-    if (!re.test(evidence.text.slice(0, MAX_TEXT_LENGTH))) return null;
+    // An invalid regex never matches (the validator rejects it); a timeout counts as no match too.
+    if (!regexTest(when.matches, evidence.text.slice(0, MAX_TEXT_LENGTH))) return null;
     reasons.push(`matched /${when.matches}/`);
   }
   if (when.json !== undefined) {

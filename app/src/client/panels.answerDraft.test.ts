@@ -24,7 +24,7 @@ const noop = () => {};
 const runFromHere = vi.fn(async () => ({}));
 const answer = vi.fn(async () => ({}));
 const architectMessage = vi.fn(async () => ({}));
-const client = { runFromHere, answer, architectMessage } as unknown as ProjectApi;
+const client = { runFromHere, answer, architectMessage, previewUrl: () => "", artifactUrl: () => "" } as unknown as ProjectApi;
 
 let root: Root | null = null;
 let container: HTMLElement | null = null;

@@ -31,7 +31,7 @@ afterEach(async () => {
 const textOf = (c: unknown): string => typeof c === "string" ? c : Array.isArray(c) ? c.map((p: any) => (p?.type === "text" ? p.text : "")).join("") : "";
 
 /** A fixture with a scripted Architect: `seen` collects what it was told, `plan` sets the tool call it makes on its next turn. */
-async function setup(graph: Graph) {
+async function setup(graph: Graph, onPropose?: (conversationId: number, graph: unknown) => Promise<{ ok: boolean; text: string }>) {
   dataDir = mkdtempSync(join(tmpdir(), "gv-architect-control-"));
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   const seen: string[] = [];
@@ -55,6 +55,7 @@ async function setup(graph: Graph) {
     graphOfConversation: async (id) => id === architectId ? graph.name : null,
     conversationOfGraph: async (name) => name === graph.name ? architectId : null,
     onEditGraph: createEditGraphHandler(f.repo),
+    ...(onPropose ? { onPropose } : {}),
   });
   architectId = await f.engine.createArchitect({ graphName: graph.name, model: built.model });
   return {
@@ -304,6 +305,18 @@ it("edit_graph validates like propose_graph and refuses a graph with no applied 
   expect(good).toMatchObject({ ok: true });
   expect(good.graph?.version).toBe(2); // exactly one bump from the on-disk v1, despite checkCandidate's forcing
   expect(t.graphJson().version).toBe(2);
+});
+
+it("propose_graph accepts services through the tool schema", async () => {
+  const graph = graphOf([fine()]);
+  let seen: unknown;
+  const t = await setup(graph, async (_id, g) => { seen = g; return { ok: true, text: "proposal shown" }; });
+  const services = [{ kind: "redis" }];
+  t.plan("propose_graph", { graph: { ...graph, services } });
+  await t.fixture.engine.sendMessage(t.architectId, "propose a cache");
+  const result = await t.tool("propose_graph");
+  expect(result.status).toBe("done");
+  expect(seen).toMatchObject({ services });
 });
 
 it("records pause, resume and notify_user in the action log; a refused action is not logged", async () => {

@@ -63,10 +63,21 @@ describe("planned answers", () => {
 });
 
 describe("stripPlanningBlock / latestOpenInterview", () => {
-  it("strips the block (complete or still streaming) and leaves prose untouched", () => {
+  it("strips only a parseable block; an invalid or still-streaming block stays as plain chat", () => {
     expect(stripPlanningBlock(block({ questions: [{ label: "Q?" }] }))).toBe("Quick check before I plan.");
-    expect(stripPlanningBlock("Hi.\n\n```graphview-questions\n{\"questions\":[")).toBe("Hi.");
+    const invalid = block("{not json");
+    expect(stripPlanningBlock(invalid)).toBe(invalid);
+    const streaming = "Hi.\n\n```graphview-questions\n{\"questions\":[";
+    expect(stripPlanningBlock(streaming)).toBe(streaming);
     expect(stripPlanningBlock("plain chat")).toBe("plain chat");
+  });
+
+  it("reads and strips the last block when a message carries more than one", () => {
+    const text = block({ questions: [{ id: "example", label: "Example?" }] }) + "\n\n" + block({ questions: [{ id: "real", label: "Real?" }] });
+    expect(parsePlanningInterview(text)?.questions.map((q) => q.id)).toEqual(["real"]);
+    const stripped = stripPlanningBlock(text);
+    expect(stripped).toContain("Example?");
+    expect(stripped).not.toContain("Real?");
   });
 
   it("finds the newest unanswered interview and stops at a user answer", () => {

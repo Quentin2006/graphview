@@ -89,11 +89,17 @@ export async function readProposalChecked(projectDir: string, name: string): Pro
   }
 }
 
+/** A stored entry complete enough to render: a hand-edited `{"graph":{}}` must not crash the client. */
+const isProposalEntry = (p: unknown): p is Proposal => {
+  if (!isObj(p) || !isObj(p.graph)) return false;
+  return Array.isArray(p.graph.nodes) && Array.isArray(p.graph.edges) && typeof p.graph.version === "number";
+};
+
 /** Every proposal the Architect stored for this graph, oldest first; survives apply/discard and reloads.
  *  Stored as `{ history: [...] }` because readJson only accepts JSON objects. */
 export async function readProposalHistory(projectDir: string, name: string): Promise<Proposal[]> {
   const raw = await readJson<{ history?: unknown }>(proposalHistoryPath(projectDir, name)).catch(() => null);
-  return Array.isArray(raw?.history) ? raw.history.filter((p) => isObj(p) && isObj((p as unknown as Proposal).graph)) as Proposal[] : [];
+  return Array.isArray(raw?.history) ? raw.history.filter(isProposalEntry) : [];
 }
 
 async function appendProposalHistory(projectDir: string, name: string, proposal: Proposal): Promise<void> {

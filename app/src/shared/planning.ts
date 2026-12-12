@@ -23,9 +23,11 @@ export const PLANNING_QUESTIONS_FORMAT = `To ask clarifying questions before pro
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
-/** Locate the (last) questions block; `end` is -1 while the fence is still streaming open. */
+/** Locate the last questions block; `end` is -1 while the fence is still streaming open. */
 function blockSpan(text: string): { start: number; end: number; body: string } | null {
-  const open = new RegExp("```" + PLANNING_BLOCK_TAG + "\\s*\\n").exec(text);
+  const re = new RegExp("```" + PLANNING_BLOCK_TAG + "\\s*\\n", "g");
+  let open: RegExpExecArray | null = null;
+  for (let m = re.exec(text); m; m = re.exec(text)) open = m;
   if (!open) return null;
   const bodyStart = open.index + open[0].length;
   const close = text.indexOf("```", bodyStart);
@@ -33,12 +35,11 @@ function blockSpan(text: string): { start: number; end: number; body: string } |
   return { start: open.index, end: close + 3, body: text.slice(bodyStart, close) };
 }
 
-/** The message with the questions block removed (also hides a still-streaming, unclosed block). */
+/** The message with a parseable questions block removed; an invalid (or still streaming) block stays visible as plain chat. */
 export function stripPlanningBlock(text: string): string {
   const span = blockSpan(text);
-  if (!span) return text;
-  const rest = span.end < 0 ? text.slice(0, span.start) : text.slice(0, span.start) + text.slice(span.end);
-  return rest.replace(/\n{3,}/g, "\n\n").trim();
+  if (!span || span.end < 0 || !parsePlanningInterview(text)) return text;
+  return (text.slice(0, span.start) + text.slice(span.end)).replace(/\n{3,}/g, "\n\n").trim();
 }
 
 function slug(label: string, fallback: number): string {

@@ -16,10 +16,12 @@ export function PlanningInterviewForm({ interview, busy = false, onSubmit }: {
   const [tried, setTried] = useState(false);
   const [sendFailed, setSendFailed] = useState(false);
   const missing = useMemo(() => missingRequired(interview, answers), [interview, answers]);
+  const empty = interview.questions.every((q) => !(answers[q.id] ?? "").trim());
+  const nothingToSend = empty && missing.length === 0;
   const set = (id: string, value: string) => { setAnswers((a) => ({ ...a, [id]: value })); setSendFailed(false); };
   const submit = async () => {
     setTried(true);
-    if (missing.length || busy) return;
+    if (missing.length || busy || nothingToSend) return;
     if (!(await onSubmit(formatPlanningAnswers(interview, answers)))) setSendFailed(true);
   };
   return (
@@ -44,7 +46,7 @@ export function PlanningInterviewForm({ interview, busy = false, onSubmit }: {
       {tried && missing.length > 0 && <div className="planning-missing" role="alert">Still needed: {missing.join(", ")}</div>}
       {sendFailed && <div className="planning-missing" role="alert">The answers could not be sent — try again, or answer in the chat box below.</div>}
       <div className="cactions">
-        <button type="submit" className="primary sm" disabled={busy}>Send answers</button>
+        <button type="submit" className="primary sm" disabled={busy || nothingToSend}>Send answers</button>
       </div>
     </form>
   );
@@ -82,17 +84,19 @@ export function ProposalCompare({ earlier, later }: { earlier: Proposal; later: 
 /** The Architect's past proposals for this graph (newest first); tick two to compare them. */
 export function ProposalHistory({ history, loading, error }: { history: Proposal[]; loading: boolean; error: string }) {
   const [picked, setPicked] = useState<number[]>([]);
+  // Defensive: the server filters these, but a malformed entry must never take down the panel.
+  const entries = history.filter((p) => Array.isArray(p.graph?.nodes) && Array.isArray(p.graph?.edges));
   useEffect(() => { setPicked([]); }, [history]);
   const toggle = (i: number) => setPicked((cur) => (cur.includes(i) ? cur.filter((x) => x !== i) : [...cur, i].slice(-2)));
-  // History is newest first; compare in chronological order regardless of tick order.
-  const pair = picked.length === 2 ? [history[Math.max(...picked)!], history[Math.min(...picked)!]] : null;
+  // History is newest first: a higher index is older, so compare oldest → newest whichever was ticked first.
+  const pair = picked.length === 2 ? [entries[Math.max(...picked)]!, entries[Math.min(...picked)]!] : null;
   return (
     <div className="card arch proposal-history">
       <div className="chead"><h4>Proposal history</h4></div>
       {loading && <div className="cbody">Loading proposals…</div>}
       {error && <div className="cbody" role="alert">{error}</div>}
-      {!loading && !error && history.length === 0 && <div className="cbody">No past proposals yet — they appear here after the Architect proposes a graph.</div>}
-      {history.map((p, i) => (
+      {!loading && !error && entries.length === 0 && <div className="cbody">No past proposals yet — they appear here after the Architect proposes a graph.</div>}
+      {entries.map((p, i) => (
         <label key={`${p.createdAt}:${i}`} className="proposal-history-row">
           <input type="checkbox" checked={picked.includes(i)} disabled={picked.length >= 2 && !picked.includes(i)}
             aria-label={`Compare proposal v${p.graph.version} from ${stamp(p.createdAt)}`}
@@ -101,7 +105,7 @@ export function ProposalHistory({ history, loading, error }: { history: Proposal
         </label>
       ))}
       {picked.length === 1 && <div className="cbody">Tick one more proposal to compare.</div>}
-      {pair && <ProposalCompare earlier={pair[1]!} later={pair[0]!} />}
+      {pair && <ProposalCompare earlier={pair[0]!} later={pair[1]!} />}
     </div>
   );
 }

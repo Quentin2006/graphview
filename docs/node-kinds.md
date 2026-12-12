@@ -31,6 +31,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `condition` | ConditionSpec | cond. yes | Required on condition nodes |
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
 | `isolation` | `"host"\|"container"` | no | **Agent nodes only**; default `"container"` |
+| `capabilities` | `"readOnly"\|"editNoShell"\|"full"` | no | **Agent nodes only**; default `"full"`. Tool profile: `readOnly` removes write/edit/bash, `editNoShell` removes bash |
 | `mounts` | `NodeMount[]` | no | **Agent and join nodes only**; host-path binds for container mode; see NodeMount below |
 | `egress` | `Egress` | no | Network policy: `{ "mode": "open" }` (default), `{ "mode": "offline" }`, or `{ "mode": "allowlist", "hosts": string[], "why": string }` (1–20 hosts). Agent and join nodes only; a non-open policy requires container isolation. A lane takes the most restrictive policy of its nodes: offline if any node is offline, else the union of allowlist hosts, else open. Hosts are `host`, `host:port`, `*.host` or `*.host:port` (no scheme, path, IP literal or localhost; no duplicates after normalisation). |
 
@@ -52,9 +53,23 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 
 Enforcement: `checkMounts` / `mountProblem` and the per-kind checks in `app/src/shared/validate.ts`; see also the mount rules in [`docs/container-isolation.md`](container-isolation.md) §1.4.
 
+#### Capability profiles and verify-only nodes (agent only)
+
+`capabilities` sets which tools a node's conversation gets. The engine removes them from the conversation; the prompt does not merely ask the model to avoid them.
+
+| Profile | Tools removed | Use |
+|---|---|---|
+| `full` (default) | none | Normal build/edit nodes |
+| `editNoShell` | `bash` | Nodes that edit files but must never run commands |
+| `readOnly` | `write`, `edit`, `bash` | Reviewers, verifiers and other inspect-only nodes |
+
+`capabilities` is rejected on every kind except `agent`.
+
+An agent node may declare `output.files: []` (a **verify-only** node) when it has an `output.check` or `capabilities: "readOnly"`. It writes nothing; its summary carries the result and the check decides whether the node is accepted. Any other agent node must declare at least one output file.
+
 #### Agent node
 
-Runs a full LLM conversation (optional `model`, read-write tools in its lane workspace). Reads `prompt`, `input.files` and upstream summaries, finishes with `submit_output(files, summary)`.
+Runs a full LLM conversation (optional `model`, read-write tools in its lane workspace unless `capabilities` limits them). Reads `prompt`, `input.files` and upstream summaries, finishes with `submit_output(files, summary)`.
 
 #### Condition node (= agent)
 

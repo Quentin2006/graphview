@@ -68,6 +68,24 @@ describe("validateGraph", () => {
     expect(errs(g)).toEqual([]);
   });
 
+  it("accepts verify-only agent nodes with a check or readOnly capabilities", () => {
+    const withCheck: GraphNode = { ...node("v", [], []), output: { files: [], summary: true, check: "npm test" } };
+    expect(errs(base([withCheck], []))).toEqual([]);
+    const readOnly: GraphNode = { ...node("r", [], []), capabilities: "readOnly" };
+    expect(errs(base([readOnly], []))).toEqual([]);
+  });
+
+  it("rejects an agent with no output files when it is not verify-only", () => {
+    expect(errs(base([node("a", [], [])], [])).join("\n")).toMatch(/at least one output file/);
+    const editOnly: GraphNode = { ...node("e", [], []), capabilities: "editNoShell" };
+    expect(errs(base([editOnly], [])).join("\n")).toMatch(/at least one output file/);
+  });
+
+  it("rejects an unknown capability profile and capabilities off agent nodes", () => {
+    expect(errs(base([{ ...node("a", [], ["a.md"]), capabilities: "root" as never }], [])).join("\n")).toMatch(/capabilities must be/);
+    expect(errs(base([{ ...node("j", [], []), kind: "join", capabilities: "readOnly" }], [])).join("\n")).toMatch(/capabilities are only allowed on agent nodes/);
+  });
+
   it("rejects dangling edge ids", () => {
     const g = base([node("a", [], ["a.md"])], [["a", "ghost"]]);
     expect(errs(g).join("\n")).toMatch(/unknown node "ghost"/);

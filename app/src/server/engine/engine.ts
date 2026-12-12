@@ -145,6 +145,7 @@ const nodeSchema = obj({
     model: opt(str({ description: "User-selected provider/modelId for an agent, condition, or join." })),
     skills: opt(arr(str(), { description: "Extra non-default, non-Architect skills for agents and joins." })),
     isolation: opt(oneOf(["container", "host"], { description: "Agent only; defaults to container." })),
+    capabilities: opt(oneOf(["readOnly", "editNoShell", "full"], { description: "Agent only; defaults to full. readOnly removes write/edit/bash, editNoShell removes bash." })),
     mounts: opt(arr(obj({ path: str(), mode: oneOf(["ro", "rw"]), why: str() }), {
       description: "Least-privilege host binds for container agents and joins.",
     })),

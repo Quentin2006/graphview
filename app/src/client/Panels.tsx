@@ -1466,6 +1466,8 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           <KindIcon kind={kind} />
           <span className="kindname">{kindLabel(node)}</span>
           {(kind === "agent" || kind === "join") && <span className="metapart">{effectiveIsolation(node) === "host" ? "Host" : "In container"}</span>}
+          {node.capabilities === "readOnly" && <span className="metapart">Read-only</span>}
+          {node.capabilities === "editNoShell" && <span className="metapart">No shell</span>}
           {kind === "join" && <span className="kindmode metapart">{joinModeLabel(node)}</span>}
           {kind === "milestone" && <span className="kindmode metapart">{milestoneSpecLabel(node)}</span>}
           {kind === "condition" && <span className="kindmode metapart">{conditionRoutesLabel(node, true)}</span>}

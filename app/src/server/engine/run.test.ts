@@ -254,6 +254,25 @@ describe("MVP run engine", () => {
     expect(existsSync(join(dataDir, "worktrees"))).toBe(false); // no worktrees any more
   }, 180_000);
 
+  it("capability profiles remove tools: readOnly cannot write or run bash, editNoShell cannot run bash, verify-only finishes with no files", async () => {
+    await setup({
+      name: "caps", goal: "capabilities", version: 1,
+      nodes: [
+        { ...node("ro", "RO", "WRITE ro.txt|nope; BASH touch ro-bash.txt; SUBMIT", []), capabilities: "readOnly" },
+        { ...node("edit", "EDIT", "BASH touch edit-bash.txt; WRITE kept.txt|ok; SUBMIT", ["kept.txt"]), capabilities: "editNoShell" },
+      ],
+      edges: [{ from: "ro", to: "edit", label: "ro" }],
+    });
+    expect((await post("/api/graphs/caps/run")).status).toBe(200);
+    const done = await waitDone("caps");
+    expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done"]);
+    expect(existsSync(join(dir, "ro.txt"))).toBe(false);
+    expect(existsSync(join(dir, "ro-bash.txt"))).toBe(false);
+    expect(existsSync(join(dir, "edit-bash.txt"))).toBe(false);
+    expect(readFileSync(join(dir, "kept.txt"), "utf8")).toBe("ok");
+    expect(done.nodes.ro.outputFiles ?? []).toEqual([]);
+  }, 60_000);
+
   it("defaults the parallel cap to 2", async () => {
     await setup({
       name: "g", goal: "cap demo", version: 1,  nodes: ["a", "b", "c"].map((id) =>

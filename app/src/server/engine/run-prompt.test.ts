@@ -73,6 +73,18 @@ describe("nodeFirstMessage plan context", () => {
     expect(none).toContain("# Milestone merge resolver rules");
   });
 
+  it("tells a capability-limited node what it cannot do and shows an empty output contract", () => {
+    const readOnly = node("ro", "RO", { capabilities: "readOnly" });
+    const roMsg = nodeFirstMessage(graph([readOnly]), readOnly, [], 1);
+    expect(roMsg).toContain("# Capabilities");
+    expect(roMsg).toContain("write, edit and bash are unavailable");
+    expect(roMsg).toContain("this node produces no files");
+    const editOnly = node("eo", "EO", { capabilities: "editNoShell", output: { files: ["out.md"], summary: true } });
+    const eoMsg = nodeFirstMessage(graph([editOnly]), editOnly, [], 1);
+    expect(eoMsg).toContain("bash is unavailable");
+    expect(eoMsg).not.toContain("this node produces no files");
+  });
+
   it("handles a graph with no edges and no goal", () => {
     const only = node("only", "Only", { kind: "milestone" });
     const msg = nodeFirstMessage(graph([only], [], ""), only, [], 2);

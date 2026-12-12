@@ -84,7 +84,7 @@ function cleanDraft(draft: GraphNode, orig?: GraphNode): GraphNode {
     const check = d.output.check.trim();
     if (check) d.output.check = check; else delete d.output.check;
   }
-  if (kind !== "agent") delete d.isolation;
+  if (kind !== "agent") { delete d.isolation; delete d.capabilities; }
   // Skills/mounts are agent+join only (validate.ts); dedupe skills, trim mounts, drop empty rows/fields.
   if (kind !== "agent" && kind !== "join") { delete d.skills; delete d.mounts; }
   else {
@@ -239,7 +239,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   const incomingCount = incident.filter((e) => e.to === node.id && e.from !== node.id).length;
   /** Advanced disclosure starts open iff a runtime field is already non-default at mount. */
   const [advOpen, setAdvOpen] = useState(() =>
-    draft.isolation === "host" || !!draft.model?.trim()
+    draft.isolation === "host" || (draft.capabilities !== undefined && draft.capabilities !== "full") || !!draft.model?.trim()
     || (Array.isArray(draft.skills) && draft.skills.length > 0)
     || (Array.isArray(draft.mounts) && draft.mounts.length > 0));
   const usedIn = new Set(incident.filter((e) => e.to === node.id).map((e) => e.from));
@@ -489,6 +489,16 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
               <option value="container">Container</option><option value="host">Host</option>
             </select>
             {draft.isolation === "host" && <span className="warn host-warn">Runs on the real machine with the host command gate instead of a container.</span>}
+          </label>}
+          {kind === "agent" && <label className="f">Capabilities
+            <select value={draft.capabilities ?? "full"}
+              onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.value === "full") delete nd.capabilities; else nd.capabilities = e.target.value as GraphNode["capabilities"]; return nd; })}>
+              <option value="full">Full (read, edit and run commands)</option>
+              <option value="editNoShell">Edit without shell (no bash)</option>
+              <option value="readOnly">Read-only (inspect and verify)</option>
+            </select>
+            {draft.capabilities === "readOnly" && <span className="hint">No write, edit or bash tools; a verify-only node may declare no output files.</span>}
+            {draft.capabilities === "editNoShell" && <span className="hint">Write and edit are allowed; bash is removed.</span>}
           </label>}
         {(kind === "agent" || kind === "join") && (offeredSkills.length > 0 || orphanSkills.length > 0) && <div className="f"><span>Skills</span>
           {offeredSkills.map((s) => (

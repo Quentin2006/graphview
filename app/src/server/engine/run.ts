@@ -1478,6 +1478,11 @@ export function nodeFirstMessage(graph: Graph, node: GraphNode, upstreamSummarie
     upstream.length ? `Upstream: ${upstream.join(", ")}` : "",
     downstream.length ? `Downstream: ${downstream.join(", ")}` : "",
   ].filter(Boolean).join("\n");
+  const capabilityNote = node.capabilities === "readOnly"
+    ? `\n\n# Capabilities\nThis node is read-only: write, edit and bash are unavailable. Inspect and verify only, then pass files: [] to submit_output.`
+    : node.capabilities === "editNoShell"
+      ? `\n\n# Capabilities\nThis node cannot run shell commands (bash is unavailable); use the read, write and edit tools.`
+      : "";
   return `Node "${node.id}" — ${node.title} — of graph "${graph.name}". This is run ${attempt}.${skippedNote}
 
 # Graph plan
@@ -1490,8 +1495,8 @@ ${node.input.files.length ? node.input.files.map((f) => `- ${f}`).join("\n") : "
 ${upstreamSummaries.length ? upstreamSummaries.join("\n\n") : "- (none: you have no upstream nodes)"}
 
 # Your output contract
-${node.output.files.map((f) => `- ${f}`).join("\n")}
-Plus a written summary (pass it to submit_output).
+${node.output.files.length ? node.output.files.map((f) => `- ${f}`).join("\n") : "(none: this node produces no files; report your findings in the summary and pass files: [])"}
+Plus a written summary (pass it to submit_output).${capabilityNote}
 
 ${notes ? `\n# [Graphview notes] from the user\n${notes}\n\nKeep working from here and call submit_output when done.` : ""}
 Do the work now.`;
@@ -3949,6 +3954,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       join: node.join ? { mode: node.join.mode, pickBy: node.join.pickBy ?? null, criteria: node.join.criteria ?? null } : null,
       condition: node.condition ? { routes: node.condition.routes.map((r) => ({ name: r.name, description: r.description })), default: node.condition.default ?? null } : null,
       isolation: nodeIsolation(node),
+      capabilities: node.capabilities ?? "full",
       mounts: (node.mounts ?? []).map((m) => ({ path: m.path, mode: m.mode })),
       model: await fingerprintModel(node, graph),
       ...(await fingerprintSkills(node)),
@@ -4128,6 +4134,10 @@ export function createRunEngine(opts: RunEngineOptions): {
         return;
       }
       const workspaceDir = rec.workspaceDir && rec.workspaceDir !== projectDir ? rec.workspaceDir : undefined;
+      // Capability profiles physically remove tools from this conversation (never just prompt them away).
+      const capabilityTools = node.capabilities === "readOnly"
+        ? [confinedWriteTool, confinedEditTool, bashTool]
+        : node.capabilities === "editNoShell" ? [bashTool] : [];
       const conv = await harness.createConversation({
         ownership: { kind: "ownerless" },
         agent: {
@@ -4138,7 +4148,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           // spawn_subagent is agent-kind only: removed here for join (the default-toolset path);
           // condition/milestone pass explicit allowlists that never include it. submitSummary is
           // removed for every kind (only a subagent child's explicit allowlist selects it).
-          tools: opts.tools ?? { remove: [submitRoute, milestoneRead, submitSummary, ...(nodeKind(node) === "agent" ? [] : [spawnSubagent])] as any },
+          tools: opts.tools ?? { remove: [submitRoute, milestoneRead, submitSummary, ...(nodeKind(node) === "agent" ? [] : [spawnSubagent]), ...capabilityTools] as any },
           // pi-durable: an unset maxTurns means no limit (generation.js only ends a run when it is defined).
         },
       }, ctx);

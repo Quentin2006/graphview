@@ -112,6 +112,25 @@ export async function listChildArchitects(projectDir: string, name: string): Pro
 const childCreations = new Map<string, Promise<ArchitectMeta | null>>();
 
 /**
+ * The subgraph node a qualified design id names ("sub" or "sub--inner"), matched by exact qualified id while
+ * descending the inline child graphs. Node ids may themselves contain "--", so the id is never split.
+ * Two design ids can qualify to the same string: the shallowest wins, like flattenGraph.
+ */
+export function subgraphNodeOf(graph: Graph, nodeId: string): GraphNode | undefined {
+  const found: Array<{ node: GraphNode; depth: number }> = [];
+  const walk = (g: Graph, prefix: string, depth: number): void => {
+    for (const n of g.nodes) {
+      if (!n.subgraph) continue;
+      const qualified = prefix + n.id;
+      if (qualified === nodeId) found.push({ node: n, depth });
+      walk(n.subgraph.graph, qualified + "--", depth + 1);
+    }
+  };
+  walk(graph, "", 1);
+  return found.sort((a, b) => a.depth - b.depth)[0]?.node;
+}
+
+/**
  * Lazy, idempotent child Architect: the meta file is the durable check, the promise map prevents
  * double creation in one process. The goal is the child graph's goal, the subgraph node's prompt
  * and one line of parent context; the model defaults to the parent Architect's.
@@ -126,13 +145,7 @@ export function ensureSubgraphArchitect(
     const existing = await readChildArchitect(projectDir, name, nodeId).catch(() => null);
     if (existing) return existing;
     const graph = await readJson<Graph>(graphJsonPath(projectDir, name)).catch(() => null);
-    // nodeId is the qualified design id ("sub" or "sub--inner"): descend the inline child graphs.
-    let current: Graph | undefined = graph ?? undefined;
-    let node: GraphNode | undefined;
-    for (const part of nodeId.split("--")) {
-      node = current?.nodes.find((n) => n.id === part);
-      current = node?.subgraph?.graph;
-    }
+    const node = graph ? subgraphNodeOf(graph, nodeId) : undefined;
     if (!graph || !node?.subgraph) return null;
     const parent = await readArchitect(projectDir, name).catch(() => null);
     const model = parent?.model ?? graph.defaultModel;

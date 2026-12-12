@@ -64,7 +64,7 @@ it("routes a subtree raise to the deepest child Architect, not the parent", { ti
     await f.open({
       graphOfConversation: async (id) => id === parentId ? graph.name : null,
       conversationOfGraph: async (name) => name === graph.name ? parentId : null,
-      subgraphOfConversation: async (id) => id === childId ? { graph: graph.name, node: "sub", prefix: "sub--" } : null,
+      subgraphOfConversation: async (id) => id === childId ? { graph: graph.name, node: "sub" } : null,
       conversationOfSubgraph: async () => childId,
     });
     parentId = await f.engine.createArchitect({ graphName: graph.name, model: built.model });
@@ -111,11 +111,12 @@ it("creates the child Architect once and stores its meta under the graph", async
   expect(existsSync(metaPath)).toBe(true);
 });
 
-it("restricts a child Architect to its prefix and to scoped tools", async () => {
+it("restricts a child Architect to its exact subtree and to scoped tools", async () => {
   let childId = -1;
-  const graph = graphOf([subgraphNode("sub", childGraph([agent("leaf", "SUBMIT")]), ["leaf"]), agent("outside", "SUBMIT")]);
+  // "sub--x" is a legal parent node id that shares the child's prefix but is not a member of its subtree.
+  const graph = graphOf([subgraphNode("sub", childGraph([agent("leaf", "SUBMIT")]), ["leaf"]), agent("outside", "SUBMIT"), agent("sub--x", "SUBMIT")]);
   const t = await setup(graph, async (f, built) => {
-    await f.open({ subgraphOfConversation: async (id) => id === childId ? { graph: graph.name, node: "sub", prefix: "sub--" } : null });
+    await f.open({ subgraphOfConversation: async (id) => id === childId ? { graph: graph.name, node: "sub" } : null });
     childId = await f.engine.createArchitect({ graphName: graph.name, model: built.model, subgraph: { node: "sub", goal: "Child goal" } });
     await writeChildArchitect(f.repo, graph.name, "sub", { conversationId: childId, goal: "Child goal", model: "faux/faux" });
   });
@@ -125,9 +126,58 @@ it("restricts a child Architect to its prefix and to scoped tools", async () => 
   expect(refused.status).toBe("error");
   expect(refused.result).toContain("outside this subgraph's scope");
 
+  t.plan("restart_node", { node: "sub--x", reasoning: "shares my prefix, not my subtree" });
+  await t.fixture.engine.sendMessage(childId, "restart sub--x");
+  const prefixOnly = await t.tool(childId, "restart_node");
+  expect(prefixOnly.status).toBe("error");
+  expect(prefixOnly.result).toContain("outside this subgraph's scope");
+
   t.plan("pause_run", { reasoning: "not mine either" });
   await t.fixture.engine.sendMessage(childId, "pause it");
   const parentOnly = await t.tool(childId, "pause_run");
   expect(parentOnly.status).toBe("error");
   expect(parentOnly.result).toContain("only available to the graph Architect");
+});
+
+it("scopes a child Architect's inspect_run to its subtree's exact nodes and inbox items", { timeout: 60_000 }, async () => {
+  let childId = -1;
+  const graph = graphOf([
+    subgraphNode("sub", childGraph([agent("bad", "SUBMIT", ["missing.txt"])]), ["bad"]),
+    agent("sub--x", "SUBMIT", ["also-missing.txt"]),
+  ]);
+  const t = await setup(graph, async (f, built) => {
+    await f.open({ subgraphOfConversation: async (id) => id === childId ? { graph: graph.name, node: "sub" } : null });
+    childId = await f.engine.createArchitect({ graphName: graph.name, model: built.model, subgraph: { node: "sub", goal: "Child goal" } });
+    await writeChildArchitect(f.repo, graph.name, "sub", { conversationId: childId, goal: "Child goal", model: "faux/faux" });
+  });
+  await t.fixture.start();
+  await until("both nodes raised", async () => {
+    const v = await t.fixture.view();
+    const open = v?.inbox.filter((i) => !i.resolved) ?? [];
+    return open.some((i) => i.node === "sub--bad") && open.some((i) => i.node === "sub--x") ? v : undefined;
+  });
+  t.plan("inspect_run", {});
+  await t.fixture.engine.sendMessage(childId, "what happened?");
+  const result = await t.tool(childId, "inspect_run");
+  expect(result.status).toBe("done");
+  // The subtree node is visible; the parent node that shares the prefix is not (nodes nor inbox).
+  expect(result.result).toContain("## sub--bad");
+  expect(result.result).not.toContain("sub--x");
+  expect(result.result).toContain("inbox (1):");
+});
+
+it("resolves a subgraph node whose id contains -- by exact id, not by splitting", async () => {
+  // "sub--inner" is a real subgraph id, and "sub"'s child also has a plain node "inner": splitting would descend
+  // into the child and land on a non-subgraph node.
+  const graph = graphOf([
+    subgraphNode("sub--inner", childGraph([agent("leaf", "SUBMIT")]), ["leaf"]),
+    subgraphNode("sub", childGraph([agent("inner", "SUBMIT")]), ["inner"]),
+  ]);
+  const f = deliveryFixture(graph);
+  fixture = f;
+  await f.open();
+  process.env.GRAPHVIEW_DATA_DIR = f.dataDir;
+  const meta = await ensureSubgraphArchitect(f.repo, graph.name, "sub--inner", f.engine);
+  expect(meta).not.toBeNull();
+  expect(await readChildArchitect(f.repo, graph.name, "sub--inner")).toMatchObject({ conversationId: meta!.conversationId });
 });

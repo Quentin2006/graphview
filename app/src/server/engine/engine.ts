@@ -25,7 +25,7 @@ import type { LibraryKind } from "../../shared/library.ts";
 import type { EditGraphResult } from "../architect.ts";
 import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
-import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
+import { flattenGraph, loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
 import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;
@@ -62,7 +62,7 @@ export interface EngineOptions {
   /** The Architect conversation of a graph: where raises are queued. Without it nothing is routed to an Architect. */
   conversationOfGraph?(graphName: string): Promise<number | null>;
   /** The subgraph node a child Architect conversation belongs to: scopes its run-control tools. */
-  subgraphOfConversation?(conversationId: number): Promise<{ graph: string; node: string; prefix: string } | null>;
+  subgraphOfConversation?(conversationId: number): Promise<{ graph: string; node: string } | null>;
   /** Existing child Architect conversation of a subgraph node; raises from its subtree are routed to it first. */
   conversationOfSubgraph?(graphName: string, nodeId: string): Promise<number | null>;
   /** Lazy creation of a child Architect on the first raise from its subtree (the app owns the meta file). */
@@ -253,11 +253,16 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     return buildItems(await allEntries(c), live, inbox);
   }
 
-  /** What a conversation owns: the graph, plus the subgraph node and qualified prefix for a child Architect. */
-  async function ownerOf(api: any): Promise<{ name: string; prefix?: string } | { error: string }> {
+  /** What a conversation owns: the graph, plus the exact node set of a child Architect's subtree (design id -> members). */
+  async function ownerOf(api: any): Promise<{ name: string; scope?: { subgraph: string; nodes: Set<string> } } | { error: string }> {
     const id = Number(api.conversationId);
     const child = await opts.subgraphOfConversation?.(id).catch(() => null);
-    if (child) return { name: child.graph, prefix: child.prefix };
+    if (child) {
+      // Membership comes from the flattened graph: a prefix would also match a parent node named "<subgraph>--x".
+      const rawGraph = await readJson<unknown>(join(opts.projectDir, ".graph", child.graph, "graph.json")).catch(() => null);
+      const members = rawGraph ? flattenGraph(loadGraph(rawGraph).graph).subgraphs[child.node]?.nodes : undefined;
+      return { name: child.graph, scope: { subgraph: child.node, nodes: new Set(members ?? []) } };
+    }
     if (!opts.graphOfConversation) return { error: "this engine has no Architect-to-graph mapping; run control is unavailable" };
     const name = await opts.graphOfConversation(id);
     return name ? { name } : { error: `no graph is owned by conversation ${id}` };
@@ -274,14 +279,21 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
         if ("error" in owner) return text(`error: ${owner.error}`, true);
         const name = owner.name;
         const rawGraph = await readJson<unknown>(join(opts.projectDir, ".graph", name, "graph.json"));
-        const graph = rawGraph ? loadGraph(rawGraph).graph : null;
-        if (!graph) return text(`error: graph "${name}" has no graph.json`, true);
+        const design = rawGraph ? loadGraph(rawGraph).graph : null;
+        if (!design) return text(`error: graph "${name}" has no graph.json`, true);
+        // A child Architect's nodes are qualified ids that only exist in the flattened graph.
+        const scope = owner.scope;
+        const graph = scope ? flattenGraph(design).graph : design;
         const state = await run.api.runView(name);
-        if (owner.prefix) {
-          // A child Architect sees only its subtree: same ids, same statuses, nothing outside the prefix.
-          const inScope = (id: string) => id.startsWith(owner.prefix!);
+        if (scope) {
+          // A child Architect sees only its subtree: exact membership, same ids and statuses, nothing outside.
+          const inScope = (id: string) => scope.nodes.has(id);
           const scopedGraph = { ...graph, nodes: graph.nodes.filter((n) => inScope(n.id)) };
-          const scopedState = state ? { ...state, nodes: Object.fromEntries(Object.entries(state.nodes).filter(([id]) => inScope(id))) } : state;
+          const scopedState = state ? {
+            ...state,
+            nodes: Object.fromEntries(Object.entries(state.nodes).filter(([id]) => inScope(id))),
+            inbox: state.inbox.filter((i) => inScope(i.node)),
+          } : state;
           if (a.node && !inScope(String(a.node))) return text(`error: node "${a.node}" is outside this subgraph's scope`, true);
           if (!a.node) return text(formatRunOverview(scopedGraph, scopedState));
           if (!scopedGraph.nodes.some((n) => n.id === a.node)) return text(formatUnknownNode(scopedGraph, a.node), true);
@@ -488,7 +500,7 @@ Do not write a chat reply for the user unless you need to say something that not
   /**
    * One run-control tool: resolves the graph, enforces a child Architect's scope, runs `act`, and logs the action.
    * `access: "parent"` tools (pause/resume/edit) stay with the graph Architect; scoped tools may target only
-   * node ids under the child's prefix.
+   * node ids in the child's exact subtree.
    */
   const controlTool = (name: string, description: string, parameters: any, act: (g: string, a: any) => Promise<{ title: string; details: string; reply: string } | { error: string }>, access: "parent" | "scoped" = "scoped") =>
     defineTool({
@@ -498,10 +510,10 @@ Do not write a chat reply for the user unless you need to say something that not
         try {
           const g = await ownerOf(api);
           if ("error" in g) return text(`error: ${g.error}`, true);
-          if (g.prefix) {
+          if (g.scope) {
             if (access === "parent") return text(`error: ${name} is only available to the graph Architect`, true);
             const target = typeof a.node === "string" ? a.node : undefined;
-            if (target !== undefined && !target.startsWith(g.prefix)) return text(`error: node "${target}" is outside this subgraph's scope`, true);
+            if (target !== undefined && !g.scope.nodes.has(target)) return text(`error: node "${target}" is outside this subgraph's scope`, true);
           }
           const done = await act(g.name, a);
           if ("error" in done) return text(`error: ${done.error}`, true);

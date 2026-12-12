@@ -70,7 +70,7 @@ export function createProjects(opts: ProjectsOptions): Projects {
       ensureSubgraphArchitect: async (name, node) => self ? (await ensureSubgraphArchitect(projectDir, name, node, self))?.conversationId ?? null : null,
       subgraphOfConversation: async (id) => {
         for (const name of await listArchitectNames(projectDir)) {
-          for (const [node, meta] of await listChildArchitects(projectDir, name)) if (meta.conversationId === id) return { graph: name, node, prefix: `${node}--` };
+          for (const [node, meta] of await listChildArchitects(projectDir, name)) if (meta.conversationId === id) return { graph: name, node };
         }
         return null;
       },

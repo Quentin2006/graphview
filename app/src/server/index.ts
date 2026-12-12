@@ -40,7 +40,7 @@ const engine = await createEngine({
   ensureSubgraphArchitect: async (name, node) => engineRef ? (await ensureSubgraphArchitect(projectDir, name, node, engineRef))?.conversationId ?? null : null,
   subgraphOfConversation: async (id) => {
     for (const name of await listArchitectNames(projectDir)) {
-      for (const [node, meta] of await listChildArchitects(projectDir, name)) if (meta.conversationId === id) return { graph: name, node, prefix: `${node}--` };
+      for (const [node, meta] of await listChildArchitects(projectDir, name)) if (meta.conversationId === id) return { graph: name, node };
     }
     return null;
   },

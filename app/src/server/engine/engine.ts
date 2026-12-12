@@ -47,7 +47,7 @@ export interface EngineOptions {
   projectDir: string;
   models: Models;
   /** Runtime settings: the default node model and the model list the Architect is told about. Optional (tests). */
-  settings?: Pick<SettingsService, "resolveNodeModel">;
+  settings?: Pick<SettingsService, "resolveNodeModel"> & Partial<Pick<SettingsService, "resolveNodeModels">>;
   /** Shared admission broker; omitted in tests and standalone engines. */
   scheduler?: GlobalScheduler;
   /** Defaults to ~/.local/share/graphview/<hash of the project path>. */
@@ -622,7 +622,7 @@ Do not write a chat reply for the user unless you need to say something that not
     ...(opts.gitRunner ? { gitRunner: opts.gitRunner } : {}),
     ...(opts.podmanRunner ? { podmanRunner: opts.podmanRunner } : {}),
     ...(opts.hookFiredPerGraph ? { hookFiredPerGraph: opts.hookFiredPerGraph } : {}),
-    ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel() } : {}),
+    ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel(), ...(opts.settings.resolveNodeModels ? { resolveNodeModels: () => opts.settings!.resolveNodeModels!() } : {}) } : {}),
     ...(opts.scheduler ? { scheduler: opts.scheduler, projectId: projectId(opts.projectDir) } : {}),
     // A raise becomes a hidden background turn of the graph's Architect (no Architect: the user handles it).
     ...(opts.conversationOfGraph ? {

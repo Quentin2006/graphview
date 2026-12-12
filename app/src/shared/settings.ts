@@ -287,10 +287,11 @@ export function checkRunPatch(patch: unknown): { ok: true; value: Partial<RunSet
   return errors.length ? { ok: false, errors } : { ok: true, value: value as Partial<RunSettings> };
 }
 
-/** The model roles a user can pick. null = not set (automatic). */
+/** The model roles a user can pick. null = not set (automatic). The Architect and default-node
+ * roles may hold an ordered fallback chain (A3); `effective` always resolves to one primary ref. */
 export interface ModelSettings {
-  architectModel: ModelRefString | null;
-  defaultNodeModel: ModelRefString | null;
+  architectModel: ModelRefString | ModelRefString[] | null;
+  defaultNodeModel: ModelRefString | ModelRefString[] | null;
   titleModel: ModelRefString | null;
   subagentModel: ModelRefString | null;
   /** The vision judge of browser verification (falls back to the node, then the Architect model). */
@@ -328,8 +329,8 @@ export interface SettingsPatch extends Partial<IsolationSettings> {
   run?: { [K in keyof RunSettings]?: RunSettings[K] | null };
   /** The whole workers list (absent leaves it untouched). */
   workers?: WorkerConfig[];
-  architectModel?: ModelRefString | null;
-  defaultNodeModel?: ModelRefString | null;
+  architectModel?: ModelRefString | ModelRefString[] | null;
+  defaultNodeModel?: ModelRefString | ModelRefString[] | null;
   titleModel?: ModelRefString | null;
   subagentModel?: ModelRefString | null;
   verifyModel?: ModelRefString | null;

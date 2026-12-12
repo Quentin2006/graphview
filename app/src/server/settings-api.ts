@@ -257,15 +257,18 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
   api.put("/settings", async (c) => {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object");
-    const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> & {
+    const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | string[] | null>> & {
       prBackend?: string; hostReview?: string; workers?: unknown; run?: Record<string, unknown>;
     } = {};
     const errors: string[] = [];
     for (const role of MODEL_ROLES) {
       const v = b[role];
       if (v === undefined) continue;
-      if (v !== null && typeof v !== "string") errors.push(`${role} must be a "provider/modelId" string or null`);
-      else patch[role] = v;
+      // The Architect/default-node roles also accept a fallback chain (A3); settings.update validates the refs.
+      const chainRole = role === "architectModel" || role === "defaultNodeModel";
+      if (v !== null && typeof v !== "string" && !(chainRole && Array.isArray(v)))
+        errors.push(chainRole ? `${role} must be a "provider/modelId" string, a chain of them, or null` : `${role} must be a "provider/modelId" string or null`);
+      else patch[role] = v as string | string[] | null;
     }
     if (b.prBackend !== undefined) {
       if (typeof b.prBackend !== "string" || !(PR_BACKENDS as readonly string[]).includes(b.prBackend))

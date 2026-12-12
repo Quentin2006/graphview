@@ -6,7 +6,7 @@ import { basename, join, resolve } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
 import { loadGraph, NODE_ID_RE, stripGlobalRunSettings, validateGraph } from "../shared/validate.ts";
-import type { Graph } from "../shared/types.ts";
+import { firstModelString, type Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
@@ -374,7 +374,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             ...(maxAttemptRaises.length ? { maxAttemptRaises } : {}),
             ...(open.length ? { userItems: open.map((i) => ({ id: i.id, node: i.node, ...(i.reason ? { reason: i.reason } : {}), text: i.text.slice(0, 300) })) } : {}),
             ...(recentActions.length ? { actions: recentActions } : {}),
-            model: graph.defaultModel ?? meta?.model, draft: false,
+            model: firstModelString(graph.defaultModel) ?? meta?.model, draft: false,
             ...(continuedFrom ? { continuedFrom } : {}),
             ...(legacy ? { legacy } : {}),
             lastActivity: files.lastActivity,
@@ -486,7 +486,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const graphMeta = await readMeta(name);
         return c.json({
           graph, title, live: await liveOf(name), proposal, skillProposals, knowledgeProposals, draft: false, architect: meta !== null,
-          architectModel: meta?.model ?? graph.defaultModel ?? "",
+          architectModel: meta?.model ?? firstModelString(graph.defaultModel) ?? "",
           ...(typeof graphMeta.lineage === "object" ? { lineage: graphMeta.lineage } : {}),
           ...(sample ? { sample: true } : {}),
           // Set when the graph uses removed features: shown read-only, never started or resumed.

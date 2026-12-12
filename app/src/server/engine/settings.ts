@@ -72,8 +72,9 @@ export const NO_MODEL_MESSAGE = "no model configured: open Settings";
 
 /** What settings.json holds (the legacy `defaultModel` is migrated away on load). */
 export interface Settings {
-  architectModel?: string;
-  defaultNodeModel?: string;
+  /** A single ref, or an ordered fallback chain (A3). */
+  architectModel?: string | string[];
+  defaultNodeModel?: string | string[];
   titleModel?: string;
   subagentModel?: string;
   verifyModel?: string;
@@ -206,7 +207,14 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
   const raw = JSON.parse(text) as Record<string, unknown>;
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("settings.json must be a JSON object");
   const settings: Settings = { customEndpoints: [] };
-  for (const role of MODEL_ROLES) if (WELL_FORMED(raw[role])) settings[role] = raw[role] as string;
+  for (const role of MODEL_ROLES) {
+    const v = raw[role];
+    // The Architect and default-node roles may hold a fallback chain (A3); keep its well-formed entries.
+    if ((role === "architectModel" || role === "defaultNodeModel") && Array.isArray(v)) {
+      const chain = v.filter(WELL_FORMED);
+      if (chain.length) settings[role] = chain as string[];
+    } else if (WELL_FORMED(v)) settings[role] = v as string;
+  }
   let migrated = false;
   if ("defaultModel" in raw) {
     migrated = true;
@@ -369,11 +377,21 @@ export class SettingsService {
     return formatModel(ref);
   }
 
+  /** A ref or an ordered fallback chain (A3, Architect/default-node roles only): validated refs, deduped. */
+  validateModelChain(value: unknown): string | string[] {
+    if (Array.isArray(value)) {
+      if (!value.length || value.length > 8) throw new SettingsError("a model chain must have 1-8 models");
+      const chain = [...new Set(value.map((v) => this.validateModel(v)))];
+      return chain.length === 1 ? chain[0]! : chain;
+    }
+    return this.validateModel(value);
+  }
+
   /**
    * Change the model roles, isolation and run settings. null clears a role (or resets a run setting to its default);
    * undefined leaves a field untouched.
    */
-  update(patch: Partial<Record<ModelRole, string | null>> & Partial<{
+  update(patch: Partial<Record<ModelRole, string | string[] | null>> & Partial<{
     prBackend: PrBackend; hostReview: HostReview; workers: WorkerConfig[]; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
   }>): Promise<Settings> {
     return this.#serial(async () => {
@@ -382,8 +400,11 @@ export class SettingsService {
       for (const role of MODEL_ROLES) {
         const v = patch[role];
         if (v === undefined) continue;
-        if (v === null || v === "") { delete next[role]; continue; }
-        try { next[role] = this.validateModel(v); } catch (e) { errors.push(`${role}: ${(e as Error).message}`); }
+        if (v === null || v === "" || (Array.isArray(v) && !v.length)) { delete next[role]; continue; }
+        try {
+          (next as Record<ModelRole, string | string[] | undefined>)[role] = role === "architectModel" || role === "defaultNodeModel"
+            ? this.validateModelChain(v) : this.validateModel(v);
+        } catch (e) { errors.push(`${role}: ${(e as Error).message}`); }
       }
       if (patch.prBackend !== undefined) {
         if ((PR_BACKENDS as readonly string[]).includes(patch.prBackend)) next.prBackend = patch.prBackend;
@@ -457,8 +478,11 @@ export class SettingsService {
   #clearRefs(next: Settings, endpointId: string, keep?: Set<string>): void {
     for (const role of MODEL_ROLES) {
       const v = next[role];
-      if (!v || !v.startsWith(`${endpointId}/`)) continue;
-      if (!keep || !keep.has(v.slice(endpointId.length + 1))) delete next[role];
+      const refs = Array.isArray(v) ? v : v ? [v] : [];
+      const kept = refs.filter((r) => !r.startsWith(`${endpointId}/`) || (keep?.has(r.slice(endpointId.length + 1)) ?? false));
+      if (kept.length === refs.length) continue;
+      if (!kept.length) delete next[role];
+      else (next as Record<ModelRole, string | string[] | undefined>)[role] = kept.length === 1 && !Array.isArray(v) ? kept[0] : kept;
     }
   }
 
@@ -574,9 +598,10 @@ export class SettingsService {
   async #resolve(order: readonly ModelRole[]): Promise<ModelRef> {
     for (const role of order) {
       const s = this.#data[role];
-      if (!s) continue;
-      const ref = parseModel(s);
-      if (this.#usable(ref)) return ref;
+      for (const one of Array.isArray(s) ? s : s ? [s] : []) {
+        const ref = parseModel(one);
+        if (this.#usable(ref)) return ref;
+      }
     }
     const sonnet = newestSonnet(this.#models);
     if (sonnet && (await this.#models.checkAuth("anthropic").catch(() => undefined))) return { provider: "anthropic", modelId: sonnet };
@@ -585,8 +610,27 @@ export class SettingsService {
     throw new Error(NO_MODEL_MESSAGE);
   }
 
+  /** The fallback chain (A3) for a role order: every usable explicit ref, deduped, in order. */
+  async #resolveChain(order: readonly ModelRole[]): Promise<ModelRef[]> {
+    const chain: ModelRef[] = [];
+    const seen = new Set<string>();
+    for (const role of order) {
+      const s = this.#data[role];
+      for (const one of Array.isArray(s) ? s : s ? [s] : []) {
+        const ref = parseModel(one);
+        if (!this.#usable(ref) || seen.has(formatModel(ref))) continue;
+        seen.add(formatModel(ref));
+        chain.push(ref);
+      }
+    }
+    return chain.length ? chain : [await this.#resolve(order)];
+  }
+
   resolveArchitectModel(): Promise<ModelRef> { return this.#resolve(["architectModel", "defaultNodeModel"]); }
   resolveNodeModel(): Promise<ModelRef> { return this.#resolve(["defaultNodeModel", "architectModel"]); }
+  /** Ordered fallback chains (A3); the single-model resolvers above return their first entry. */
+  resolveArchitectModels(): Promise<ModelRef[]> { return this.#resolveChain(["architectModel", "defaultNodeModel"]); }
+  resolveNodeModels(): Promise<ModelRef[]> { return this.#resolveChain(["defaultNodeModel", "architectModel"]); }
   resolveTitleModel(): Promise<ModelRef> { return this.#resolve(["titleModel", "defaultNodeModel", "architectModel"]); }
   /** The browser-verify judge: its own role, then the node model, then the Architect model. */
   resolveVerifyModel(): Promise<ModelRef> { return this.#resolve(["verifyModel", "defaultNodeModel", "architectModel"]); }

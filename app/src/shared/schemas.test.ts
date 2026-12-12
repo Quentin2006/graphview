@@ -240,6 +240,24 @@ describe("JSON schemas vs code", () => {
     }
   });
 
+  it("accepts model fallback chains (A3) in the schema and the validator, and rejects bad chains in both", () => {
+    const chained = {
+      name: "t", goal: "g", version: 1,
+      defaultModel: ["prov/primary", "prov/fallback"],
+      nodes: [node({ model: ["prov/primary", "prov/fallback", "prov/last"] })], edges: [],
+    };
+    expect(schemaErrs(graphSchema, chained)).toEqual([]);
+    expect(validateGraph(chained).ok).toBe(true);
+    for (const bad of [[], [42], ["a", "b", "c", "d", "e", "f", "g", "h", "i"], 42, [""], ["   "], ["prov/ok", ""], ["prov/ok", "   "], ["/model"], ["prov/"], ["no-slash"], ["pro v/model"], ["prov/mo del"], "", "   "]) {
+      const g = { ...chained, defaultModel: bad };
+      expect(schemaErrs(graphSchema, g).length, JSON.stringify(bad)).toBeGreaterThan(0);
+      expect(validateGraph(g).ok, JSON.stringify(bad)).toBe(false);
+      const gn = { ...chained, nodes: [node({ model: bad })] };
+      expect(schemaErrs(graphSchema, gn).length, JSON.stringify(bad)).toBeGreaterThan(0);
+      expect(validateGraph(gn).ok, JSON.stringify(bad)).toBe(false);
+    }
+  });
+
   it("accepts a valid hooks.json sample and rejects a handler with neither command nor url", () => {
     const ok = { $schema: "../docs/schemas/hooks.schema.json", events: {
       node_start: [{ command: "echo start" }],

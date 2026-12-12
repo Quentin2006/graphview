@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Graph, GraphEdge, GraphNode, JoinSpec } from "../shared/types.ts";
+import { firstModelString, type Graph, type GraphEdge, type GraphNode, type JoinSpec } from "../shared/types.ts";
 import type { SkillSummary } from "../shared/skills.ts";
 import { nodeKind, validateGraph } from "../shared/validate.ts";
 import { diffGraph, diffGraphAccess, type FieldChange, type GraphDiff } from "../shared/graphdiff.ts";
@@ -239,7 +239,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   const incomingCount = incident.filter((e) => e.to === node.id && e.from !== node.id).length;
   /** Advanced disclosure starts open iff a runtime field is already non-default at mount. */
   const [advOpen, setAdvOpen] = useState(() =>
-    draft.isolation === "host" || !!draft.model?.trim()
+    draft.isolation === "host" || !!firstModelString(draft.model)?.trim()
     || (Array.isArray(draft.skills) && draft.skills.length > 0)
     || (Array.isArray(draft.mounts) && draft.mounts.length > 0));
   const usedIn = new Set(incident.filter((e) => e.to === node.id).map((e) => e.from));
@@ -479,7 +479,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
           <summary>Advanced</summary>
           <div className="adv-body">
           <div className="f"><span>Model</span>
-            <ModelPicker compact allowAuto autoLabel="Auto (use my default model)" value={draft.model ?? null} models={models}
+            <ModelPicker compact allowAuto autoLabel="Auto (use my default model)" value={firstModelString(draft.model) ?? null} models={models}
               label="Node model" placeholder="Auto (use my default model)" disabled={locked}
               onChange={(r) => editDraft((d) => { const nd = { ...d }; if (r) nd.model = r; else delete nd.model; return nd; })} />
           </div>

@@ -105,7 +105,7 @@ afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
   app = undefined;
-  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION", "GV_TEST_SUBMIT_HOLD_MS"]) delete process.env[k];
+  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION", "GV_TEST_SUBMIT_HOLD_MS", "GV_TEST_SWITCH_HOLD_MS"]) delete process.env[k];
 });
 
 const agent = (id: string, directive: string, outputs: string[], check?: string): GraphNode => ({
@@ -365,6 +365,154 @@ describe("node conversation resume", () => {
     expect(flaky.state()).toBe(callsAtFail);
     expect(callsAtFail).toBeLessThan(5);
     expect(failed.nodes.a.status).toBe("failed");
+  }, 60_000);
+
+  it("A3: a retryable provider error switches to the next fallback model, records it, and completes", async () => {
+    const probe = flakyModels(0);
+    const primary = `${probe.model.provider}/${probe.model.modelId}`;
+    const fallback = `${probe.otherModel.provider}/${probe.otherModel.modelId}`;
+    const node = agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"]);
+    node.model = [primary, fallback];
+    await setup(graphOf([node]), 1, false, MODEL_ERROR);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.attempt).toBe(1);
+    expect(done.nodes.a.resumes ?? 0).toBe(0); // a switch spends no resume budget
+    expect(done.nodes.a.model).toBe(fallback);
+    expect(done.nodes.a.modelSwitches).toHaveLength(1);
+    expect(done.nodes.a.modelSwitches![0]).toMatchObject({ from: primary, to: fallback });
+    expect(done.nodes.a.modelSwitches![0]!.reason).toContain(MODEL_ERROR);
+    expect(Number.isFinite(Date.parse(done.nodes.a.modelSwitches![0]!.at))).toBe(true);
+    // The switch is on the persisted node record, not just the live view.
+    const stored = await storedNode("g", "a");
+    expect(stored.modelSwitches).toHaveLength(1);
+    expect(stored.modelSwitches[0]).toMatchObject({ from: primary, to: fallback });
+    expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe("ok");
+  }, 60_000);
+
+  it("A3: a non-retryable auth error does not switch models", async () => {
+    const probe = flakyModels(0);
+    const primary = `${probe.model.provider}/${probe.model.modelId}`;
+    const fallback = `${probe.otherModel.provider}/${probe.otherModel.modelId}`;
+    const node = agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"]);
+    node.model = [primary, fallback];
+    await setup(graphOf([node]), 100, false, "401 Unauthorized: invalid API key");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("node terminally failed", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "failed" ? v : null;
+    });
+    const settled = (await view("g"))!;
+    expect(settled.nodes.a.modelSwitches).toBeUndefined();
+    expect(settled.nodes.a.model).toBe(primary);
+    const stored = await storedNode("g", "a");
+    expect(stored.modelSwitches ?? []).toEqual([]);
+  }, 60_000);
+
+  const chainSetup = async (directive = "WRITE result.txt|ok; BASH sleep 3; SUBMIT") => {
+    const probe = flakyModels(0);
+    const primary = `${probe.model.provider}/${probe.model.modelId}`;
+    const fallback = `${probe.otherModel.provider}/${probe.otherModel.modelId}`;
+    const node = agent("a", directive, ["result.txt"]);
+    node.model = [primary, fallback];
+    await setup(graphOf([node]), 1, false, MODEL_ERROR);
+    return { primary, fallback };
+  };
+  const untilSwitched = () => until("fallback switch recorded", async () => {
+    const v = await view("g");
+    return v?.nodes.a?.modelSwitches?.length === 1 && v.nodes.a.conversationId ? v : null;
+  });
+
+  it("A3: pause/Run after a fallback switch keeps the conversation and its switched model", async () => {
+    const { fallback } = await chainSetup();
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const switched = await untilSwitched();
+    const id = switched.nodes.a.conversationId!;
+    expect(switched.nodes.a.model).toBe(fallback);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    const paused = await storedNode("g", "a");
+    expect(paused.conversationId).toBe(id);
+    expect(paused.modelChainIndex).toBe(1);
+    expect(paused.conversationModel).toBe(fallback);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.conversationId).toBe(id); // not discarded for a fresh primary conversation
+    expect(done.nodes.a.model).toBe(fallback);
+    expect(done.nodes.a.modelSwitches).toHaveLength(1);
+    expect(done.nodes.a.attempt).toBe(1);
+  }, 60_000);
+
+  it("A3: Retry after a fallback switch continues the same conversation on the switched model", async () => {
+    const { fallback } = await chainSetup();
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const switched = await untilSwitched();
+    const id = switched.nodes.a.conversationId!;
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    const retried = await storedNode("g", "a");
+    expect(retried.conversationId).toBe(id);
+    expect(retried.modelChainIndex).toBe(1);
+    expect(retried.conversationModel).toBe(fallback);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.conversationId).toBe(id);
+    expect(done.nodes.a.model).toBe(fallback);
+    expect(done.nodes.a.modelSwitches).toHaveLength(1);
+  }, 60_000);
+
+  it("A3: the per-provider breaker keys a kept conversation on its switched model, not the chain primary", async () => {
+    const { fallback } = await chainSetup();
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const switched = await untilSwitched();
+    const id = switched.nodes.a.conversationId!;
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    // The kept conversation now runs on the fallback; cool the fallback provider down.
+    // (Pause clears cooldowns, so inject this one directly into the paused run doc,
+    // with no engine owning the doc, then reopen the engine.)
+    await engine!.close();
+    await withRunDoc("g", (doc: any) => {
+      doc.providerCooldowns = { [fallback]: new Date(Date.now() + 30_000).toISOString() };
+    });
+    engine = await createEngine({ projectDir: dir, dataDir, models: flaky.models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: flaky.model });
+    expect((await view("g"))!.providerCooldowns).toEqual({ [fallback]: expect.any(String) });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await sleep(2_000); // a breaker keyed on the primary would have started the node by now
+    const held = (await view("g"))!;
+    expect(held.nodes.a.status).toBe("waiting");
+    expect(held.nodes.a.conversationId).toBe(id);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200); // pause drops the cooldown
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.conversationId).toBe(id);
+    expect(done.nodes.a.model).toBe(fallback);
+  }, 60_000);
+
+  it("A3: a Pause between the switch commit and configure rolls the switch back off the record", async () => {
+    process.env.GV_TEST_SWITCH_HOLD_MS = "3000";
+    const { primary, fallback } = await chainSetup("WRITE result.txt|ok; SUBMIT");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const switched = await untilSwitched();
+    const id = switched.nodes.a.conversationId!;
+    expect(switched.nodes.a.model).toBe(fallback);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    await sleep(3_500); // past the hold: configure is skipped and the commit is rolled back
+    const rolled = await storedNode("g", "a");
+    expect(rolled.conversationId).toBe(id);
+    expect(rolled.modelChainIndex).toBe(0);
+    expect(rolled.conversationModel).toBe(primary);
+    expect(rolled.modelSwitches ?? []).toEqual([]);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.conversationId).toBe(id);
+    expect(done.nodes.a.model).toBe(primary);
+    expect(done.nodes.a.modelSwitches ?? []).toEqual([]);
+    expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe("ok");
   }, 60_000);
 
   it("a recovered transient error is not shown on a later terminal failure", async () => {

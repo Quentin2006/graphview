@@ -271,6 +271,30 @@ describe("PUT /settings", () => {
     expect((await call("GET", "/settings")).body.architectModel).toBe("my-gateway/other"); // unchanged by failures
   });
 
+  it("accepts fallback chains for the architect/default-node roles only, and validates their refs", async () => {
+    await call("POST", "/endpoints", endpointBody({ keyless: true }));
+    const chain = ["my-gateway/other", "my-gateway/free-model"];
+    const ok = await call<SettingsView>("PUT", "/settings", { architectModel: chain, defaultNodeModel: chain });
+    expect(ok.status).toBe(200);
+    expect(ok.body.architectModel).toEqual(chain);
+    expect(ok.body.defaultNodeModel).toEqual(chain);
+    expect((await call<SettingsView>("GET", "/settings")).body.architectModel).toEqual(chain); // persisted
+    expect(ok.body.effective.architectModel).toBe("my-gateway/other");
+
+    for (const bad of [
+      { architectModel: ["my-gateway/ghost"] }, { architectModel: [""] }, { architectModel: ["   "] },
+      { architectModel: ["my-gateway/other", "nonsense"] }, { defaultNodeModel: [7] },
+      { titleModel: chain }, { subagentModel: chain }, { verifyModel: chain },
+    ]) {
+      const r = await call("PUT", "/settings", bad);
+      expect(r.status, JSON.stringify(bad)).toBe(400);
+      expect(Array.isArray(r.body.errors) && r.body.errors.length).toBeTruthy();
+    }
+    expect((await call("GET", "/settings")).body.architectModel).toEqual(chain); // unchanged by failures
+    // null still clears a chain role.
+    expect((await call<SettingsView>("PUT", "/settings", { architectModel: null })).body.architectModel).toBeNull();
+  });
+
   it("trims a model ref's parts and rejects whitespace inside them", async () => {
     await call("POST", "/endpoints", endpointBody({ keyless: true }));
     const ok = await call<SettingsView>("PUT", "/settings", { architectModel: "my-gateway / other" });

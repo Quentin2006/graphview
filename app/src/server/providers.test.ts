@@ -203,6 +203,28 @@ describe("model fallback order", () => {
     expect(await settings.resolveTitleModel()).toEqual({ provider: "anthropic", modelId: sonnet });
   });
 
+  it("fallback chains (A3): stored in order, resolved in order, single refs unchanged", async () => {
+    const { settings } = make();
+    await settings.addEndpoint(ep());
+    await settings.update({ defaultNodeModel: ["local-lm-studio/qwen3-coder", "local-lm-studio/llama-3"] });
+    expect(settings.get().defaultNodeModel).toEqual(["local-lm-studio/qwen3-coder", "local-lm-studio/llama-3"]);
+    expect(await settings.resolveNodeModels()).toEqual([
+      { provider: "local-lm-studio", modelId: "qwen3-coder" },
+      { provider: "local-lm-studio", modelId: "llama-3" },
+    ]);
+    // The single-model resolvers still return the primary, and effective() too.
+    expect(await settings.resolveNodeModel()).toEqual({ provider: "local-lm-studio", modelId: "qwen3-coder" });
+    expect((await settings.effective()).defaultNodeModel).toBe("local-lm-studio/qwen3-coder");
+    // Chains survive a settings.json round-trip, and only the two chain roles accept them.
+    const again = make();
+    expect(again.settings.get().defaultNodeModel).toEqual(["local-lm-studio/qwen3-coder", "local-lm-studio/llama-3"]);
+    await expect(settings.update({ titleModel: ["local-lm-studio/qwen3-coder"] })).rejects.toBeInstanceOf(SettingsError);
+    await expect(settings.update({ defaultNodeModel: ["local-lm-studio/ghost"] })).rejects.toThrow(/no model/);
+    await settings.update({ defaultNodeModel: "local-lm-studio/llama-3" });
+    expect(settings.get().defaultNodeModel).toBe("local-lm-studio/llama-3");
+    expect(await settings.resolveNodeModels()).toEqual([{ provider: "local-lm-studio", modelId: "llama-3" }]);
+  });
+
   it("a saved model that no longer exists is skipped", async () => {
     const { settings } = make();
     await settings.addEndpoint(ep());

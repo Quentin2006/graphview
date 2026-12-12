@@ -1,6 +1,6 @@
 import "./panel.css";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from "react";
-import type { Graph, GraphNode } from "../shared/types.ts";
+import { firstModelString, type Graph, type GraphNode } from "../shared/types.ts";
 import type { SkillProposal, SkillSummary } from "../shared/skills.ts";
 import type { KnowledgeProposal } from "../shared/knowledge.ts";
 import type { LibrarySummary } from "../shared/library.ts";
@@ -661,7 +661,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
   const [sendMode, setSendMode] = useState<"queue" | "interrupt">("queue");
   const scroll = useStickyScroll(items, proposal ?? queue.visible, graph.name, actions?.length);
   useEffect(() => { setPicked(null); setModelError(""); }, [graph.name, architectModel]);
-  const model = picked ?? (architectModel || graph.defaultModel || null);
+  const model = picked ?? (architectModel || firstModelString(graph.defaultModel) || null);
 
   const changeModel = async (ref: string | null) => {
     if (readOnly || !ref || ref === model || modelBusy) return;
@@ -900,7 +900,7 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
   useEffect(() => {
     const ac = new AbortController();
     getSettings(ac.signal)
-      .then((s) => setInitial(s.architectModel ?? s.effective.architectModel ?? null))
+      .then((s) => setInitial(firstModelString(s.architectModel) ?? firstModelString(s.effective.architectModel) ?? null))
       .catch(() => { /* the server resolves the default itself */ });
     return () => ac.abort();
   }, []);
@@ -1427,7 +1427,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   const modelEditable = !readOnly && !editing && (nodeKind(node) === "agent" || nodeKind(node) === "join")
     && (status === "waiting" || status === "failed");
   const changeModel = async (ref: string | null) => {
-    if (!modelEditable || modelBusy || ref === (node.model ?? null)) return;
+    if (!modelEditable || modelBusy || ref === (firstModelString(node.model) ?? null)) return;
     setModelBusy(true); setModelError("");
     try { await client.setNodeModel(graph.name, node.id, ref); onAction(); }
     catch (e) { setModelError(errText(e)); }
@@ -1548,13 +1548,14 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           {usage && <span className={"kindusage metapart" + (live?.budget === "warn" ? " warn" : live?.budget === "stop" ? " stop" : "")} title={usageTitle(live?.usage)}>{usage}</span>}
           {live?.workspace && live.workspace !== "main" && <span className="kindws metapart">{live.workspace}</span>}
           {legacyTimeout !== undefined && <span className="metapart">timeout {legacyTimeout}s</span>}
-          {!node.model && modelEditable && graph.defaultModel && <span className="metapart">default {modelShort(graph.defaultModel, models)}</span>}
+          {!node.model && modelEditable && graph.defaultModel && <span className="metapart">default {modelShort(firstModelString(graph.defaultModel)!, models)}</span>}
           {!legacyCommand && <span className="metapart">{modelEditable
-            ? <ModelPicker compact allowAuto autoLabel="Auto" value={node.model ?? null} models={models}
+            ? <ModelPicker compact allowAuto autoLabel="Auto" value={firstModelString(node.model) ?? null} models={models}
                 onChange={(r) => void changeModel(r)} onAddModel={(invoker) => onOpenSettings?.("models", invoker)}
                 disabled={modelBusy || !!modelsError} label="Node model" />
-            : <ModelPicker compact value={node.model ?? graph.defaultModel ?? null} models={models}
+            : <ModelPicker compact value={firstModelString(node.model) ?? firstModelString(graph.defaultModel) ?? null} models={models}
                 onChange={() => {}} disabled label="Node model (read-only)" placeholder="Auto" />}</span>}
+          {!!live?.modelSwitches?.length && <span className="metapart" title={`${live.modelSwitches.map((s) => `${s.from} → ${s.to} (${s.reason}, ${s.at})`).join("\n")}`}>model switched {(() => { const s = live.modelSwitches[live.modelSwitches.length - 1]!; return `${modelShort(s.from, models)} → ${modelShort(s.to, models)}`; })()}</span>}
           {!!node.skills?.length && node.skills.map((s) => <span className="pill" key={s}>{s}</span>)}
           {!!node.skills?.length && (kind === "agent" || kind === "join") && <span className="metapart">Default skills also apply</span>}
         </div>}

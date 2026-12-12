@@ -32,7 +32,7 @@ import { Palette, type PaletteAction } from "./Palette.tsx";
 import { panelInbox, usageAmountLabel, usageTitle } from "./kinds.ts";
 import { isNeverRunGraph, pruneProjectLists, searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
 import type { LibrarySummary, PartEntry } from "../shared/library.ts";
-import type { Graph } from "../shared/types.ts";
+import { firstModelString, type Graph } from "../shared/types.ts";
 
 const LS_CURRENT = "graphview:current";
 const LS_PANEL_W = "graphview:panel-w";
@@ -2251,7 +2251,7 @@ export function App() {
             actions={effLive?.actions ?? []} raises={inbox.filter((i) => i.kind === "raise" && i.to === "architect")}
             skillProposals={data.skillProposals ?? []}
             knowledgeProposals={data.knowledgeProposals ?? []}
-            hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
+            hasArchitect={data.architect !== false} architectModel={data.architectModel || firstModelString(graph.defaultModel)}
             referencedNodes={referencedIds.flatMap((id) => { const n = graph.nodes.find((x) => x.id === id); return n ? [{ id: n.id, title: n.title }] : []; })}
             onRemoveReferenced={(id) => setRefsState((prev) => ({ ...prev, ids: prev.ids.filter((x) => x !== id) }))}
             onClearReferenced={() => setRefsState((prev) => ({ ...prev, ids: [] }))}

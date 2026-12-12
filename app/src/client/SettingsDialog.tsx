@@ -776,8 +776,8 @@ export function mergeSettingsForRole(prev: SettingsView | null, next: SettingsVi
   const out: SettingsView = { ...next, effective: { ...next.effective } };
   const chainStale = stale.has("architectModel") || stale.has("defaultNodeModel");
   for (const r of MODEL_ROLES) {
-    if (stale.has(r)) out[r] = prev[r];
-    if (chainStale || stale.has(r)) out.effective[r] = prev.effective[r];
+    if (stale.has(r)) (out as Record<ModelRole, unknown>)[r] = prev[r];
+    if (chainStale || stale.has(r)) (out.effective as Record<ModelRole, unknown>)[r] = prev.effective[r];
   }
   return out;
 }
@@ -838,10 +838,12 @@ function ModelsTab({ settings, models, onSettings, onChanged, focusAccount = nul
   const scrollToEndpoints = () => {
     try { document.getElementById("settings-models-endpoints")?.scrollIntoView(); } catch { /* jsdom/headless: no scroll */ }
   };
+  // A stored chain shows its primary here; picking a model replaces the chain with that single ref.
+  const primaryRef = (v: string | string[] | null): string | null => Array.isArray(v) ? (v[0] ?? null) : v;
   const renderRole = (r: RoleDef) => {
     if (!settings) return null;
     const st = status[r.role];
-    const eff = nameOf(settings.effective[r.role]);
+    const eff = nameOf(primaryRef(settings.effective[r.role]));
     return (
       <div className="set-row" key={r.role}>
         <div className="set-row-label">
@@ -850,7 +852,7 @@ function ModelsTab({ settings, models, onSettings, onChanged, focusAccount = nul
           {settings[r.role] === null && eff && <div className="set-help">Currently: {eff}</div>}
         </div>
         <div className="set-row-ctl">
-          <ModelPicker value={settings[r.role]} models={models} allowAuto autoLabel={r.autoLabel} label={r.label}
+          <ModelPicker value={primaryRef(settings[r.role])} models={models} allowAuto autoLabel={r.autoLabel} label={r.label}
             onChange={(ref) => void change(r.role, ref)} />
           <span className={`set-saved${st ? ` ${st}` : ""}`} role="status" aria-live="polite">
             {st === "saving" ? "Saving…" : st === "saved" ? "Saved" : st === "failed" ? "Failed" : ""}

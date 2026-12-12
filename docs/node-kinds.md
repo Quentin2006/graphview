@@ -7,8 +7,10 @@
 ### Graph root
 
 ```jsonc
-{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "services": Service[]?, "nodes": Node[], "edges": Edge[] }
+{ "name": string, "goal": string, "version": integer, "defaultModel": ModelChain?, "services": Service[]?, "nodes": Node[], "edges": Edge[] }
 ```
+
+A model field (`defaultModel`, node `model`) is a *model chain*: one `"provider/modelId"` string, or an ordered fallback chain `[primary, fallback1, …]` of 1–8 refs. The settings' `architectModel` and `defaultNodeModel` accept the same shapes. When a node call fails with a retryable provider error (rate limit / quota, overloaded, 5xx, network), the run switches that node's conversation to the next chain entry in place and records `{from, to, reason, at}` on the node run; the node panel shows the latest switch. Non-retryable failures (auth, context length, invalid request, abort) never switch. When the chain is exhausted the previous behaviour applies (resumes, quota parking, then failure).
 
 `services` declares seeded sidecars (`{ "kind": "postgres" | "redis", "seed"?: string }`, at most one per kind and 2 total). A `seed` is a repo-relative literal file path (no glob or directory; `.sql` for postgres). Services need at least one container agent or join and are rejected on host nodes.
 
@@ -26,7 +28,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `output.summary` | boolean | **yes** | Must be `true` |
 | `output.check` | string \| null | no | Shell command run before `submit_output` accepts result |
 | `kind` | `"agent"\|"condition"\|"join"\|"milestone"\|"subgraph"` | no | Default `"agent"` when omitted |
-| `model` | string | no | Per-node model override; falls back to graph then engine default |
+| `model` | string \| string[] | no | Per-node model override (a fallback chain of 1–8 refs is allowed, see below); falls back to graph then engine default |
 | `join` | JoinSpec | cond. yes | Required on join nodes |
 | `condition` | ConditionSpec | cond. yes | Required on condition nodes |
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |

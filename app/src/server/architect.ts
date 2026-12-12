@@ -15,7 +15,7 @@ import type { LibraryEntry, LibraryKind, LibraryOrigin } from "../shared/library
 import { librarySecretProblem, type LibraryStore } from "./library.ts";
 import { SkillStore } from "./skills.ts";
 import type { KnowledgeStore } from "./knowledge.ts";
-import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
+import { firstModelString, type Graph, type GraphEdge, type GraphNode, type ModelChain } from "../shared/types.ts";
 import type { ChatImage, Engine, ProposeResult } from "./engine/engine.ts";
 import { extensionOf, loadAsBase64, readUpload, writeBinaryAtomic } from "./uploads.ts";
 import { projectDataDir, projectId } from "./engine/paths.ts";
@@ -166,7 +166,7 @@ export function ensureSubgraphArchitect(
     const node = graph ? subgraphNodeOf(graph, nodeId) : undefined;
     if (!graph || !node?.subgraph) return null;
     const parent = await readArchitect(projectDir, name).catch(() => null);
-    const model = parent?.model ?? graph.defaultModel;
+    const model = parent?.model ?? firstModelString(graph.defaultModel);
     if (!model) return null;
     const goal = [
       node.subgraph.graph.goal,
@@ -229,7 +229,7 @@ export interface ProposeDeps {
  * then validateGraph. `tool` names the tool the error text tells the Architect to call again.
  */
 async function checkCandidate(
-  projectDir: string, name: string, raw: Record<string, unknown>, current: Graph | null, nodeDefault: string, deps: ProposeDeps, tool: string,
+  projectDir: string, name: string, raw: Record<string, unknown>, current: Graph | null, nodeDefault: ModelChain, deps: ProposeDeps, tool: string,
 ): Promise<{ ok: true; graph: Graph } | { ok: false; text: string }> {
   const candidate: Record<string, unknown> = { ...raw };
   if (typeof candidate.name === "string" && candidate.name !== name) {
@@ -243,8 +243,11 @@ async function checkCandidate(
     const available = (await deps.models.getAvailable().catch(() => [])).map((m) => `${m.provider}/${m.id}`);
     const problems: string[] = [];
     for (const n of candidate.nodes) {
-      if (!isObj(n) || n.model === undefined || typeof n.model !== "string") continue; // other shapes: validateGraph reports them
-      if (!available.includes(n.model)) problems.push(`node "${String(n.id)}": model "${n.model}" is not one of the available models`);
+      if (!isObj(n) || n.model === undefined) continue; // other shapes: validateGraph reports them
+      const refs = typeof n.model === "string" ? [n.model] : Array.isArray(n.model) ? n.model.filter((m): m is string => typeof m === "string") : [];
+      for (const ref of refs) {
+        if (!available.includes(ref)) problems.push(`node "${String(n.id)}": model "${ref}" is not one of the available models`);
+      }
     }
     if (problems.length) {
       return {

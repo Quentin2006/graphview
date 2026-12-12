@@ -111,6 +111,7 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
 - `~/.config/graphview/settings.json`: no secrets. Fields:
   - `architectModel`: the Architect's model, as `provider/modelId`.
   - `defaultNodeModel`: the model nodes use unless a graph or node picks another.
+  - Model fallback chains: `architectModel`, `defaultNodeModel`, a graph's `defaultModel`, and a node's `model` each accept either one `provider/modelId` string or an ordered array `[primary, fallback1, …]` (1–8 entries) in `settings.json` / `graph.json`. When a node call fails with a retryable provider error (rate limit, overloaded, 5xx, network outage), the node switches to the next model in its chain — same conversation, work intact — and the switch (`from`, `to`, reason, time) is recorded on the run and shown in the node panel. Auth, context-length and other non-retryable errors do not switch. The Settings pickers edit a single model (picking one replaces a chain); write chains by hand in `settings.json` / `graph.json`, or via the settings API.
   - `titleModel`: the model that names new graphs (falls back to `defaultNodeModel`, then `architectModel`).
   - `subagentModel`: the model subagents use (falls back to the catalog's Savant, then the parent node's model, then `defaultNodeModel`).
   - `verifyModel`: the vision model that judges browser-verification screenshots (falls back to `defaultNodeModel`, then `architectModel`).

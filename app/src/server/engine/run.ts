@@ -6,7 +6,7 @@ import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
-import { arr, bool, num, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { arr, bool, int, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import {
   CompactionTask, ConversationIdle, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, hook,
   type Extension, type Harness, type Task, ROOT_CONVERSATION_ID, InboxDoc, LiveDoc, SubmissionSettled, ToolTask, UsageDoc,
@@ -26,7 +26,7 @@ import {
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import type { ArchitectAction, AskOption, BugbotState, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
@@ -46,7 +46,7 @@ import {
   type ForkDoc, type GraphSetup, type WorkspaceMap,
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
-import { graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
+import { bugbotInstructions, bugbotMessage, findingOwner, graphPrBody, graphPrInstructions, graphPrMessage, parseBugbotFindings, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
 import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
@@ -362,6 +362,8 @@ export type NodeRunRec = {
   usageArchived: NodeUsage;
   /** The exact patch shown to the visible milestone conversation. */
   reviewSnapshot: ReviewSnapshot | null;
+  /** Milestone only: Bugbot's review of the current graph diff; null when disabled or not run yet. */
+  bugbot: BugbotState | null;
   /** Feedback from a raise, keyed by patch; not a pending verdict or signal. */
   rejectedReview: { diffKey: string; details: string } | null;
   /** Parked milestone-parent merge conflict: the resolver worktree awaiting resolution; null when none. */
@@ -736,6 +738,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     usage: r.usage ? normalizeNodeUsage(r.usage) : null,
     usageArchived: normalizeNodeUsage(r.usageArchived),
     reviewSnapshot: r.reviewSnapshot ?? null,
+    bugbot: r.bugbot ?? null,
     rejectedReview: r.rejectedReview ?? null,
     milestoneResolver: r.milestoneResolver ?? null,
     checkpointStartSha: r.checkpointStartSha ?? null,
@@ -1205,8 +1208,8 @@ export interface RunApi {
   watchRun(name: string, listener: (run: LiveRunState | null) => void): Promise<() => Promise<void>>;
   answerQuestion(name: string, node: string, taskId: number, text: string): Promise<boolean>;
   decideHeld(name: string, node: string, taskId: number, allow: boolean): Promise<boolean>;
-  /** Re-run a node: by default continue its conversation; `fresh: true` starts a new one. */
-  retryNode(name: string, node: string, opts?: { fresh?: boolean }): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Re-run a node: by default continue its conversation; `fresh: true` starts a new one; `note` is the continuation text. */
+  retryNode(name: string, node: string, opts?: { fresh?: boolean; note?: string }): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Re-run a node and its transitive downstream over forward edges (upstream untouched), then start the run. Target attempt+1 like retry (only if it had attempts); downstream attempt resets to 0 and conversations are discarded (usage folded). No run record yet: behaves like startRun. Refused while the graph is running; `unknown` for a missing graph/node. Previous lane outputs remain on disk until overwritten. */
   runFromNode(name: string, node: string): Promise<{ ok: true; reset: string[] } | { ok: false; error: string; unknown?: boolean }>;
   /** Rewind a container lane's files to its current-attempt start checkpoint and discard its conversation (fresh-retry style), leaving the node waiting and retry-ready. Refused for a done node (downstream may have built on it), while the graph or a lane-mate is running. */
@@ -1223,6 +1226,10 @@ export interface RunApi {
    * message left queued in pi.inbox. A node that finished during the interrupt is dropped, never resurrected.
    */
   sendNodeMessage(name: string, node: string, text: string, mode?: "queue" | "interrupt"): Promise<{ ok: true } | { ok: false; reason: "unknown" | "not_running" | "question" | "held"; error: string }>;
+  /** Route one Bugbot finding to the node that owns its file (steer a running node, continue a finished one), marking it fixed. */
+  fixBugbotFinding(name: string, node: string, findingId: string): Promise<{ ok: true; target: string; delivered: "steered" | "continued" } | { ok: false; error: string }>;
+  /** Hide one Bugbot finding from the milestone panel. */
+  dismissBugbotFinding(name: string, node: string, findingId: string): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Architect: a complete graph.json was just written by edit_graph. Cancels running nodes that were deleted and schedules new ones. */
   syncGraph(name: string): Promise<{ removed: string[]; added: string[] }>;
   /** Architect: let a held (or needs-user) node continue in its own conversation. Refused for any other status. */
@@ -2771,7 +2778,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       return { text: r.output[0]!.text };
     },
     fetchRemoteBase, commitResolverTree, resolverStatus, joinHeads, applyJoinBranches,
-    autoReviewHost, recordHostReviewAllow, signalGateAllow, transcriptTail,
+    autoReviewHost, recordHostReviewAllow, signalGateAllow, transcriptTail, runBugbotReview,
   });
 
   async function nodeToolCtx(conversationId: number): Promise<NodeToolContext | null> {
@@ -3074,12 +3081,38 @@ export function createRunEngine(opts: RunEngineOptions): {
     },
   });
 
+  /** Live Bugbot conversations by id: the findings submit_bugbot recorded (null until it calls). */
+  const bugbotRuns = new Map<number, { findings: BugbotState["findings"] | null }>();
+
+  const submitBugbot = defineTool({
+    name: "submit_bugbot",
+    description: "Record Bugbot's findings for the reviewed diff. Call exactly once; pass an empty list when the diff is clean.",
+    parameters: obj({ findings: arr(obj({
+      severity: str({ description: "high, medium or low" }),
+      file: str({ description: "Project-relative path the finding is on." }),
+      line: opt(int({ minimum: 1 })),
+      title: str(),
+      explanation: str(),
+      suggestedFix: str(),
+    })) }),
+    replay: "safe",
+    execute: async (args, api) => {
+      const state = bugbotRuns.get(Number(api.conversationId));
+      if (!state) return text("submit_bugbot is only available inside a Bugbot review conversation.", true);
+      if (state.findings) return text("Findings were already recorded.");
+      const parsed = parseBugbotFindings(args.findings);
+      if (!parsed.ok) return text(parsed.error, true);
+      state.findings = parsed.findings;
+      return text(`Recorded ${parsed.findings.length} finding(s).`);
+    },
+  });
+
   /** Installed by engine.ts alongside graphview-node; reviewers select it (by name, via this
    *  object) and pi-durable resolves its tools from the registry. An inline-only extension at
    *  createConversation never takes effect: names are stored, objects are not. */
   const hostReviewExtension = defineExtension({
     name: "graphview-host-review",
-    tools: [confinedReadTool, submitReview] as any,
+    tools: [confinedReadTool, submitReview, submitBugbot] as any,
   });
 
   /** Default reviewer: a fresh ownerless pi-durable conversation with read + submit_review tools
@@ -3170,6 +3203,74 @@ export function createRunEngine(opts: RunEngineOptions): {
     try {
       await api.commit(async (tx: any) => { await tx.signal(api.taskId as never, GateDecision, key, { allow: true }); }, context);
     } catch { /* the allow still applies to this execution; a replay would simply re-review */ }
+  }
+
+  // ---- Bugbot: an optional pre-approval review of a milestone's combined diff --------------
+
+  const bugbotTimeoutMs = (): number => {
+    if (testMode() && process.env.GV_BUGOT_TIMEOUT_MS) {
+      const n = Number(process.env.GV_BUGOT_TIMEOUT_MS);
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+    return 300_000;
+  };
+
+  /** The node's pinned Bugbot model, else the milestone's usual resolution (graph default or settings). */
+  async function bugbotModelFor(node: GraphNode, graph: Graph): Promise<ModelRef | string> {
+    const spec = typeof node.bugbot === "object" && node.bugbot ? node.bugbot : null;
+    if (spec?.model) {
+      let ref: ModelRef;
+      try { ref = parseModel(spec.model); } catch (e) { return `Bugbot failed: ${(e as Error).message}`; }
+      if (opts.models && !opts.models.getModel(ref.provider, ref.modelId))
+        return `Bugbot failed: model ${spec.model} is not available.`;
+      return ref;
+    }
+    const resolved = await resolveModelFor(node, graph);
+    return typeof resolved === "string" ? `Bugbot failed: ${resolved}` : resolved;
+  }
+
+  /** One read-only reviewer conversation over the patch. Never throws: malformed output, a timeout
+   *  or a model error becomes a failed state the approval can still be decided on (visibly). */
+  async function runBugbotReview(req: {
+    graph: string; node: GraphNode; base: string; head: string; diffKey: string;
+    parentConversationId: number | null; signal?: AbortSignal;
+  }): Promise<BugbotState> {
+    const failed = (error: string): BugbotState => ({ diffKey: req.diffKey, status: "failed", findings: [], error });
+    if (req.signal?.aborted) return failed("Bugbot failed: the run was stopped.");
+    const graph = await readGraph(req.graph);
+    if (!graph) return failed("Bugbot failed: the graph could not be read.");
+    const review = await reviewSnapshot(projectDir, req.base, req.head, gitRunner);
+    if (!review.ok) return failed(`Bugbot failed: ${review.error}`);
+    const model = await bugbotModelFor(req.node, graph);
+    if (typeof model === "string") return failed(model);
+    let conv: Awaited<ReturnType<typeof harness.createConversation>>;
+    try {
+      conv = await harness.createConversation({
+        ownership: { kind: "ownerless" },
+        agent: { model, instructions: bugbotInstructions(), cwd: projectDir, extensions: [hostReviewExtension] as any },
+      }, ctx);
+    } catch (e) {
+      return failed(`Bugbot failed: ${(e as Error).message}`);
+    }
+    const convId = Number(conv.id);
+    bugbotRuns.set(convId, { findings: null });
+    setNodeFileRoots(convId, { readRoots: [projectDir], writeRoots: [] });
+    try {
+      await conv.submit({ type: "input", content: bugbotMessage({ graph, node: req.node, patch: review.patch, base: req.base, head: req.head }) }, ctx);
+      const outcome = await waitWithTimeoutSignal(conv.waitForIdle(ctx), bugbotTimeoutMs(), req.signal);
+      if (outcome !== "idle") await conv.abort(ctx).catch(() => {});
+      await foldChildUsage({ graph: req.graph, node: req.node.id, conversationId: req.parentConversationId }, convId);
+      if (outcome === "timeout") return failed("Bugbot failed: the review timed out.");
+      if (outcome === "aborted") return failed("Bugbot failed: the run was stopped.");
+      const findings = bugbotRuns.get(convId)?.findings;
+      if (!findings) return failed("Bugbot failed: the reviewer returned no structured findings.");
+      return { diffKey: req.diffKey, status: "ok", findings };
+    } catch (e) {
+      return failed(`Bugbot failed: ${(e as Error).message}`);
+    } finally {
+      bugbotRuns.delete(convId);
+      setNodeFileRoots(convId, undefined);
+    }
   }
 
   // ---- bounded in-node subagents ---------------------------------------------------------
@@ -5122,7 +5223,7 @@ Do the work now.`;
 
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
-      lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
+      lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, bugbot: null, rejectedReview: null, milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
       specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
       cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,
@@ -5253,6 +5354,7 @@ Do the work now.`;
         ...(r.segments.length ? { segments: r.segments } : {}), ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
         finishedAt: r.finishedAt ?? undefined, summary: r.summary ?? undefined,
         outputFiles: r.outputFiles ?? undefined, failure: r.failure ?? undefined, ...(r.kind ? { kind: r.kind } : {}),
+        ...(r.bugbot ? { bugbot: r.bugbot } : {}),
         ...(r.attempt ? { attempt: r.attempt, maxAttempts: runSettings().maxAttempts } : {}), ...(r.workspace ? { workspace: r.workspace } : {}),
         ...(r.workspaceDir ? { workspaceDir: r.workspaceDir } : {}), ...(r.exitCode != null ? { exitCode: r.exitCode } : {}),
         ...(r.route ? { route: r.route } : {}), ...(r.routeReason ? { routeReason: r.routeReason } : {}),
@@ -5786,7 +5888,7 @@ Do the work now.`;
           return { ok: true };
         }
       }
-      const notes = rec.nextNotes ?? repairNotes(rec.failure ?? "", rec.kind);
+      const notes = opts?.note ?? rec.nextNotes ?? repairNotes(rec.failure ?? "", rec.kind);
       const graphNode = graph && nodeOf(graph, node);
       const model = graphNode && graph ? await resolveModelFor(graphNode, graph) : null;
       let conv = rec.conversationId;
@@ -6246,6 +6348,51 @@ Do the work now.`;
         await harness.abortSubmission(submission.id, ctx, conv.id).catch(() => {});
         return refuse("not_running", "node is not running");
       }
+      return { ok: true };
+    },
+
+    async fixBugbotFinding(name, node, findingId) {
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"` };
+      const doc = await readRun(name);
+      const rec = doc?.nodes[node];
+      const finding = rec?.bugbot?.findings.find((f) => f.id === findingId);
+      if (!doc || !rec || !finding) return { ok: false, error: "no such Bugbot finding" };
+      if (finding.dismissed) return { ok: false, error: "the finding was dismissed" };
+      if (finding.fixed) return { ok: false, error: "the finding was already sent for a fix" };
+      const target = findingOwner(graph, doc.nodes, finding.file);
+      if (!target) return { ok: false, error: `no finished node owns ${finding.file}; fix it in the graph yourself` };
+      const message = `[Bugbot ${finding.severity}] ${finding.file}${finding.line ? `:${finding.line}` : ""} — ${finding.title}\n${finding.explanation}`
+        + (finding.suggestedFix ? `\n\nSuggested fix: ${finding.suggestedFix}` : "")
+        + "\n\nAddress this finding, then finish with your usual submit.";
+      let delivered: "steered" | "continued";
+      if (doc.nodes[target]!.status === "running") {
+        const sent = await api.sendNodeMessage(name, target, message, "queue");
+        if (!sent.ok) return { ok: false, error: sent.error };
+        delivered = "steered";
+      } else {
+        const retried = await api.retryNode(name, target, { note: message });
+        if (!retried.ok) return { ok: false, error: retried.error };
+        delivered = "continued";
+      }
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const f = d.nodes[node]?.bugbot?.findings.find((x) => x.id === findingId);
+        if (!f || f.dismissed) return;
+        f.fixed = true;
+      }, ctx);
+      return { ok: true, target, delivered };
+    },
+
+    async dismissBugbotFinding(name, node, findingId) {
+      const doc = await readRun(name);
+      if (!doc?.nodes[node]?.bugbot?.findings.some((f) => f.id === findingId))
+        return { ok: false, error: "no such Bugbot finding" };
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const f = d.nodes[node]?.bugbot?.findings.find((x) => x.id === findingId);
+        if (f) f.dismissed = true;
+      }, ctx);
       return { ok: true };
     },
 

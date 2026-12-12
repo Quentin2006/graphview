@@ -73,7 +73,8 @@ export function pickByLabel(n: GraphNode): string {
 
 /** Short summary of a milestone (it reviews the whole graph branch and opens the graph PR), or "" for other kinds. */
 export function milestoneSpecLabel(n: GraphNode): string {
-  return nodeKind(n) === "milestone" ? "graph PR" : "";
+  if (nodeKind(n) !== "milestone") return "";
+  return n.bugbot ? "graph PR · bugbot" : "graph PR";
 }
 
 /** Show only the attempt that actually ran, not a graph or node limit. */

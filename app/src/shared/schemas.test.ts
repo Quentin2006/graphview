@@ -90,7 +90,7 @@ const allKindsGraph = {
     node({ id: "left", input: { files: ["a.md"] }, output: { files: ["left.md"], summary: true }, mounts: [{ path: "/tmp/example-data", mode: "ro", why: "needs the example dataDir" }] }),
     node({ id: "right", input: { files: ["a.md"] }, output: { files: ["right.md"], summary: true } }),
     node({ id: "merge", kind: "join", prompt: "", input: { files: [] }, output: { files: [], summary: true }, join: { mode: "pick-one", pickBy: "agent", criteria: "smallest diff" } }),
-    node({ id: "review", kind: "milestone", prompt: "", input: { files: [] }, output: { files: [], summary: true } }),
+    node({ id: "review", kind: "milestone", prompt: "", input: { files: [] }, output: { files: [], summary: true }, bugbot: true }),
   ],
   edges: [
     { from: "start", to: "gate", label: "x" },

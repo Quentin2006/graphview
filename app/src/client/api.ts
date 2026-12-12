@@ -237,6 +237,12 @@ function makeProjectApi(projectId: string) {
     /** Retry a failed node. By default the existing conversation resumes; `fresh` starts a new one. */
     retryNode: (name: string, node: string, opts?: { fresh?: boolean }) =>
       post(`${nodePath(name, node)}/retry`, opts?.fresh ? { fresh: true } : undefined).then((r) => json<{ ok: true }>(r)),
+    /** Route a Bugbot finding to the node that owns its file (steers a running node, continues a finished one). */
+    fixBugbotFinding: (name: string, node: string, findingId: string) =>
+      post(`${nodePath(name, node)}/bugbot/${encodeURIComponent(findingId)}/fix`).then((r) => json<{ ok: true; target: string; delivered: "steered" | "continued" }>(r)),
+    /** Hide a Bugbot finding from the milestone panel. */
+    dismissBugbotFinding: (name: string, node: string, findingId: string) =>
+      post(`${nodePath(name, node)}/bugbot/${encodeURIComponent(findingId)}/dismiss`).then((r) => json<{ ok: true }>(r)),
     /** Re-run this node and everything downstream of it (upstream results kept), starting the run. 404 unknown graph/node, 409 while running. */
     runFromHere: (name: string, node: string) =>
       post(`${nodePath(name, node)}/run-from-here`, {}).then((r) => json<{ ok: true; reset: string[] }>(r)),

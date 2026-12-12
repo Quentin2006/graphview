@@ -9,7 +9,7 @@
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { rm } from "node:fs/promises";
 import type { Graph, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { AskOption, GraphPrInfo, NodeUsage, RunSegment } from "../../shared/runstate.ts";
+import type { AskOption, BugbotState, GraphPrInfo, NodeUsage, RunSegment } from "../../shared/runstate.ts";
 import type { SkillStore } from "../skills.ts";
 import { commitAll, mergeIntoTarget, type GitRunner } from "./gitflow.ts";
 import { createPr, findGraphPr, mergePr, pushBranch, waitForMergeability, type GhRunner, type GraphPullRequest } from "./github.ts";
@@ -141,6 +141,11 @@ export interface NodeToolHost {
   joinHeads(graph: Graph, id: string, doc: RunDocState, group: any): Record<string, string[]>;
   applyJoinBranches(name: string, nodeId: string, rec: NodeRunRec, state: JoinState, heads: Record<string, string[]>, roots: string[]): Promise<{ state: JoinState; error?: string }>;
   autoReviewHost(req: HostReviewRequest): Promise<HostReviewVerdict | null>;
+  /** Milestone Bugbot review of the combined diff; optional so bridge hosts without it simply skip it. */
+  runBugbotReview?(req: {
+    graph: string; node: GraphNode; base: string; head: string; diffKey: string;
+    parentConversationId: number | null; signal?: AbortSignal;
+  }): Promise<BugbotState>;
   recordHostReviewAllow(graph: string, node: string, command: string, reason: string): Promise<void>;
   signalGateAllow(api: any, key: string, context: any): Promise<void>;
   transcriptTail(conversationId: number): Promise<string[]>;
@@ -536,6 +541,27 @@ export class NodeToolService {
         return hold("base-moved", "The graph or base changed during review. Retry the milestone to review the new diff.");
       if (verdict === "changes") return hold("changes-requested", summary || "The milestone requested changes.");
 
+      // Bugbot: an optional second review of the same patch, before the merge approval is raised.
+      // It never blocks the approval by itself: a failed review is recorded and shown on the gate.
+      let bugbot = rec.bugbot;
+      if (node.bugbot && this.host.runBugbotReview && (!bugbot || bugbot.diffKey !== reviewed.diffKey)) {
+        bugbot = await this.host.runBugbotReview({
+          graph: name, node, base: reviewed.base, head: reviewed.head, diffKey: reviewed.diffKey,
+          parentConversationId: rec.conversationId, signal: context.abortSignal,
+        });
+        await api.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          const r = d.nodes[where.node];
+          if (r && r.seq === rec.seq) r.bugbot = bugbot;
+        }, context);
+      }
+      const highFindings = (bugbot?.findings ?? []).filter((f) => f.severity === "high" && !f.dismissed && !f.fixed);
+      const bugbotNote = bugbot?.status === "failed"
+        ? `\n\nBugbot failed: ${bugbot.error ?? "no structured findings"}. Review the diff yourself before allowing the merge.`
+        : highFindings.length
+          ? `\n\nBugbot found ${highFindings.length} unresolved high-severity finding(s):\n${highFindings.map((f) => `- ${f.file}${f.line ? `:${f.line}` : ""} ${f.title}`).join("\n")}`
+          : "";
+
       // The approval wait belongs to THIS durable tool task. A paused or aborted conversation
       // cannot leave a stored key that a later submission accidentally waits on.
       const taskId = Number(api.taskId);
@@ -565,12 +591,13 @@ export class NodeToolService {
         if (state.merged) return completeMilestone(name, where.node, rec, refs, "The graph PR was already merged.", state.merged);
       }
       if (runSettings().mergeNeedsApproval && decision === undefined) {
+        const mergeText = `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?${bugbotNote}`;
         await api.commit(async (tx) => {
           const doc = await runDoc(tx, name);
           pushHeld(doc, { id: `held-merge-${taskId}`, node: where.node, conversationId: Number(api.conversationId), taskId,
-            text: `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?`, reason: "graph PR merge" });
+            text: mergeText, reason: "graph PR merge" });
         }, context);
-        this.host.fireHeld(name, where.node, `held-merge-${taskId}`, `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?`, taskId);
+        this.host.fireHeld(name, where.node, `held-merge-${taskId}`, mergeText, taskId);
         return park([GateDecision.key(key)]);
       }
       if (decision !== undefined && (decision.kind !== "value" || !decision.value.allow))

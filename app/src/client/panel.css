@@ -362,3 +362,11 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
   text-align: center; font: 10px/16px var(--font-mono); border-radius: 8px;
   color: var(--accent-fg); background: var(--accent);
 }
+
+.bugbot-finding { border-left: 3px solid var(--border); padding: 8px 10px; margin: 8px 0; }
+.bugbot-finding.high { border-left-color: var(--danger, #d64545); }
+.bugbot-finding.medium { border-left-color: var(--warn, #d69b45); }
+.bugbot-finding.low { border-left-color: var(--border); }
+.bugbot-finding .bf-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.bugbot-finding .bf-fix { opacity: 0.85; }
+.bugbot-failed { color: var(--danger, #d64545); }

@@ -663,6 +663,14 @@ describe("spec audit — kinds and fields", () => {
   it("rejects model on a milestone and a condition", () => {
     expect(solo({ ...mkMile("m"), model: "gpt" } as GraphNode)).toMatch(/model is not allowed on milestone nodes/);
   });
+  it("accepts bugbot only on a milestone and validates its shape", () => {
+    expect(solo({ ...mkMile("m"), bugbot: true } as GraphNode)).toBe("");
+    expect(solo({ ...mkMile("m"), bugbot: { model: "prov/model" } } as GraphNode)).toBe("");
+    expect(solo({ ...node("n", [], ["n.md"]), bugbot: true } as GraphNode)).toMatch(/bugbot is only allowed on milestone nodes/);
+    expect(solo({ ...mkMile("m"), bugbot: "yes" } as any)).toMatch(/bugbot must be/);
+    expect(solo({ ...mkMile("m"), bugbot: { model: "" } } as any)).toMatch(/bugbot.model must be/);
+    expect(solo({ ...mkMile("m"), bugbot: { nope: 1 } } as any)).toMatch(/unknown field "nope" in bugbot/);
+  });
   it("enforces pick-one pickBy, merge-all forbids pickBy", () => {
     expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "pick-one" }))).join("\n")).toMatch(/node "j": join.pickBy is required/);
     expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "merge-all", pickBy: "user" }))).join("\n")).toMatch(/node "j": join.pickBy is forbidden/);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { graphMermaid, graphPrBody, MERMAID_MAX_NODES } from "./milestone.ts";
+import { findingOwner, graphMermaid, graphPrBody, MERMAID_MAX_NODES, parseBugbotFindings } from "./milestone.ts";
 import type { Graph } from "../../shared/types.ts";
 
 const node = (id: string, extra: Partial<Graph["nodes"][number]> = {}) => ({
@@ -51,5 +51,47 @@ describe("graphPrBody", () => {
     expect(body).toContain("```mermaid\nflowchart TD");
     expect(body).toContain("```");
     expect(body).not.toContain("Diagram truncated");
+  });
+});
+
+describe("parseBugbotFindings", () => {
+  const good = { severity: "high", file: "./src/a.ts", line: 3, title: "Command injection", explanation: "user input reaches exec", suggestedFix: "pass argv" };
+  it("normalizes a valid reviewer output", () => {
+    const parsed = parseBugbotFindings([good, { ...good, severity: "LOW", line: null }]);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.findings[0]).toMatchObject({ id: "bugbot-1", severity: "high", file: "src/a.ts", line: 3 });
+    expect(parsed.findings[1]).toMatchObject({ id: "bugbot-2", severity: "low", line: null });
+  });
+  it("fails safe on malformed output instead of keeping a partial review", () => {
+    for (const bad of [
+      "not a list",
+      [{ ...good, severity: "urgent" }],
+      [{ ...good, file: "/etc/passwd" }],
+      [{ ...good, file: "../outside.ts" }],
+      [{ ...good, title: "  " }],
+      [{ ...good, line: 0 }],
+    ]) {
+      const parsed = parseBugbotFindings(bad);
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) expect(parsed.error).toMatch(/^Bugbot output is malformed:/);
+    }
+  });
+});
+
+describe("findingOwner", () => {
+  const g = graph({ nodes: [
+    node("a", { output: { files: ["src/**/*.ts"], summary: true } }),
+    node("b", { output: { files: ["src/b.ts"], summary: true } }),
+    node("ship", { kind: "milestone" }),
+  ], edges: [] });
+  const rec = (status: string, finishedAt: string | null, outputFiles: string[] | null = null) => ({ status, finishedAt, outputFiles });
+  it("picks the latest finisher whose outputs cover the file", () => {
+    expect(findingOwner(g, { a: rec("done", "2026-01-01T00:00:00Z"), b: rec("done", "2026-01-02T00:00:00Z") }, "src/b.ts")).toBe("b");
+    expect(findingOwner(g, { a: rec("done", "2026-01-03T00:00:00Z"), b: rec("done", "2026-01-02T00:00:00Z") }, "src/b.ts")).toBe("a");
+  });
+  it("ignores unfinished nodes and returns null when nobody owns the file", () => {
+    expect(findingOwner(g, { a: rec("running", null), b: rec("done", "2026-01-02T00:00:00Z") }, "src/c.ts")).toBeNull();
+    expect(findingOwner(g, { a: rec("done", "2026-01-01T00:00:00Z", ["other.md"]) }, "other.md")).toBe("a");
   });
 });

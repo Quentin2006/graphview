@@ -40,7 +40,7 @@ describe("run settings defaults and bounds", () => {
   it("checks the boolean and list settings", () => {
     expect(runSettingProblem("mergeNeedsApproval", false)).toBeNull();
     expect(runSettingProblem("mergeNeedsApproval", 0)).not.toBeNull();
-    for (const key of ["replanOnDone", "allowNodeProposals"] as const) {
+    for (const key of ["replanOnDone", "allowNodeProposals", "globalSchedulerEnabled"] as const) {
       expect(defaultRunSettings()[key], key).toBe(false);
       expect(runSettingProblem(key, true), key).toBeNull();
       expect(runSettingProblem(key, false), key).toBeNull();

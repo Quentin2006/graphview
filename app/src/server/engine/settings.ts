@@ -214,6 +214,7 @@ export class SettingsService {
   readonly #store: CredentialStore;
   #data: Settings = { customEndpoints: [] };
   #chain: Promise<unknown> = Promise.resolve();
+  readonly #runListeners = new Set<() => void>();
 
   constructor({ models, store, path = settingsPath() }: SettingsServiceOptions) {
     this.#models = models;
@@ -326,8 +327,15 @@ export class SettingsService {
       this.#data = next;
       try { this.#write(); } catch (e) { this.#data = prev; throw e; }
       setRunSettings(next.run);
+      for (const fn of this.#runListeners) { try { fn(); } catch { /* a listener must never fail the save */ } }
       return this.get();
     });
+  }
+
+  /** Observe run-settings changes (the scheduler wakes waiters when a cap is raised). Returns the unsubscribe. */
+  onRunSettingsChange(fn: () => void): () => void {
+    this.#runListeners.add(fn);
+    return () => { this.#runListeners.delete(fn); };
   }
 
   /** Isolation settings with defaults filled in, for GET /settings. */

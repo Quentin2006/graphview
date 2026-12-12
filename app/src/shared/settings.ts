@@ -214,13 +214,15 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   replanOnDone: boolean;
   /** Agent nodes may propose new nodes (the Architect still adopts them). */
   allowNodeProposals: boolean;
+  /** Enforce globalParallelCap across every graph and project (off: the per-graph cap only). */
+  globalSchedulerEnabled: boolean;
   /** Delay before each automatic resume after a crash or rate limit; its length is the number of resumes. */
   resumeDelaysMs: number[];
   /** Container ports published to the host (127.0.0.1, random host port). */
   publishedPorts: number[];
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "resumeDelaysMs", "publishedPorts"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
@@ -228,13 +230,14 @@ export function defaultRunSettings(): RunSettings {
   out.mergeNeedsApproval = true;
   out.replanOnDone = false;
   out.allowNodeProposals = false;
+  out.globalSchedulerEnabled = false;
   out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
   out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
   return out as unknown as RunSettings;
 }
 
 /** Run settings whose value is a boolean. */
-export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals"];
+export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled"];
 
 /** Why `value` is not a valid value of run setting `key`, or null. */
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {

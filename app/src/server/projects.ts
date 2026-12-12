@@ -10,6 +10,7 @@ import { SkillStore } from "./skills.ts";
 import { LibraryStore } from "./library.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { configDir, projectId } from "./engine/paths.ts";
+import type { GlobalScheduler } from "./engine/scheduler.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
 
 export interface ProjectsOptions {
@@ -25,6 +26,8 @@ export interface ProjectsOptions {
   skills?: SkillStore;
   /** Library store shared by every project's engine and API. */
   library?: LibraryStore;
+  /** The server-wide admission broker, shared by every project's engine. */
+  scheduler?: GlobalScheduler;
 }
 
 export interface ProjectHandle { summary: ProjectSummary; projectDir: string; engine: Engine }
@@ -57,6 +60,7 @@ export function createProjects(opts: ProjectsOptions): Projects {
       projectDir,
       models: opts.models,
       ...(opts.settings ? { settings: opts.settings } : {}),
+      ...(opts.scheduler ? { scheduler: opts.scheduler } : {}),
       skills,
       library,
       onPropose: createProposeHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),

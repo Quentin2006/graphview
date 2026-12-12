@@ -67,6 +67,7 @@ import {
   getNodeFileRoots, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, setNodeFileRoots,
 } from "./confined.ts";
 import { projectId } from "./paths.ts";
+import { GlobalScheduler, type LeaseKey } from "./scheduler.ts";
 import { raise, type RaiseKind } from "./raise.ts";
 import { fireHooks, hookDenyReason, hookOutputText, type HookEvent } from "./hooks.ts";
 import { analyzeLanes } from "../../shared/lanes.ts";
@@ -1178,6 +1179,8 @@ export interface RunEngineOptions {
   notifier?: ServerNotifier;
   /** Hook-dedup entries kept per graph; tests lower it to exercise eviction. Defaults to 1000. */
   hookFiredPerGraph?: number;
+  /** The server-wide admission broker (one per server, shared by every project). Defaults to a private one. */
+  scheduler?: GlobalScheduler;
 }
 
 /** What the Architect is told about a raise. */
@@ -1322,6 +1325,16 @@ export function createRunEngine(opts: RunEngineOptions): {
     ? mapLegacyWorkspaces(graph, name, projectDir, worktreeRoot) as any
     : mapWorkspaces(graph, name, projectDir, dataDir) as any;
   const ctx = opts.context;
+  // One broker per server (shared through EngineOptions); a lone engine/tests get a private one.
+  const scheduler = opts.scheduler ?? new GlobalScheduler();
+  const leaseProject = projectId(projectDir);
+  const schedulerEnabled = () => runSettings().globalSchedulerEnabled;
+  /** Wake callbacks registered per graph, removed on forgetGraph. */
+  const schedulerWakes = new Map<string, () => void>();
+  function ensureSchedulerWake(name: string): void {
+    if (schedulerWakes.has(name)) return;
+    schedulerWakes.set(name, scheduler.onFree(leaseProject, name, () => { void wakeRun(name).catch(() => {}); }));
+  }
   let harness: Harness;
   const locks = new Map<string, LockManager>();
   const lockFor = (graph: string) => {
@@ -4474,6 +4487,31 @@ Do the work now.`;
     }
   };
 
+  /** Start an admitted batch in parallel: at most 8 in flight, never two starts on one lane at once. */
+  const startBatch = async (name: string, batch: Array<{ id: string; kind: NodeKind; seq: number; lane: string }>, runTaskId: number, context = ctx): Promise<void> => {
+    const lanes = new Map<string, typeof batch>();
+    for (const start of batch) {
+      const group = lanes.get(start.lane);
+      if (group) group.push(start); else lanes.set(start.lane, [start]);
+    }
+    const groups = [...lanes.values()];
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < groups.length) {
+        const group = groups[next++]!;
+        for (const start of group) await startSafely(name, start.id, start.kind, runTaskId, context);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(8, groups.length) }, worker));
+    // A start can fail or finish a node: its lease goes now, not on the next pass.
+    const after = await readRun(name, context);
+    for (const start of batch) {
+      const rec = after?.nodes[start.id];
+      if (rec?.status === "running" && rec.seq === start.seq) continue;
+      scheduler.release({ projectId: leaseProject, graph: name, nodeId: start.id, seq: start.seq });
+    }
+  };
+
   /** The current conversation's committed pi.usage totals; unknown (zero, known:false) when no snapshot exists. */
   const snapshotConversationUsage = async (conversationId: number): Promise<NodeUsage> => {
     const state = await harness.snapshot(UsageDoc, conversationId as never, ctx).catch(() => undefined);
@@ -4963,6 +5001,14 @@ Do the work now.`;
           await runtime.commit(() => ({ status: "sleeping" as const, checkpoint, signals: [poke] }), context);
           return;
         }
+        // Global admission: re-derive this graph's leases from its running records (a settle, failure or
+        // supersede since the last pass frees its lease and wakes starved graphs) before admitting more.
+        if (schedulerEnabled()) {
+          ensureSchedulerWake(name);
+          scheduler.prime(leaseProject, name, Object.entries(afterFails.nodes)
+            .filter(([, r]) => r.status === "running")
+            .map(([nodeId, r]) => ({ nodeId, seq: r.seq })));
+        }
         const cap = runSettings().parallelCap;
         // Parked nodes (quota cooldown or transient resume, resumeAt in the future) hold no
         // parallel slot: healthy providers must not starve behind a cooling-down node.
@@ -4976,6 +5022,9 @@ Do the work now.`;
         const liveStatus = new Map<string, NodeStatus>(graph.nodes.map((n) => [n.id, statusOf(n.id)]));
         const liveStatusOf = (id: string): NodeStatus => liveStatus.get(id) ?? "waiting";
         for (const id of routing.skip) if (liveStatus.get(id) === "waiting") liveStatus.set(id, "skipped");
+        // Admitted starts run after the scan in parallel (bounded workers, one start per lane): the
+        // clone attach in prepareNodeLane is not lane-serialized, ensureLaneRunning is.
+        const starts: Array<{ id: string; kind: NodeKind; seq: number; lane: string }> = [];
         for (const node of graph.nodes) {
           if (slots <= 0) break;
           if (statusOf(node.id) !== "waiting") continue;
@@ -5017,7 +5066,13 @@ Do the work now.`;
           const kind = nodeKind(node);
           const workspaceDir = previous?.lane ? previous.workspaceDir
             : kind === "milestone" ? projectDir : spaces.dirOf[node.id] ?? projectDir;
+          // Admission before the waiting→running commit: a denied node stays waiting (no new status).
+          const lease: LeaseKey | null = schedulerEnabled()
+            ? { projectId: leaseProject, graph: name, nodeId: node.id, seq } : null;
+          if (lease && !scheduler.tryAcquire(lease)) { ensureSchedulerWake(name); continue; }
+          let admitted = false;
           await runtime.commit(async (tx) => {
+            admitted = false;
             const d = await runDoc(tx, name);
             const prev = d.nodes[node.id];
             if (d.status !== "running" || prev?.status !== "waiting" || prev.seq !== previous.seq) return;
@@ -5031,7 +5086,15 @@ Do the work now.`;
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
             openSegmentFor(d.nodes[node.id]);
+            admitted = true;
           }, context);
+          if (!admitted) { if (lease) scheduler.release(lease); continue; }
+          if (lease) {
+            // The lane id is only known after prepareNodeLane for a fresh node; node.id is its default.
+            starts.push({ id: node.id, kind, seq, lane: previous?.lane ?? node.id });
+            slots -= 1;
+            continue;
+          }
           await startSafely(name, node.id, kind, Number(task.id), context);
           // A start can leave the node running, held, failed or (a join) done: refresh the map from
           // that one read instead of re-reading the doc for every waiting candidate.
@@ -5039,6 +5102,7 @@ Do the work now.`;
           for (const [id, r] of Object.entries(afterStart?.nodes ?? {})) liveStatus.set(id, r.status);
           if (liveStatusOf(node.id) === "running") slots -= 1;
         }
+        if (starts.length) await startBatch(name, starts, Number(task.id), context);
 
         // A node may have finished inside this same scheduler invocation: clean up before it terminates.
         await cleanupDoneJoins(name, graph, context);
@@ -5659,6 +5723,7 @@ Do the work now.`;
       if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});
       // Aborted tool tasks may have died holding the graph's command lock; hand it to the live tasks.
       await lockFor(name).reconcile(ctx);
+      scheduler.releaseGraph(leaseProject, name);
       return { ok: true };
     },
 
@@ -6381,6 +6446,9 @@ Do the work now.`;
       crashAfterCleanup();
       const latest = await readRun(name);
       if (latest) await retireRun(name, latest);
+      scheduler.releaseGraph(leaseProject, name);
+      schedulerWakes.get(name)?.();
+      schedulerWakes.delete(name);
       evictGraphCaches(name);
     },
 

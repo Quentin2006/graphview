@@ -74,6 +74,18 @@ describe("runSettings()", () => {
     expect(runSettings().maxAttempts).toBe(10);
   });
 
+  it("notifies run-settings listeners on update (the scheduler wakes waiters on a cap raise)", async () => {
+    const svc = service();
+    const seen: number[] = [];
+    const off = svc.onRunSettingsChange(() => seen.push(runSettings().globalParallelCap));
+    await svc.update({ run: { globalSchedulerEnabled: true, globalParallelCap: 7 } });
+    await svc.update({ run: { parallelCap: 3 } });
+    off();
+    await svc.update({ run: { parallelCap: 4 } });
+    expect(seen).toEqual([7, 7]);
+    expect(runSettings()).toMatchObject({ globalSchedulerEnabled: true, globalParallelCap: 7, parallelCap: 4 });
+  });
+
   it("stores workers, tolerates a bad stored list and refuses an injection-shaped dest", async () => {
     const worker = { id: "nas", label: "NAS", dest: "user@nas", enabled: true, maxLanes: 2 };
     const svc = service();

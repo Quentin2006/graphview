@@ -15,7 +15,8 @@ import { detectPodman } from "./engine/podman.ts";
 import { probeWorker as probeWorkerOverSsh } from "./engine/worker.ts";
 import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
-import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
+import { SettingsError, checkApiKey, runSettings, type SettingsService } from "./engine/settings.ts";
+import type { GlobalScheduler } from "./engine/scheduler.ts";
 import { readNotifyWebhookUrl, writeNotifyWebhookUrl } from "./engine/credentials.ts";
 
 /** Loopback, private, link-local and unspecified/this-network IPv4 ranges. */
@@ -87,6 +88,8 @@ export interface SettingsApiDeps {
   probeTimeoutMs?: number;
   /** For POST /settings/workers/probe; tests inject a stub. Default: probe over real ssh. */
   probeWorker?: (dest: string) => Promise<WorkerProbeResult>;
+  /** The server-wide admission broker; GET /scheduler reports its counts. */
+  scheduler?: GlobalScheduler;
 }
 
 export type SettingsApi = Hono & { dispose(): void };
@@ -221,6 +224,9 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
   // ---------------------------------------------------------------- settings + models
 
   api.get("/settings", async (c) => c.json(await settingsView()));
+
+  // Aggregate admission counts only (no node ids, no paths).
+  api.get("/scheduler", (c) => c.json(deps.scheduler?.counts() ?? { used: 0, cap: runSettings().globalParallelCap, graphs: [] }));
 
   api.put("/settings", async (c) => {
     const b = await body(c);

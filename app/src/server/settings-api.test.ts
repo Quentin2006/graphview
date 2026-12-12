@@ -9,6 +9,7 @@ import { FileCredentialStore } from "./engine/credentials.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { endpointModels } from "./engine/providers.ts";
 import { parseSettings, runSettings } from "./engine/settings.ts";
+import { GlobalScheduler } from "./engine/scheduler.ts";
 import { defaultRunSettings, type RunSettings } from "../shared/settings.ts";
 import type {
   CustomEndpoint, LoginState, ModelOption, ProbeResult, ProviderStatus, SettingsView, TestResult,
@@ -196,6 +197,15 @@ describe("isolation settings and Podman status", () => {
     }
     expect(runSettings().maxAttempts).toBe(10); // bad patches changed nothing
     expect((await call("PUT", "/settings", { run: { maxAttempts: 0 } })).status).toBe(400);
+  });
+
+  it("reports admission counts at GET /scheduler", async () => {
+    const scheduler = new GlobalScheduler();
+    mount({ scheduler });
+    await call("PUT", "/settings/run", { parallelCap: 2, globalParallelCap: 5 });
+    scheduler.tryAcquire({ projectId: "p", graph: "g", nodeId: "n", seq: 1 });
+    expect((await call("GET", "/scheduler")).body).toEqual({ used: 1, cap: 5, graphs: [{ projectId: "p", graph: "g", used: 1, cap: 2 }] });
+    await call("PUT", "/settings/run", { parallelCap: null, globalParallelCap: null });
   });
 
   it("persists only non-default run settings and ignores reviewRounds/reviewModel and bad values in an old settings.json", async () => {

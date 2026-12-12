@@ -11,6 +11,7 @@ import { createProposeSkillHandler, createSaveLibraryEntryHandler } from "./arch
 import { createGraphviewModels } from "./engine/models.ts";
 import { initializeModelsRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { createProjects } from "./projects.ts";
+import { GlobalScheduler } from "./engine/scheduler.ts";
 import { loadRemoteConfig, phoneUrl } from "./remote.ts";
 import { TokenStore } from "./api-tokens.ts";
 
@@ -22,12 +23,16 @@ const projectDir = process.env.PROJECT_DIR ? resolve(process.env.PROJECT_DIR) : 
 const { models, store, settings, modelsStore } = createGraphviewModels();
 const defaultModel = await settings.resolveArchitectModel().catch(() => undefined);
 if (!defaultModel) console.log("[graphview] no model configured yet: open Settings in the browser to sign in");
+// One admission broker for the whole server: every project engine shares it.
+const scheduler = new GlobalScheduler();
+settings.onRunSettingsChange(() => scheduler.wakeAll());
 const skills = new SkillStore();
 const library = new LibraryStore();
 const engine = await createEngine({
   projectDir,
   models,
   settings,
+  scheduler,
   skills,
   library,
   onPropose: createProposeHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, settings, skills }),
@@ -38,7 +43,7 @@ const engine = await createEngine({
   onEditGraph: createEditGraphHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, skills, ...(settings ? { settings } : {}) }),
 });
 
-const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, skills, library });
+const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, scheduler, skills, library });
 
 // One automation service for the whole server; the engine of a project is resolved lazily through
 // the projects registry (projects.get() creates a non-default project's engine on first use, which
@@ -68,7 +73,7 @@ const app = createApp({
   skills,
   library,
   automations,
-  settings: { models, store, settings, modelsStore },
+  settings: { models, store, settings, modelsStore, scheduler },
   remote,
   tokens,
 });

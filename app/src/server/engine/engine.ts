@@ -27,6 +27,7 @@ import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
 import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
 import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
+import type { GlobalScheduler } from "./scheduler.ts";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -68,6 +69,8 @@ export interface EngineOptions {
   podmanRunner?: CliRunner;
   /** Hook-dedup entries kept per graph; tests lower it to exercise eviction. */
   hookFiredPerGraph?: number;
+  /** The server-wide admission broker (shared by every project); a lone engine gets a private one. */
+  scheduler?: GlobalScheduler;
 }
 
 export interface Engine {
@@ -528,6 +531,7 @@ Do not write a chat reply for the user unless you need to say something that not
     ...(opts.gitRunner ? { gitRunner: opts.gitRunner } : {}),
     ...(opts.podmanRunner ? { podmanRunner: opts.podmanRunner } : {}),
     ...(opts.hookFiredPerGraph ? { hookFiredPerGraph: opts.hookFiredPerGraph } : {}),
+    ...(opts.scheduler ? { scheduler: opts.scheduler } : {}),
     ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel() } : {}),
     // A raise becomes a hidden background turn of the graph's Architect (no Architect: the user handles it).
     ...(opts.conversationOfGraph ? {

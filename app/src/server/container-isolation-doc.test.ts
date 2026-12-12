@@ -24,6 +24,17 @@ describe("container-isolation spec vs the code", () => {
     expect(doc).toContain("GraphNode` has no `review` field");
   });
 
+  it("says the file-ownership integration case is automated, as podman.test.ts does", () => {
+    const podman = read("./engine/podman.test.ts");
+    // The gated integration test really does assert host ownership of a file created in the mount.
+    expect(podman).toContain("created-inside");
+    expect(podman).toMatch(/expect\(st\.uid\)\.toBe\(uid\)/);
+    expect(doc).not.toMatch(/file[-\s]ownership[^.]*not\s+automated/i);
+    expect(doc).toMatch(/file[-\s]ownership[^.]*automated/i);
+    // Finish/Reopen remains the manual case.
+    expect(doc).toMatch(/Finish\/Reopen[^.]*not\s+automated/i);
+  });
+
   it("does not describe host ports as remembered (Q-70)", () => {
     const readme = read("../../../README.md");
     const troubleshooting = read("../../../docs/troubleshooting.md");

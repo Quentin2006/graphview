@@ -1,6 +1,6 @@
 // Live run state: durable in the engine's SQLite database, never written to graph.json.
 
-import type { NodeKind } from "./types.ts";
+import type { NodeKind, ServiceKind } from "./types.ts";
 import type { NodeOrigin, RunLineage } from "./lineage.ts";
 
 export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held" | "needs-user";
@@ -29,6 +29,20 @@ export interface LaneInfo {
   workerId?: string;
   /** Placement epoch: bumped on every re-placement so a stale worker's writes are rejected. */
   epoch?: number;
+  /** Per-lane service sidecars. Never contains passwords or ports. */
+  services?: ServiceInfo[];
+}
+
+/** One service sidecar of a lane, recorded on the run. Credentials and ports are never stored. */
+export interface ServiceInfo {
+  kind: ServiceKind;
+  container: string;
+  network: string;
+  volume: string;
+  image: string;
+  status: "starting" | "ready" | "seeded" | "failed";
+  seedHash?: string;
+  error?: string;
 }
 
 /** One model's token/cost totals. `costTotal` is the catalog cost (pi-ai `cost.total`). */
@@ -86,6 +100,13 @@ export type BugbotState = {
   /** Why the review failed (malformed output, timeout, model error), shown in the panel. */
   error?: string;
 };
+export type NodeEvidence = {
+  checks: Array<{ command: string; exitCode: number; durationMs: number; outputTail: string }>;
+  outputs: Array<{ path: string; sha256: string }>;
+  reports: Array<{ path: string; kind: "junit" | "vitest"; tests: number; passed: number; failed: number }>;
+  /** False when a report or output could not be read and verified. */
+  verified: boolean;
+}
 
 export interface LiveNode {
   status: NodeStatus;
@@ -101,6 +122,8 @@ export interface LiveNode {
   summary?: string;
   /** Files the node's declared outputs resolved to, recorded at completion. */
   outputFiles?: string[];
+  /** Durable completion evidence. Legacy runs without it are unverified. */
+  evidence?: NodeEvidence;
   /** Why the node failed (check failure or invalid output). */
   failure?: string;
   // Node-kind additions. All optional; old runs keep the original shape.
@@ -163,6 +186,8 @@ export interface LiveNode {
   /** Lane checkpoint commit shas (start of current attempt / last boundary). Absent on old runs and host nodes. */
   checkpointStartSha?: string | null;
   checkpointLastSha?: string | null;
+  /** True when the user stopped this single node; it stays waiting until Retry/Resume. */
+  stopped?: boolean;
   /** Incremental re-run provenance: fingerprints of the spec, the inputs and the output. Absent on old runs. */
   specFp?: string;
   inputFp?: string;

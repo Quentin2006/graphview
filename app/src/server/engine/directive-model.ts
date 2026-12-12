@@ -34,10 +34,18 @@ export function directiveModels(
       return fauxAssistantMessage("Route recorded.");
     // A loop pass appends a "# Loop feedback" user turn: agents replay their plan from its start,
     // while a condition advances through its plan across passes (e.g. again, then pass).
-    const segmentTools = msgs.slice(lastUser + 1).filter((m) => m.role === "toolResult").length;
+    // An aborted tool call (a pause kills an in-flight turn) is not a completed step: it must not
+    // consume the next directive, or a resumed node replays past the end of its plan. The exception
+    // is ask_user: a pause resolves the parked question, so that step is done and the node moves on.
+    const completed = (m: Message) => {
+      if (m.role !== "toolResult") return false;
+      const aborted = /Tool (\w+) was aborted/.exec(textOf(m.content));
+      return !aborted || aborted[1] === "ask_user";
+    };
+    const segmentTools = msgs.slice(lastUser + 1).filter(completed).length;
     const idx = textOf(msgs[lastUser]?.content).includes("# Loop feedback") && !sysText.includes("# Routing decision")
       ? segmentTools
-      : msgs.filter((m) => m.role === "toolResult").length;
+      : msgs.filter(completed).length;
     const action = actions[idx];
     if (!action) return fauxAssistantMessage("node finished.");
     const arg = (prefix: string) => action.slice(prefix.length);

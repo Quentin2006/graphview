@@ -32,10 +32,11 @@
         "headers": {
           "type": "object",
           "description": "Custom HTTP headers. Values are literal strings or {\"secret\": \"credential-id\"} references resolved from Graphview's credential store at send time. Secret values are never included in hook results or logs.",
+          "propertyNames": { "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$" },
           "additionalProperties": {
             "oneOf": [
-              { "type": "string" },
-              { "type": "object", "required": ["secret"], "properties": { "secret": { "type": "string", "minLength": 1 } }, "additionalProperties": false }
+              { "type": "string", "pattern": "^[^\\u0000-\\u0008\\u000A-\\u001F\\u007F]*$" },
+              { "type": "object", "required": ["secret"], "properties": { "secret": { "type": "string", "minLength": 1, "pattern": "^[^\\u0000-\\u0008\\u000A-\\u001F\\u007F]*$" } }, "additionalProperties": false }
             ]
           }
         },

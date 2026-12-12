@@ -42,12 +42,15 @@ const tail = (s: string, cap = CAPTURE_CAP): string => (s.length > cap ? s.slice
 const HEADER_VALUE_CTL = /[\u0000-\u0008\u000A-\u001F\u007F]/;
 const headerValueOk = (v: string): boolean => !HEADER_VALUE_CTL.test(v);
 
-/** Replace a secret and the encodings it commonly comes back in (JSON-escaped, URL-encoded). */
+/** Replace a secret and the encodings it commonly comes back in. */
 function redactSecrets(text: string, secrets: string[]): string {
   let out = text;
   for (const secret of secrets) {
     if (!secret) continue;
-    const forms = new Set([secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)]);
+    const forms = new Set([
+      secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret),
+      Buffer.from(secret, "utf8").toString("base64"), Buffer.from(secret, "utf8").toString("base64url"),
+    ]);
     for (const form of [...forms].sort((a, b) => b.length - a.length)) {
       if (form) out = out.split(form).join("[redacted]");
     }
@@ -238,9 +241,10 @@ export async function fireHooks(projectDir: string, event: HookEvent, payload: R
             if (j && j.decision === "deny") deny = typeof j.reason === "string" && j.reason.trim() ? j.reason.trim() : "denied by tool_pre hook";
           } catch { /* a non-JSON 200 is not a deny */ }
         }
+        if (deny) deny = redactSecrets(deny, secrets);
         result = {
           event, index, kind: "http", ok: r.status !== undefined && r.status >= 200 && r.status < 300,
-          stdout: "", stderr: r.body && event === "tool_pre" ? tail(r.body) : "",
+          stdout: "", stderr: r.body && event === "tool_pre" && secrets.length === 0 ? tail(r.body) : "",
           ...(r.status !== undefined ? { status: r.status } : {}),
           ...(r.timedOut ? { timedOut: true } : {}), ...(r.error ? { error: r.error } : {}), ...(deny ? { deny } : {}),
         };

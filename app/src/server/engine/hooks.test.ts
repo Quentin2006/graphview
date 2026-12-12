@@ -27,7 +27,7 @@ describe("extended lifecycle hooks", () => {
     const server = createServer((req, res) => {
       received = String(req.headers.authorization ?? "");
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ decision: "allow", echoed: received }));
+      res.end(JSON.stringify({ decision: "deny", reason: received, echoed: received }));
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     try {
@@ -38,8 +38,9 @@ describe("extended lifecycle hooks", () => {
       const results = await fireHooks(dir, "tool_pre", { event: "tool_pre" }, credentialStore);
       expect(received).toBe(secret);
       expect(results[0]?.ok).toBe(true);
-      expect(results[0]?.stderr).not.toContain(secret);
-      expect(results[0]?.stderr).toContain("[redacted]");
+      expect(results[0]?.deny).toContain("[redacted]");
+      expect(results[0]?.deny).not.toContain(secret);
+      expect(results[0]?.stderr).toBe("");
       expect(hookOutputText(results)).not.toContain(secret);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -63,8 +64,8 @@ describe("extended lifecycle hooks", () => {
       const credentialStore = { read: async () => ({ type: "api_key" as const, key: secret }) };
       const results = await fireHooks(dir, "tool_pre", { event: "tool_pre" }, credentialStore);
       const text = `${results[0]?.stderr ?? ""} ${hookOutputText(results)}`;
-      expect(text).toContain("[redacted]");
-      for (const form of [secret, jsonEscaped, urlEncoded]) expect(text).not.toContain(form);
+      expect(text.trim()).toBe("");
+      for (const form of [secret, jsonEscaped, urlEncoded, Buffer.from(secret).toString("base64")]) expect(text).not.toContain(form);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -79,5 +80,57 @@ describe("extended lifecycle hooks", () => {
     } }] } });
     const config = await loadHooks(dir);
     expect(config.events.tool_pre?.[0]?.headers).toEqual({ "x-good": "fine" });
+  });
+
+  it("does not retain a non-2xx response body that echoes a secret", async () => {
+    const secret = 'echo-"secret\\value';
+    const server = createServer((req, res) => {
+      const received = String(req.headers.authorization ?? "");
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: received, url: encodeURIComponent(received), base64: Buffer.from(received).toString("base64") }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("missing test server address");
+      const dir = project({ events: { tool_pre: [{ url: `http://127.0.0.1:${address.port}/`, headers: { authorization: { secret: "hook-token" } } }] } });
+      const results = await fireHooks(dir, "tool_pre", {}, { read: async () => ({ type: "api_key" as const, key: secret }) });
+      expect(results[0]).toMatchObject({ ok: false, status: 503, stderr: "" });
+      expect(hookOutputText(results)).not.toContain(secret);
+      expect(hookOutputText(results)).not.toContain(encodeURIComponent(secret));
+      expect(hookOutputText(results)).not.toContain(Buffer.from(secret).toString("base64"));
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("keeps missing-secret and credential-store failures value-free", async () => {
+    const dir = project({ events: { tool_pre: [{ url: "http://127.0.0.1:1/hook", headers: {
+      authorization: { secret: "hook-token" },
+    } }] } });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    for (const read of [
+      async () => undefined,
+      async () => { throw new Error("credential backend failed"); },
+    ]) {
+      const results = await fireHooks(dir, "tool_pre", {}, { read });
+      expect(results[0]?.ok).toBe(false);
+      expect(results[0]?.error).toContain("hook-token");
+      expect(results[0]?.stderr).toBe("");
+      expect(hookOutputText(results)).not.toContain("credential backend failed");
+      expect(warn.mock.calls.flat().join(" ")).not.toContain("credential backend failed");
+    }
+  });
+
+  it("rejects a resolved secret with header control characters without exposing it", async () => {
+    const dir = project({ events: { run_started: [{ url: "http://127.0.0.1:1/hook", headers: {
+      authorization: { secret: "hook-token" },
+    } }] } });
+    const secret = "bad\r\nsecret";
+    const results = await fireHooks(dir, "run_started", {}, {
+      read: async () => ({ type: "api_key" as const, key: secret }),
+    });
+    expect(results[0]?.error).toContain("invalid control characters");
+    expect(hookOutputText(results)).not.toContain(secret);
   });
 });

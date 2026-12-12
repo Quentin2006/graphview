@@ -394,8 +394,8 @@ export type NodeRunRec = {
   origin: NodeOrigin | null;
   /** Seq whose node_start hook already fired (persisted dedupe across restarts, like terminalHook); null/absent = none. */
   startHookSeq?: number | null;
-  /** Seq whose node_needs_input hook already fired; kept apart from terminalHook so neither overwrites the other. */
-  needsInputHookSeq?: number | null;
+  /** Needs-input hook ids already fired in the current seq, separate from terminalHook. */
+  needsInputHook?: { seq: number; keys: string[] } | null;
   /** Times a lost worker re-queued this node's lane (no attempt spent); capped by workerLossMaxRequeues. */
   workerRequeues: number;
   /** ISO of the first start (kept across retries); null until the node first runs. */
@@ -759,7 +759,9 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     defHash: typeof r.defHash === "string" ? r.defHash : null,
     origin: r.origin && (r.origin.kind === "continued" || r.origin.kind === "grafted") && typeof r.origin.sha === "string" ? r.origin : null,
     startHookSeq: typeof r.startHookSeq === "number" ? r.startHookSeq : null,
-    needsInputHookSeq: typeof r.needsInputHookSeq === "number" ? r.needsInputHookSeq : null,
+    needsInputHook: r.needsInputHook && typeof r.needsInputHook === "object" && typeof r.needsInputHook.seq === "number"
+      && Array.isArray(r.needsInputHook.keys)
+      ? { seq: r.needsInputHook.seq, keys: r.needsInputHook.keys.filter((key): key is string => typeof key === "string") } : null,
     workerRequeues: r.workerRequeues ?? 0,
     startedAt: typeof r.startedAt === "string" ? r.startedAt : null,
     segments: normalizeSegments(r.segments),
@@ -2119,14 +2121,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     );
   }
   const fireHeld = (graph: string, node: string, itemId: string, text: string, taskId: number): void => {
-    void fireLifecycleHook("node_needs_input", graph, node);
+    void fireLifecycleHook("node_needs_input", graph, node, itemId);
     void firePushEvent(pushEvent({
       id: itemId, kind: "needs-you", graph, node, itemId, taskId,
       title: "Graphview: approval needed", body: clipNotifyText(text),
     })).catch(() => {});
   };
   const fireQuestion = (graph: string, node: string, taskId: number, question: string, options?: Array<string | AskOption>): void => {
-    void fireLifecycleHook("node_needs_input", graph, node);
+    void fireLifecycleHook("node_needs_input", graph, node, `ask-${taskId}`);
     void firePushEvent(pushEvent({
       id: `ask-${taskId}`, kind: "needs-you", graph, node, itemId: `ask-${taskId}`, taskId,
       title: "Graphview: question for you", body: clipNotifyText(question),
@@ -2134,14 +2136,15 @@ export function createRunEngine(opts: RunEngineOptions): {
     })).catch(() => {});
   };
 
-  async function fireLifecycleHook(event: Exclude<HookEvent, "tool_pre" | "run_started" | "run_paused" | "run_resumed" | "run_finished">, name: string, nodeId: string): Promise<void> {
+  async function fireLifecycleHook(event: Exclude<HookEvent, "tool_pre" | "run_started" | "run_paused" | "run_resumed" | "run_finished">, name: string, nodeId: string, eventId?: string): Promise<void> {
     try {
       const rec = (await readRun(name))?.nodes[nodeId];
       if (!rec) return;
       if (event === "node_start" && rec.kind === "milestone") return; // milestone starts are excluded in v1
       if (event === "node_done" && rec.status !== "done") return;
       if (event === "node_failed" && rec.status !== "failed") return;
-      const key = `${name}\0${nodeId}\0${event}\0${rec.seq}`;
+      const eventKey = event === "node_needs_input" ? eventId ?? "default" : "";
+      const key = `${name}\0${nodeId}\0${event}\0${rec.seq}\0${eventKey}`;
       if (hookFired.has(key)) return;
       // Every event persists its seq on the rec before firing, so a restart cannot re-fire it —
       // node_start included: a crash-heal restarts the same seq (submitted never committed, or
@@ -2149,7 +2152,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const alreadyFired = event === "node_start"
         ? rec.startHookSeq === rec.seq
         : event === "node_needs_input"
-          ? rec.needsInputHookSeq === rec.seq
+          ? rec.needsInputHook?.seq === rec.seq && rec.needsInputHook.keys.includes(eventKey)
           : rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event;
       if (alreadyFired) { markHookFired(key); return; }
       markHookFired(key);
@@ -2160,8 +2163,9 @@ export function createRunEngine(opts: RunEngineOptions): {
           if (r.startHookSeq === rec.seq) return false;
           r.startHookSeq = rec.seq;
         } else if (event === "node_needs_input") {
-          if (r.needsInputHookSeq === rec.seq) return false;
-          r.needsInputHookSeq = rec.seq;
+          const keys = r.needsInputHook?.seq === rec.seq ? r.needsInputHook.keys : [];
+          if (keys.includes(eventKey)) return false;
+          r.needsInputHook = { seq: rec.seq, keys: [...keys, eventKey] };
         } else {
           if (r.terminalHook?.seq === rec.seq && r.terminalHook.event === event) return false;
           r.terminalHook = { seq: rec.seq, event };
@@ -5147,7 +5151,7 @@ Do the work now.`;
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
-      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, needsInputHookSeq: null, workerRequeues: 0,
+      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, needsInputHook: null, workerRequeues: 0,
       specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
       cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,
       acceptedSha: null, defHash: null, origin: null,

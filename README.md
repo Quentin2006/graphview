@@ -121,7 +121,7 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
 - `~/.config/graphview/projects.json`: the extra projects you added.
 - `~/.local/share/graphview/<project id>/`: the run database, screenshot uploads, and per-lane git clones (`lanes/`), outside the repo and synced folders — copying a live SQLite file can corrupt it. Lane clones and labelled containers are removed when you Finish a graph or forget it.
 
-Graphview runs SQLite `PRAGMA optimize` on startup, at most once per project per day. It runs `VACUUM` only when at least 32 MiB and 20% of a database are free pages. To request maintenance immediately, send `POST /api/storage/housekeeping` for the default project or `POST /api/projects/<project id>/storage/housekeeping` for a registered project. The response includes the file size before and after maintenance.
+Graphview runs SQLite `PRAGMA optimize` on startup, at most once per project per day. `VACUUM` is available through `POST /api/storage/housekeeping` for the default project or `POST /api/projects/<project id>/storage/housekeeping` for a registered project. It runs only when at least 32 MiB and 20% of the database are free pages and there is enough free disk space for WAL output. Because SQLite VACUUM is synchronous, requests return `409` while any graph in the project is running or paused; schedule maintenance while the project is idle. The response reports the combined database and WAL size before and after maintenance.
 
 ### Screenshots
 

@@ -560,7 +560,8 @@ Do not write a chat reply for the user unless you need to say something that not
     await release();
     throw e;
   }
-  // Do not delay server startup. VACUUM is attempted only when the database has substantial free pages.
+  // Startup housekeeping is limited to PRAGMA optimize; VACUUM is synchronous and is reserved for
+  // explicit requests after the API confirms that every graph in the project is idle.
   void maintainSqliteDatabaseOnStartup(dataDir).catch((e) => console.warn(`[graphview] SQLite housekeeping failed: ${(e as Error).message}`));
   try {
     run.api.setHarness(harness);

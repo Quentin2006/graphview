@@ -1,9 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { maintainSqliteDatabase } from "./sqlite-housekeeping.ts";
+import { maintainSqliteDatabase, maintainSqliteDatabaseOnStartup } from "./sqlite-housekeeping.ts";
 
 describe("SQLite housekeeping", () => {
   let dir = "";
@@ -13,6 +13,7 @@ describe("SQLite housekeeping", () => {
     dir = mkdtempSync(join(tmpdir(), "graphview-housekeeping-"));
     const path = join(dir, "graphview.sqlite");
     const db = new DatabaseSync(path);
+    db.exec("PRAGMA journal_mode=WAL");
     db.exec("CREATE TABLE run_records (id INTEGER PRIMARY KEY, status TEXT, payload BLOB)");
     const insert = db.prepare("INSERT INTO run_records (status, payload) VALUES (?, ?)");
     for (let i = 0; i < 7_000; i++) insert.run(i === 0 ? "running" : "finished", Buffer.alloc(8_192, i % 255));
@@ -27,6 +28,23 @@ describe("SQLite housekeeping", () => {
       expect(check.prepare("SELECT status FROM run_records WHERE id = 1").get()?.status).toBe("running");
       expect(Number(check.prepare("SELECT COUNT(*) AS n FROM run_records").get()?.n)).toBe(1400);
     } finally { check.close(); }
+  });
+
+  it("throttles startup maintenance across calls and runs again when its marker is removed", async () => {
+    dir = mkdtempSync(join(tmpdir(), "graphview-housekeeping-startup-"));
+    const path = join(dir, "graphview.sqlite");
+    const db = new DatabaseSync(path);
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE data (id INTEGER PRIMARY KEY, value TEXT)");
+    db.close();
+
+    const first = await maintainSqliteDatabaseOnStartup(dir);
+    expect(first).toMatchObject({ optimized: true, vacuumed: false });
+    const marker = join(dir, ".sqlite-housekeeping-last-run");
+    expect(existsSync(marker)).toBe(true);
+    expect(await maintainSqliteDatabaseOnStartup(dir)).toBeNull();
+
+    unlinkSync(marker);
+    expect(await maintainSqliteDatabaseOnStartup(dir)).toMatchObject({ optimized: true, vacuumed: false });
   });
 
   it("does not vacuum databases without substantial reusable space", async () => {

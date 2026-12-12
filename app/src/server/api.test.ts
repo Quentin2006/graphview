@@ -27,11 +27,40 @@ const put = (name: string, body: unknown) =>
 
 describe("API", () => {
   it("runs database housekeeping for the selected project", async () => {
-    const fake = { maintainStorage: async () => ({ optimized: true, vacuumed: true, bytesBefore: 100, bytesAfter: 40 }) };
+    const fake = {
+      run: { runView: async () => null },
+      maintainStorage: async () => ({ optimized: true, vacuumed: true, bytesBefore: 100, bytesAfter: 40 }),
+    };
     app = createApp({ projectDir: dir, engine: fake as any });
     const response = await app.request("/api/storage/housekeeping", { method: "POST" });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ optimized: true, vacuumed: true, bytesBefore: 100, bytesAfter: 40 });
+  });
+
+  it("returns 503 when storage maintenance has no engine", async () => {
+    const response = await app.request("/api/storage/housekeeping", { method: "POST" });
+    expect(response.status).toBe(503);
+  });
+
+  it("returns 409 while any project graph is running or paused", async () => {
+    const fake = {
+      run: { runView: async (name: string) => name === "recipe-app-v1" ? { status: "paused", nodes: {}, inbox: [] } : null },
+      maintainStorage: vi.fn(async () => ({ optimized: true, vacuumed: false, bytesBefore: 100, bytesAfter: 100 })),
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const response = await app.request("/api/storage/housekeeping", { method: "POST" });
+    expect(response.status).toBe(409);
+    expect(fake.maintainStorage).not.toHaveBeenCalled();
+  });
+
+  it("returns 500 when storage maintenance fails", async () => {
+    const fake = {
+      run: { runView: async () => null },
+      maintainStorage: async () => { throw new Error("disk failure"); },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const response = await app.request("/api/storage/housekeeping", { method: "POST" });
+    expect(response.status).toBe(500);
   });
 
   it("lists the project's graphs in a simple switcher", async () => {

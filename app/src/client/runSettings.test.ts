@@ -13,7 +13,7 @@ describe("run settings form", () => {
     expect(new Set(rendered).size).toBe(rendered.length);
     expect([...rendered].sort()).toEqual(
       RUN_SETTINGS_KEYS.filter((k) => !(RUN_HIDDEN_KEYS as readonly string[]).includes(k)).sort());
-    expect(RUN_GROUPS.map((g) => g.title)).toEqual(["Scheduling & approval", "Self-extending graphs", "Budgets", "Crash recovery & preview ports"]);
+    expect(RUN_GROUPS.map((g) => g.title)).toEqual(["Scheduling & approval", "Self-extending graphs", "Learning", "Budgets", "Crash recovery & preview ports"]);
     expect(RUN_ADVANCED_GROUPS.map((g) => [g.title, g.keys.length])).toEqual([
       ["File tools", 7], ["Inspect file counts", 2], ["Timeline", 1], ["Uploads", 2], ["Automations", 1], ["Subagents", 2], ["Warm containers", 1], ["Steward", 2], ["Workers", 1],
     ]);

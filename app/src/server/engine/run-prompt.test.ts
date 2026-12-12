@@ -1,6 +1,6 @@
 // Unit tests for the plan context in a node's first message (C1 / BUG-2).
 import { describe, expect, it } from "vitest";
-import { milestoneResolverInstructions, nodeFirstMessage } from "./run.ts";
+import { handoffEntry, milestoneResolverInstructions, nodeFirstMessage, nodePrompt, SUMMARY_TEMPLATE } from "./run.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 
 const node = (id: string, title = id, extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -71,6 +71,31 @@ describe("nodeFirstMessage plan context", () => {
     expect(none).not.toContain(".graph/<graph>/refs/");
     expect(none).not.toContain("read tool can open image files");
     expect(none).toContain("# Milestone merge resolver rules");
+  });
+
+  it("writes the structured summary template into a node's fixed rules", () => {
+    const msg = nodePrompt(node("build", "Build"));
+    expect(msg).toContain("Write the summary for the next node in this shape");
+    expect(msg).toContain(SUMMARY_TEMPLATE.split("\n").map((line) => `  ${line}`).join("\n"));
+  });
+
+  it("handoff entries carry the delivering edge, route reason and an indented summary", () => {
+    const entry = handoffEntry({
+      node: node("check", "Check"),
+      edge: { from: "check", to: "fix", route: "fail", label: "fix handoff" },
+      routeReason: "auth test still fails",
+      summary: "## Done\nbroke auth\n## Next\nrerun tests",
+      files: ["src/auth.ts"],
+    });
+    expect(entry.split("\n")[0]).toBe('- Node "check" (Check) via route: fail; label: fix handoff');
+    expect(entry).toContain("  route reason: auth test still fails");
+    expect(entry).toContain("  summary:\n    ## Done\n    broke auth\n    ## Next\n    rerun tests");
+    expect(entry).toContain("  files: src/auth.ts");
+  });
+
+  it("handoff entries fall back to the node's declared files and (none)", () => {
+    const entry = handoffEntry({ node: node("a", "A", { output: { files: ["a.md"], summary: true } }) });
+    expect(entry).toBe('- Node "a" (A)\n  summary: (none)\n  files: a.md');
   });
 
   it("handles a graph with no edges and no goal", () => {

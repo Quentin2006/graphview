@@ -1417,6 +1417,18 @@ The following skills are available to you. Use load_skill to read one again in f
 ${parts.join("\n\n")}`;
 }
 
+/** The handoff summary shape every node writes for its downstream nodes. */
+export const SUMMARY_TEMPLATE = `## Done
+What changed and whether it works.
+## Decisions
+Choices you made and why.
+## Files
+Each file you touched and what it now holds.
+## Next
+What the next node should do first.
+## Open
+Unresolved questions, risks, or checks that still fail.`;
+
 /** Shared rules for every kind; kind-specific rules are appended by nodePrompt. */
 function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = false, refsDir?: string): string {
   const where = workspaceDir
@@ -1432,7 +1444,9 @@ function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = fals
 
 # Graphview node rules (fixed)
 ${where}
-- When your work is done, call submit_output(files, summary): the files you wrote, and a short written summary the next node reads. The app checks that each declared output exists (globs must match at least one file), runs your check command if any, and records the result.
+- When your work is done, call submit_output(files, summary): the files you wrote, and a handoff summary the next node reads. The app checks that each declared output exists (globs must match at least one file), runs your check command if any, and records the result.
+- Write the summary for the next node in this shape (one or two lines per heading; write "none" when a heading does not apply):
+${SUMMARY_TEMPLATE.split("\n").map((line) => `  ${line}`).join("\n")}
 - When you need a decision from the user, call ask_user(question, options?). The answer comes back as the tool result; keep working after it.
 ${nodeKind(node) === "agent" ? `- You may call spawn_subagent(kind, task, steps?) to delegate a bounded read-only question (explore) or critique (review) to a subagent that cannot change files; its summary comes back as the tool result.\n` : ""}
 ${container ? `
@@ -1453,6 +1467,29 @@ export function milestoneResolverInstructions(node: GraphNode, dir: string, refs
 - The engine parked a conflicted merge of an incoming graph branch into the graph branch in this resolver workspace. Repair the conflicted files with read/write/edit/bash; keep changes limited to the files listed in your first message.
 - NEVER run git commit, git merge --continue, checkout, branch or worktree commands: submitting commits the pending merge for you and publishes it to the graph branch.
 - Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
+}
+
+/** One upstream handoff: the edge that delivered the work (route/label), why the route was taken,
+ *  the upstream summary (indented so its own headings stay inside the entry) and its output files. */
+export function handoffEntry(args: {
+  node: GraphNode; edge?: GraphEdge; routeReason?: string | null; summary?: string | null; files?: string[];
+}): string {
+  const { node, edge, routeReason, summary, files } = args;
+  const via = [
+    edge?.route?.trim() ? `route: ${edge.route.trim()}` : "",
+    edge?.label?.trim() ? `label: ${edge.label.trim()}` : "",
+  ].filter(Boolean);
+  const text = summary ?? "(none)";
+  // A multi-line summary keeps its own headings: indent it so it stays inside this entry.
+  const summaryLines = text.includes("\n")
+    ? ["  summary:", ...text.split("\n").map((line) => `    ${line}`)]
+    : [`  summary: ${text}`];
+  return [
+    `- Node "${node.id}" (${node.title})${via.length ? ` via ${via.join("; ")}` : ""}`,
+    routeReason?.trim() ? `  route reason: ${routeReason.trim()}` : "",
+    ...summaryLines,
+    `  files: ${(files ?? node.output.files).join(", ")}`,
+  ].filter(Boolean).join("\n");
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
@@ -3868,19 +3905,24 @@ export function createRunEngine(opts: RunEngineOptions): {
     return ref;
   }
 
-  /** Handoff text of every DONE upstream node. Skipped parents are named separately in the first message. */
+  /** Handoff text of every DONE upstream node, from the edge that actually delivered it.
+   *  Skipped parents are named separately in the first message. */
   async function upstreamHandoffs(graph: Graph, nodeId: string): Promise<{ handoffs: string[]; skipped: string[] }> {
     const docNow = await readRun(graph.name);
-    const upstream = withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)
-      .filter((e) => e.route === undefined || docNow?.nodes[e.from]?.route === e.route || docNow?.nodes[e.from]?.status === "skipped")
-      .map((e) => nodeOf(graph, e.from)!).filter(Boolean);
+    const incoming = withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)
+      .filter((e) => e.route === undefined || docNow?.nodes[e.from]?.route === e.route || docNow?.nodes[e.from]?.status === "skipped");
     const handoffs: string[] = [];
     const skipped: string[] = [];
-    for (const u of upstream) {
+    const seen = new Set<string>();
+    for (const edge of incoming) {
+      if (seen.has(edge.from)) continue;
+      seen.add(edge.from);
+      const u = nodeOf(graph, edge.from);
+      if (!u) continue;
       const status = docNow?.nodes[u.id]?.status ?? "waiting";
       if (status === "done") {
         const r = docNow?.nodes[u.id];
-        handoffs.push(`- Node "${u.id}" (${u.title})\n  summary: ${r?.summary ?? "(none)"}\n  files: ${(r?.outputFiles ?? u.output.files).join(", ")}`);
+        handoffs.push(handoffEntry({ node: u, edge, routeReason: r?.routeReason, summary: r?.summary, files: r?.outputFiles ?? u.output.files }));
       } else if (status === "skipped") skipped.push(`${u.id} (${u.title})`);
     }
     return { handoffs, skipped };

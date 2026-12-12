@@ -4,10 +4,12 @@ import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import {
   HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_SETTINGS_KEYS, checkRunPatch, checkWorkers, defaultRunSettings, runSettingProblem, slugify,
-  type EndpointConfig, type EndpointInput, type EndpointPatch, type HostReview, type ModelRole, type ModelSettings, type PrBackend, type RunSettings,
-  type WorkerConfig,
+  type EndpointConfig, type EndpointInput, type EndpointPatch, type HostReview, type ModelRole, type ModelSettings, type PrBackend, type ProviderAccountMeta,
+  type RunSettings, type WorkerConfig,
 } from "../../shared/settings.ts";
 import { checkEndpointConfig, checkEndpointId, registerEndpoint, unregisterEndpoint, isBuiltinProvider } from "./providers.ts";
+import { isSlotOf, providerOfSlot } from "./credentials.ts";
+import { resetSlotHealth } from "./pool.ts";
 import { settingsPath } from "./paths.ts";
 
 export interface ModelRef { provider: string; modelId: string }
@@ -85,6 +87,8 @@ export interface Settings {
   workers?: WorkerConfig[];
   /** Overrides of the global run settings; a missing key means the default. */
   run?: Partial<RunSettings>;
+  /** Non-secret metadata of provider accounts (labels, enabled); credentials live in credentials.json. */
+  providerAccounts?: Record<string, ProviderAccountMeta[]>;
 }
 
 /** Defaults applied when reading old settings.json or writing the settings API view. */
@@ -147,6 +151,57 @@ const WELL_FORMED = (s: unknown): s is string => {
   try { parseModel(s); return true; } catch { return false; }
 };
 
+/** Account labels are owner-entered text shown in the UI and in one resume note: trimmed, short, one line. */
+export const MAX_ACCOUNT_LABEL = 40;
+
+export function checkAccountLabel(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const label = value.trim();
+  if (!label || label.length > MAX_ACCOUNT_LABEL) return undefined;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(label)) return undefined;
+  return label;
+}
+
+/**
+ * Tolerant parse of settings.json's providerAccounts: invalid entries are dropped with a warning,
+ * duplicate slots keep the first, and no secret ever lives here.
+ */
+export function parseProviderAccounts(raw: unknown): Record<string, ProviderAccountMeta[]> {
+  const out: Record<string, ProviderAccountMeta[]> = {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    console.warn("[graphview] ignoring providerAccounts in settings.json: must be an object");
+    return out;
+  }
+  for (const [provider, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!provider || providerOfSlot(provider) !== provider) {
+      console.warn(`[graphview] ignoring providerAccounts entry for invalid provider "${provider}"`);
+      continue;
+    }
+    if (!Array.isArray(list)) {
+      console.warn(`[graphview] ignoring providerAccounts for "${provider}": must be an array`);
+      continue;
+    }
+    const seen = new Set<string>();
+    const accounts: ProviderAccountMeta[] = [];
+    for (const item of list) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) { console.warn(`[graphview] ignoring an invalid account of "${provider}"`); continue; }
+      const e = item as Record<string, unknown>;
+      const slot = e.slot;
+      const label = checkAccountLabel(e.label);
+      const createdAt = typeof e.createdAt === "string" && Number.isFinite(Date.parse(e.createdAt)) ? e.createdAt : undefined;
+      if (typeof slot !== "string" || !isSlotOf(provider, slot) || seen.has(slot) || !label || createdAt === undefined) {
+        console.warn(`[graphview] ignoring an invalid account of "${provider}"`);
+        continue;
+      }
+      seen.add(slot);
+      accounts.push({ slot, label, enabled: e.enabled !== false, createdAt });
+    }
+    if (accounts.length) out[provider] = accounts;
+  }
+  return out;
+}
+
 /** Parse settings.json text, tolerating the legacy {"defaultModel": "provider/id"} shape. Returns whether it migrated. */
 export function parseSettings(text: string): { settings: Settings; migrated: boolean; raw: Record<string, unknown> } {
   const raw = JSON.parse(text) as Record<string, unknown>;
@@ -192,6 +247,10 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
       else run[key] = v;
     }
     if (Object.keys(run).length) settings.run = run as Partial<RunSettings>;
+  }
+  if (raw.providerAccounts !== undefined) {
+    const accounts = parseProviderAccounts(raw.providerAccounts);
+    if (Object.keys(accounts).length) settings.providerAccounts = accounts;
   }
   if (Array.isArray(raw.customEndpoints)) {
     const seen = new Set<string>();
@@ -260,10 +319,33 @@ export class SettingsService {
     return e ? structuredClone(e) : undefined;
   }
 
-  /** Whether an api key for the endpoint is stored (never the key itself). */
+  /** Whether an api key for the endpoint is stored in any account slot (never the key itself). */
   async hasKey(id: string): Promise<boolean> {
-    const c = await this.#store.read(id).catch(() => undefined);
-    return c?.type === "api_key" && !!c.key;
+    const list = await this.#store.list().catch(() => []);
+    for (const { providerId } of list) {
+      if (!isSlotOf(id, providerId)) continue;
+      const c = await this.#store.read(providerId).catch(() => undefined);
+      if (c?.type === "api_key" && c.key) return true;
+    }
+    return false;
+  }
+
+  /** Non-secret account metadata by provider (labels, enabled flags). */
+  accounts(): Record<string, ProviderAccountMeta[]> {
+    return structuredClone(this.#data.providerAccounts ?? {});
+  }
+
+  /** Persist one provider's account metadata (serialized with every other settings write). */
+  saveAccounts(provider: string, accounts: ProviderAccountMeta[]): Promise<void> {
+    return this.#serial(async () => {
+      const all = { ...this.#data.providerAccounts };
+      if (accounts.length) all[provider] = accounts; else delete all[provider];
+      const next: Settings = { ...this.#data };
+      if (Object.keys(all).length) next.providerAccounts = all; else delete next.providerAccounts;
+      const prev = this.#data;
+      this.#data = next;
+      try { this.#write(); } catch (e) { this.#data = prev; throw e; }
+    });
   }
 
   #write(): void {
@@ -406,6 +488,8 @@ export class SettingsService {
 
   async #putKey(id: string, key: string): Promise<void> {
     await this.#store.modify(id, async () => ({ type: "api_key", key }));
+    // A replaced key invalidates the old key's failures: never keep a slot excluded after a new key is stored.
+    resetSlotHealth(this.#models, id);
   }
 
   addEndpoint(input: EndpointInput & Record<string, unknown>): Promise<EndpointConfig> {
@@ -485,13 +569,18 @@ export class SettingsService {
   removeEndpoint(id: string): Promise<void> {
     return this.#serial(async () => {
       if (!this.#data.customEndpoints.some((e) => e.id === id)) throw new SettingsError(`no such endpoint "${id}"`, 404);
+      const providerAccounts = { ...this.#data.providerAccounts };
+      delete providerAccounts[id];
       const next: Settings = { ...this.#data, customEndpoints: this.#data.customEndpoints.filter((e) => e.id !== id) };
+      if (Object.keys(providerAccounts).length) next.providerAccounts = providerAccounts; else delete next.providerAccounts;
       this.#clearRefs(next, id);
       const prev = this.#data;
       this.#data = next;
       try { this.#write(); } catch (e) { this.#data = prev; throw e; }
       if (!isBuiltinProvider(id)) unregisterEndpoint(this.#models, id);
-      await this.#store.delete(id).catch(() => {});
+      // Every account slot of the endpoint is gone with it, not just the primary.
+      const list = await this.#store.list().catch(() => []);
+      for (const { providerId } of list) if (isSlotOf(id, providerId)) await this.#store.delete(providerId).catch(() => {});
     });
   }
 

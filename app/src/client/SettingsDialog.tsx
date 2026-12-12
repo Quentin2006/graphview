@@ -1,5 +1,5 @@
 import "./attachments.css";
-import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type { FormEvent } from "react";
 import type {
   CustomEndpoint, EndpointApi, EndpointModel, HostReview, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
@@ -22,9 +22,10 @@ import { THEME_PREFS, useTheme, type ThemePref } from "./theme.ts";
 import type { Skill, SkillInput, SkillScope } from "../shared/skills.ts";
 import { SKILL_NAME_RE } from "../shared/skills.ts";
 import { globalSkills, projectSkills, skillsErrText, type ProjectSkillsApi } from "./skillsApi.ts";
+import { projectKnowledge, knowledgeErrText, type KnowledgeEntry, type KnowledgeInput } from "./knowledgeApi.ts";
 import "./settings.css";
 
-type Tab = "models" | "run" | "containers" | "doctor" | "skills" | "automations" | "appearance";
+type Tab = "models" | "run" | "containers" | "doctor" | "skills" | "knowledge" | "automations" | "appearance";
 /** Legacy "accounts"/"endpoints" deep links stay accepted (untouched callers still pass them)
  *  and normalize to the Models tab below; they are not rail tabs any more. */
 export type SettingsTab = Tab | "accounts" | "endpoints";
@@ -168,6 +169,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
     { id: "containers", label: "Runtime & Git", keywords: "runtime git pr backend github podman containers pr pull request" },
     { id: "doctor", label: "Doctor", keywords: "doctor environment diagnostics node git podman port dirs project repo tailscale health check" },
     { id: "skills", label: "Skills", keywords: "skills instructions global project markdown" },
+    { id: "knowledge", label: "Knowledge", keywords: "knowledge constitution rules facts context agents.md claude.md import" },
     // Automations belong to one project: only offered when the dialog has a project context.
     ...(projectId ? [{ id: "automations" as Tab, label: "Automations", keywords: "automations schedule cron run graph template" }] : []),
     { id: "appearance", label: "Appearance", keywords: "appearance theme color dark light omarchy browser minimap edge labels" },
@@ -231,6 +233,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
           {activeTab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
           {activeTab === "doctor" && <DoctorTab projectId={projectId} />}
           <div hidden={activeTab !== "skills"}><SkillsTab currentProject={projectId ?? null} /></div>
+          <div hidden={activeTab !== "knowledge"}><KnowledgeTab currentProject={projectId ?? null} /></div>
           {projectId && <div hidden={activeTab !== "automations"}><AutomationsTab projectId={projectId} projectName={projectName} /></div>}
           {activeTab === "appearance" && <AppearanceTab onViewPrefChange={onViewPrefChange} />}
         </div>
@@ -1751,6 +1754,179 @@ function SkillForm({ scope, initial, client, projectName, onDone, onClose }: {
         <span className="spacer" />
         <button type="button" className="sm" onClick={onClose}>Cancel</button>
         <button type="submit" className="sm primary" disabled={!canSave || busy}>{busy ? "Saving…" : "Save"}</button>
+      </div>
+    </form>
+  );
+}
+
+/* ===================== Knowledge ===================== */
+
+/**
+ * Project knowledge: constitution rules and facts the user approves. They are injected into every
+ * Architect prompt and node. AGENTS.md/CLAUDE.md import goes through the graph's Architect, which
+ * proposes entries that still need approval (they show up in the Architect panel).
+ */
+export function KnowledgeTab({ currentProject }: { currentProject: string | null }) {
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [project, setProject] = useState(currentProject ?? "");
+  const [entries, setEntries] = useState<KnowledgeEntry[] | null>(null);
+  const [graphs, setGraphs] = useState<GraphSummary[]>([]);
+  const [importGraph, setImportGraph] = useState("");
+  const [error, setError] = useState("");
+  const [importStatus, setImportStatus] = useState("");
+  const [editing, setEditing] = useState<KnowledgeEntry | "new" | null>(null);
+  const [confirm, setConfirm] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.projects().then((list) => {
+      const usable = list.filter((p) => !p.missing);
+      setProjects(usable);
+      setProject((cur) => (cur && usable.some((p) => p.id === cur) ? cur : usable[0]?.id ?? ""));
+    }).catch((e) => setError(knowledgeErrText(e)));
+  }, []);
+
+  const client = useMemo(() => project ? projectKnowledge(`/api/projects/${encodeURIComponent(project)}`) : null, [project]);
+  const reload = useCallback(async () => {
+    if (!client) { setEntries([]); return; }
+    setError("");
+    try {
+      const [list, gs] = await Promise.all([client.list(), projectApi(project).graphs()]);
+      setEntries(Array.isArray(list) ? list : []);
+      const graphList = Array.isArray(gs) ? gs : [];
+      setGraphs(graphList);
+      setImportGraph((cur) => (cur && graphList.some((g) => g.name === cur) ? cur : graphList[0]?.name ?? ""));
+    } catch (e) { setError(knowledgeErrText(e)); }
+  }, [client, project]);
+  useEffect(() => { setEntries(null); setEditing(null); setConfirm(null); setImportStatus(""); void reload(); }, [reload]);
+
+  const remove = async (id: string) => {
+    if (!client) return;
+    try { await client.remove(id); setConfirm(null); await reload(); }
+    catch (e) { setError(knowledgeErrText(e)); }
+  };
+  const importFiles = async () => {
+    if (!client || !importGraph) return;
+    setImportStatus("Importing…"); setError("");
+    try {
+      const r = await client.importFiles(importGraph);
+      setImportStatus(`Sent ${r.files.join(", ")} to the Architect: review its proposals in the Architect panel.`);
+    } catch (e) { setImportStatus(""); setError(knowledgeErrText(e)); }
+  };
+
+  const group = (kind: KnowledgeEntry["kind"]) => entries?.filter((e) => e.kind === kind) ?? [];
+  const card = (e: KnowledgeEntry) => (
+    <div className="set-skill-card" key={e.id}>
+      <div className="set-card-head">
+        <div className="set-card-title"><code>{e.title}</code></div>
+        <span className="pill">{e.kind}</span>
+        {e.origin === "architect" && <span className="pill">Architect</span>}
+      </div>
+      <pre className="cmd"><code>{e.body}</code></pre>
+      <div className="set-actions">
+        <button type="button" className="sm" onClick={() => setEditing(e)}>Edit</button>
+        {confirm === e.id ? (
+          <>
+            <span className="set-help">Delete this entry?</span>
+            <button type="button" className="sm danger" onClick={() => void remove(e.id)}>Delete</button>
+            <button type="button" className="sm" onClick={() => setConfirm(null)}>Keep</button>
+          </>
+        ) : <button type="button" className="sm" onClick={() => setConfirm(e.id)}>Delete</button>}
+      </div>
+    </div>
+  );
+
+  return (
+    <section className="set-section">
+      <h3>Knowledge</h3>
+      <p className="set-help">Rules and facts you approve once. They are added to every Architect prompt and every node, so a project convention is followed without repeating it.</p>
+      {error && <div className="errors">{error}</div>}
+      {!project && <div className="set-note">Add a project to manage its knowledge.</div>}
+      {project && (
+        <>
+          <div className="set-card">
+            <div className="set-card-head">
+              <div className="set-card-title">Project knowledge</div>
+              <label className="set-skill-project">
+                <span>Project</span>
+                <select value={project} aria-label="Project for knowledge" onChange={(e) => { setProject(e.target.value); }}>
+                  {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+            </div>
+            {entries === null && <div className="set-note">Loading…</div>}
+            {entries?.length === 0 && <div className="set-note">No knowledge yet. Add a rule or import AGENTS.md.</div>}
+            {entries && entries.length > 0 && <>
+              <div className="set-card-title">Constitution (binding rules)</div>
+              {group("constitution").length === 0 ? <div className="set-note">No rules yet.</div> : group("constitution").map(card)}
+              <div className="set-card-title">Facts (context)</div>
+              {group("fact").length === 0 ? <div className="set-note">No facts yet.</div> : group("fact").map(card)}
+            </>}
+            <div className="set-actions"><button type="button" className="sm primary" onClick={() => setEditing("new")}>New entry</button></div>
+          </div>
+          <div className="set-card">
+            <div className="set-card-head"><div className="set-card-title">Import AGENTS.md / CLAUDE.md</div></div>
+            <div className="set-help">Sends the project's instruction files to a graph's Architect, which proposes knowledge entries for your approval.</div>
+            {graphs.length === 0
+              ? <div className="set-note">Open a graph first: the import runs through its Architect.</div>
+              : <div className="set-actions">
+                  <label className="set-skill-project">
+                    <span>Graph</span>
+                    <select value={importGraph} aria-label="Graph for the import" onChange={(e) => setImportGraph(e.target.value)}>
+                      {graphs.map((g) => <option key={g.name} value={g.name}>{g.title || g.name}</option>)}
+                    </select>
+                  </label>
+                  <button type="button" className="sm" onClick={() => void importFiles()}>Import</button>
+                  {importStatus && <span className="set-help" role="status">{importStatus}</span>}
+                </div>}
+          </div>
+          {editing && client && <KnowledgeForm initial={editing === "new" ? null : editing} client={client}
+            onDone={() => { setEditing(null); void reload(); }} onClose={() => setEditing(null)} />}
+        </>
+      )}
+    </section>
+  );
+}
+
+/** Create or edit one knowledge entry. The title is the identity: editing a title creates a new entry. */
+function KnowledgeForm({ initial, client, onDone, onClose }: {
+  initial: KnowledgeEntry | null; client: ReturnType<typeof projectKnowledge>; onDone: () => void; onClose: () => void;
+}) {
+  const [kind, setKind] = useState<KnowledgeEntry["kind"]>(initial?.kind ?? "constitution");
+  const [title, setTitle] = useState(initial?.title ?? "");
+  const [body, setBody] = useState(initial?.body ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || !title.trim() || !body.trim()) return;
+    setBusy(true); setError("");
+    try { await client.save({ kind, title: title.trim(), body } as KnowledgeInput); onDone(); }
+    catch (er) { setError(knowledgeErrText(er)); }
+    finally { setBusy(false); }
+  };
+  return (
+    <form className="set-card" onSubmit={(e) => void save(e)} noValidate>
+      <div className="set-card-head"><div className="set-card-title">{initial ? `Edit: ${initial.title}` : "New knowledge entry"}</div></div>
+      <label className="set-field">
+        <span>Kind</span>
+        <select value={kind} onChange={(e) => setKind(e.target.value as KnowledgeEntry["kind"])}>
+          <option value="constitution">Rule (constitution: binding for every node and the Architect)</option>
+          <option value="fact">Fact (background context)</option>
+        </select>
+      </label>
+      <label className="set-field">
+        <span>Title</span>
+        <input className="txt" value={title} onChange={(e) => setTitle(e.target.value)} aria-label="Knowledge title" placeholder="Use tabs for indentation" />
+      </label>
+      <label className="set-field">
+        <span>Body (markdown)</span>
+        <textarea className="set-skill-body" value={body} onChange={(e) => setBody(e.target.value)} aria-label="Knowledge body" spellCheck={false} placeholder="One rule or fact, stated so it stands on its own." />
+      </label>
+      {error && <div className="errors">{error}</div>}
+      <div className="set-actions set-footer">
+        <span className="spacer" />
+        <button type="button" className="sm" onClick={onClose}>Cancel</button>
+        <button type="submit" className="sm primary" disabled={busy || !title.trim() || !body.trim()}>{busy ? "Saving…" : "Save"}</button>
       </div>
     </form>
   );

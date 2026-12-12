@@ -17,6 +17,7 @@ import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
 import { readNotifyWebhookUrl, writeNotifyWebhookUrl } from "./engine/credentials.ts";
+import { resetSlotHealth } from "./engine/pool.ts";
 import type { GlobalScheduler } from "./engine/scheduler.ts";
 
 /** Loopback, private, link-local and unspecified/this-network IPv4 ranges. */
@@ -425,6 +426,8 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const verdict = await checkCandidateKey(p, key);
     if (verdict === "auth") return bad(c, `That API key was rejected (${p.name}) — check it and try again`);
     await store.modify(p.id, async () => ({ type: "api_key", key }));
+    // The old key's failures must not keep the account excluded after a replacement.
+    resetSlotHealth(models, p.id);
     const status = await statusOf(p);
     refreshProvider(p.id);
     return c.json(verdict === "unreachable"

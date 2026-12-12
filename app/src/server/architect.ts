@@ -9,10 +9,12 @@ import { runSettings } from "./engine/settings.ts";
 import { validateGraph } from "../shared/validate.ts";
 import { diffGraph, diffSummaryLines } from "../shared/graphdiff.ts";
 import { checkSkillInput, findSkillMentions, SKILL_NAME_RE } from "../shared/skills.ts";
+import { checkKnowledgeInput } from "../shared/knowledge.ts";
 import { classify } from "./engine/run.ts";
 import type { LibraryEntry, LibraryKind, LibraryOrigin } from "../shared/library.ts";
 import { librarySecretProblem, type LibraryStore } from "./library.ts";
 import { SkillStore } from "./skills.ts";
+import type { KnowledgeStore } from "./knowledge.ts";
 import { firstModelString, type Graph, type GraphEdge, type GraphNode, type ModelChain } from "../shared/types.ts";
 import type { ChatImage, Engine, ProposeResult } from "./engine/engine.ts";
 import { extensionOf, loadAsBase64, readUpload, writeBinaryAtomic } from "./uploads.ts";
@@ -643,6 +645,25 @@ export function createProposeSkillHandler(projectDir: string, store: SkillStore)
       return { ok: false, text: `The skill was rejected: ${(e as Error).message}` };
     }
     return { ok: true, text: 'skill proposal shown to the user; it is saved only if they approve' };
+  };
+}
+
+// ---- propose_knowledge (pending proposal, user approval) -----------------
+
+/** Architect callback for propose_knowledge: validate and queue a pending proposal, never save the entry. */
+export function createProposeKnowledgeHandler(projectDir: string, store: KnowledgeStore) {
+  return async (conversationId: number, raw: unknown): Promise<ProposeResult> => {
+    const found = (await listArchitects(projectDir)).find(([, m]) => m.conversationId === conversationId);
+    if (!found) return { ok: false, text: `No graph folder owns conversation ${conversationId}; the knowledge proposal was not stored.` };
+    const [graph] = found;
+    const checked = checkKnowledgeInput(raw);
+    if (!checked.ok) return { ok: false, text: `The knowledge entry was rejected. Fix every error and call propose_knowledge again:\n- ${checked.errors.join("\n- ")}` };
+    try {
+      await store.propose(projectDir, graph, checked.value);
+    } catch (e) {
+      return { ok: false, text: `The knowledge entry was rejected: ${(e as Error).message}` };
+    }
+    return { ok: true, text: "knowledge proposal shown to the user; it is saved only if they approve" };
   };
 }
 

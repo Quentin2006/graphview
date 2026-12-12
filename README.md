@@ -33,7 +33,7 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
   - **Steering.** A message sent while an agent is busy is queued (shown dimmed) for its next turn. The Architect and *running* nodes accept this; a node that is not running does not.
   - **Screenshots.** Paste, drag or attach images in the Architect chat (png, jpeg, webp or gif; by default up to 5 per message, 8 MB each — both limits are in Settings → Run limits) for vision models.
   - **Navigation.** Projects and graphs in a sidebar with an Activity list (failed first, then running, then a collapsed done list). Finished graphs sort to the very bottom, dimmed, and their menu offers Reopen/Reset instead of Finish. Cmd/Ctrl+B collapses the sidebar. The right panel is resizable.
-  - **Top bar and Settings.** The top bar shows `project / graph name` and run controls. **Settings** covers Models (provider sign-in, accounts and custom endpoints), Run limits, Runtime & Git (Podman status/setup and the PR backend), Doctor (environment checks), Skills, Automations, and Appearance. Model-list refresh documentation refers to a client cache reload unless a server refresh endpoint is explicitly available.
+  - **Top bar and Settings.** The top bar shows `project / graph name` and run controls. **Settings** covers Models (provider sign-in, accounts and custom endpoints), Run limits, Runtime & Git (Podman status/setup and the PR backend), Doctor (environment checks), Skills, Knowledge, Automations, and Appearance. Model-list refresh documentation refers to a client cache reload unless a server refresh endpoint is explicitly available.
   - **Notifications.** Optional (bell in the sidebar footer): browser notifications and a tab-title badge when a graph needs you, fails or finishes, also from a background tab.
 
 ## Containers, branches and review
@@ -119,11 +119,17 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
   - `prBackend`: the per-node PR backend, `auto`, `github` or `local` (default `auto`: GitHub PRs when the project has a GitHub remote and `gh` is signed in, otherwise PRs recorded locally).
   - `hostReview`: how a risky host command escalates, `ask` or `auto` (default `ask`: it waits for you; `auto` asks a reviewer model first).
   - `workers`: remote worker machines (`id`, `label`, `dest` as `[user@]host`, `enabled`, `maxLanes` 1–8); absent or empty means local only.
+  - `providerAccounts`: non-secret metadata for each provider account (`slot`, `label`, `enabled`, `createdAt`); API keys and tokens stay in credentials.json.
   - `run`: a partial object holding only the non-default global run settings (see Settings → Run limits), including browser verification's `verifyTimeoutSec` (capture timeout, default 60) and `verifyKeepPerNode` (evidence kept per node, default 10); a key that is absent means its default.
 
   The Settings dialog edits all of these (the model picks and custom endpoints under Models, `prBackend` under Runtime & Git, and `hostReview` and `run` under Run limits). A model you did not set falls back to the newest Claude Sonnet when Anthropic is signed in, otherwise to the first available model. An old `{"defaultModel": …}` file is migrated on load.
 - `~/.config/graphview/projects.json`: the extra projects you added.
+- `~/.config/graphview/dev-servers.json`: per-project dev server ports used by the Preview button (no secrets).
 - `~/.local/share/graphview/<project id>/`: the run database, screenshot uploads, browser-verification evidence (`graphs/<graph>/evidence/`), and per-lane git clones (`lanes/`), outside the repo and synced folders — copying a live SQLite file can corrupt it. Lane clones and labelled containers are removed when you Finish a graph or forget it.
+
+### Preview portals
+
+Each project can point at a local dev server. In the Projects menu, click the preview icon next to a project (shift-click to change the port) and enter the port the dev server listens on at `127.0.0.1`. The button opens `/preview/<project id>/`, which Graphview's own authenticated server proxies to that port, so the preview also works from a phone on the tailnet. The proxy only ever connects to `127.0.0.1:<configured port>` (the URL never carries a host or port), forwards no Graphview credentials, and drops cookies in both directions. Graphview does not start the dev server: run it yourself. Apps that load assets from absolute paths (`/src/...`) need their dev server's base path set to the portal URL.
 
 ### Screenshots
 
@@ -147,11 +153,13 @@ Check commands run in their own process groups. Pause, timeout and normal server
 
 - `app/` — the application (`scripts/login.ts` is the login helper)
 - `docs/quickstart.md` — install, first project, first Architect goal, run, and where files live
+- `docs/deep-links.md` — shareable project, graph, node and panel URLs, including browser history behaviour
 - `docs/troubleshooting.md` — common failure modes (server/port, auth, checks, Podman, validation, hooks) and their fixes
 - `docs/node-kinds.md` — the contract for graph authors: node kinds, conditions and route edges, fork edges, workspace rules and examples
 - `docs/schemas/graph.schema.json` / `docs/schemas/hooks.schema.json` — JSON Schemas (draft 2020-12) for `graph.json` and `.graph/hooks.json`, for editor autocomplete via the `$schema` field
 - `docs/container-isolation.md` — the container/branch/PR specification, including verified implementation deviations
 - `docs/skills.md` — reusable instructions: SKILL.md format, global/project skills, read-only `.agents/skills`, defaults, per-node skills and proposal diffs
+- `docs/knowledge.md` — project knowledge and the constitution: approved rules and facts injected into every Architect prompt and node, Architect proposals, and importing AGENTS.md/CLAUDE.md
 - `docs/plan.md` — the current MVP plan and the original design notes
 - `v1-full` — git tag with the old, full v1
 

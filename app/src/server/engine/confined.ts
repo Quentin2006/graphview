@@ -8,6 +8,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { Worker } from "node:worker_threads";
 import picomatch from "picomatch";
 import { runSettings } from "./settings.ts";
+import { RUN_NUMBER_SPECS } from "../../shared/settings.ts";
 import { sniffImage, type ImageMime } from "../uploads.ts";
 
 export class ConfineError extends Error {}
@@ -309,23 +310,21 @@ export async function resolveInRoots(roots: readonly string[], p: string, forWri
     : `"${p}" is outside your workspace and declared mounts`);
 }
 
-export async function nodeReadFile(conversationId: number, p: string, offset?: number, limit?: number, cwd?: string): Promise<string> {
-  const roots = nodeRoots.get(conversationId);
-  if (!roots) throw new ConfineError("this node has no confined file roots");
-  const abs = await resolveInRoots(roots.readRoots, p, false, cwd);
-  const st = await stat(abs);
-  if (st.isDirectory()) return dirListing(abs, p);
-  if (!st.isFile()) throw new ConfineError(`"${p}" is not a regular file`);
-  if (await looksBinary(abs)) throw new ConfineError(`"${p}" looks like a binary file`);
+/** One text read: at most the spec-max read window from the start of the file, then the configured output budget and line slice. */
+async function readTextWindow(abs: string, fileSize: number, offset?: number, limit?: number): Promise<string> {
+  const { MAX_READ_BYTES, MAX_READ_LINES } = limits();
+  // The window must cover the whole configured output budget (a smaller hard cap makes any readMaxBytes
+  // above it silently unreachable) yet stay at the spec max when readMaxBytes is small, so an offset slice
+  // of a file larger than one call's output still lands in-window.
+  const size = Math.min(fileSize, RUN_NUMBER_SPECS.readMaxBytes.max);
   const fh = await open(abs, "r");
   let text: string;
+  let bytesRead = 0;
   try {
-    const size = Math.min(st.size, 4_000_000);
     const buf = Buffer.alloc(size);
-    const { bytesRead } = await fh.read(buf, 0, size, 0);
+    ({ bytesRead } = await fh.read(buf, 0, size, 0));
     text = buf.subarray(0, bytesRead).toString("utf8");
   } finally { await fh.close(); }
-  const { MAX_READ_BYTES, MAX_READ_LINES } = limits();
   const lines = text.split("\n");
   const start = Math.max(1, Math.floor(offset ?? 1));
   const max = Math.min(MAX_READ_LINES, Math.max(1, Math.floor(limit ?? MAX_READ_LINES)));
@@ -337,7 +336,23 @@ export async function nodeReadFile(conversationId: number, p: string, offset?: n
     out += next;
   }
   if (start - 1 + n < lines.length) out += `… ${lines.length - (start - 1 + n)} more lines; continue with offset=${start + n}\n`;
+  // The window ended before the file did: the split above cannot see the rest, so say so instead of
+  // returning a silently incomplete file the caller cannot continue from.
+  else if (bytesRead < fileSize) out += n
+    ? `… read truncated at ${bytesRead} of ${fileSize} bytes; continue with offset=${start + n}\n`
+    : `… read truncated at ${bytesRead} of ${fileSize} bytes; the requested offset is past the read window\n`;
   return out || "(empty file or offset past the end)\n";
+}
+
+export async function nodeReadFile(conversationId: number, p: string, offset?: number, limit?: number, cwd?: string): Promise<string> {
+  const roots = nodeRoots.get(conversationId);
+  if (!roots) throw new ConfineError("this node has no confined file roots");
+  const abs = await resolveInRoots(roots.readRoots, p, false, cwd);
+  const st = await stat(abs);
+  if (st.isDirectory()) return dirListing(abs, p);
+  if (!st.isFile()) throw new ConfineError(`"${p}" is not a regular file`);
+  if (await looksBinary(abs)) throw new ConfineError(`"${p}" looks like a binary file`);
+  return readTextWindow(abs, st.size, offset, limit);
 }
 
 // Write through an O_NOFOLLOW fd: that makes the final-component check atomic with open.
@@ -427,29 +442,7 @@ export async function readFileTool(projectDir: string, p: string, offset?: numbe
   if (st.isDirectory()) return dirListing(abs, rel);
   if (!st.isFile()) throw new ConfineError(`"${rel}" is not a regular file`);
   if (await looksBinary(abs)) throw new ConfineError(`"${rel}" looks like a binary file`);
-  const fh = await open(abs, "r");
-  let text: string;
-  try {
-    const size = Math.min(st.size, 4_000_000);
-    const buf = Buffer.alloc(size);
-    const { bytesRead } = await fh.read(buf, 0, size, 0);
-    text = buf.subarray(0, bytesRead).toString("utf8");
-  } finally {
-    await fh.close();
-  }
-  const { MAX_READ_BYTES, MAX_READ_LINES } = limits();
-  const lines = text.split("\n");
-  const start = Math.max(1, Math.floor(offset ?? 1));
-  const max = Math.min(MAX_READ_LINES, Math.max(1, Math.floor(limit ?? MAX_READ_LINES)));
-  let out = "";
-  let n = 0;
-  for (let i = start - 1; i < lines.length && n < max; i++, n++) {
-    const next = `${i + 1}\t${lines[i]}\n`;
-    if (out.length + next.length > MAX_READ_BYTES) { out += `… output cut at ${MAX_READ_BYTES} bytes; continue with offset=${i + 1}\n`; return out; }
-    out += next;
-  }
-  if (start - 1 + n < lines.length) out += `… ${lines.length - (start - 1 + n)} more lines; continue with offset=${start + n}\n`;
-  return out || "(empty file or offset past the end)\n";
+  return readTextWindow(abs, st.size, offset, limit);
 }
 
 function git(cwd: string, args: string[]): Promise<string | null> {

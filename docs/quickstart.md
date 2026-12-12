@@ -44,7 +44,7 @@ Start on a throwaway repo for your first run.
 
 1. In the sidebar, create a graph and describe the goal in the Architect
    chat — one small, concrete goal, e.g. *"Add a `--dry-run` flag to
-   scripts/screenshot.ts and write a test for it"*. Pick the Architect's
+   app/scripts/screenshot.ts and write a test for it"*. Pick the Architect's
    model in the composer, or leave it on Auto.
 2. Talk to the Architect until its proposed graph looks right, then click
    **Apply**. Apply is your decision and never commits: it writes

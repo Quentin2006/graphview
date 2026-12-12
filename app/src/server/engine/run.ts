@@ -56,6 +56,7 @@ import {
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
+import { setupLane, teardownLane } from "./lane-setup.ts";
 import {
   createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
 } from "./github.ts";
@@ -2889,6 +2890,10 @@ export function createRunEngine(opts: RunEngineOptions): {
         const r = d.nodes[nodeId]!;
         r.isolation = isolation; r.lane = lane; r.branch = branch; r.workspaceDir = dir;
       }, ctx);
+      // Setup runs only after the lane is recorded: cleanupRun tears down every lane in the run
+      // doc, so a failed (or crashed) setup must never leave the lane invisible to it.
+      const preparedLane = await setupLane({ projectDir, laneDir: dir, graph: name, lane });
+      if (!preparedLane.ok) return preparedLane;
       if (isolation === "container") await ensureLaneRunning(name, graph, lane, dir, { dockerfileText });
     } catch (err) { return { ok: false, error: (err as Error).message }; }
 
@@ -5924,8 +5929,13 @@ Do the work now.`;
   }
 
   /** Irreversible run cleanup. Idempotent: a restart re-runs it from the durable intent. */
-  async function cleanupRun(name: string, kind: CleanupIntent["kind"], doc: Pick<RunDocState, "forks"> | undefined) {
+  async function cleanupRun(name: string, kind: CleanupIntent["kind"], doc: Pick<RunDocState, "forks" | "lanes"> | undefined) {
     await removeGraphContainers(name);
+    for (const lane of Object.values(doc?.lanes ?? {})) {
+      await teardownLane({ projectDir, laneDir: lane.dir, graph: name, lane: lane.id }).catch((e) => {
+        console.warn(`[graphview] graph "${name}": teardown for lane "${lane.id}" failed: ${(e as Error).message}`);
+      });
+    }
     if (kind === "forget") {
       if (legacyHostTests()) await removeLegacyWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
       else await removeGraphLanes(dataDir, projectDir, name);

@@ -89,6 +89,9 @@ In your project repo:
   screenshots attached while designing (only written on Apply).
 - `.graph/hooks.json` — optional lifecycle hooks (trusted project code;
   [node-kinds.md](node-kinds.md) §8, schema in `docs/schemas/hooks.schema.json`).
+- `.graph/lanes.json` — optional per-lane setup/teardown and seeding of
+  gitignored files such as `.env.local` (trusted project code;
+  [node-kinds.md](node-kinds.md) §8.1, schema in `docs/schemas/lanes.schema.json`).
 - `.graph/Dockerfile`, `.graph/container.env` — optional container image
   and container environment (never put secrets in the Dockerfile).
 

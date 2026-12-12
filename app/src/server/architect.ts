@@ -77,9 +77,24 @@ export const readChildArchitect = (projectDir: string, name: string, nodeId: str
 export const readSpecProposal = (projectDir: string, name: string) => readJson<ProjectSpec>(specProposalPath(projectDir, name));
 export const readSpec = (projectDir: string, name: string) => readJson<ProjectSpec>(specPath(projectDir, name));
 
+// Lock order everywhere: graph lock (withGraphLock) -> spec-proposal lock -> proposal lock.
+// propose_spec takes ONLY the spec-proposal lock: DELETE holds the graph lock while aborting the
+// Architect (deleteGraphState's forgetGraph waits for the in-flight propose_spec), so propose_spec
+// waiting on the graph lock would deadlock the delete. Spec approve/reject take graph -> spec (their
+// nested propose_graph then takes proposal); apply/discard take graph -> proposal; deleteGraphState
+// forgets the engine first, then takes spec -> proposal. Never take spec before graph, or either
+// while holding proposal.
+const specProposalOps = new Map<string, Promise<unknown>>();
+export function withSpecProposalLock<T>(projectDir: string, name: string, fn: () => Promise<T>): Promise<T> {
+  const key = `${projectDir}\0${name}`;
+  const run = (specProposalOps.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
+  specProposalOps.set(key, run);
+  return run.finally(() => { if (specProposalOps.get(key) === run) specProposalOps.delete(key); });
+}
+
 /**
  * Delete spec-proposal.json only when it still holds exactly the spec the caller acted on.
- * Callers (spec approve/reject) already hold the per-graph lock the propose_spec write takes;
+ * Callers (spec approve/reject) hold the spec-proposal lock across their read-compare-delete;
  * this exact-match guard also protects against a write that bypassed that lock (e.g. hand edit).
  * Returns false (file left in place) when the on-disk spec differs or is gone/unreadable.
  */
@@ -99,10 +114,11 @@ export function createProposeSpecHandler(projectDir: string) {
     if (!meta.specFirst) return { ok: false, text: "Spec-first mode is disabled for this graph." };
     const errors = validateSpec(raw);
     if (errors.length) return { ok: false, text: `The spec was rejected. Fix these errors and call propose_spec again:\n- ${errors.join("\n- ")}` };
-    // Same per-graph lock approve/reject hold (app.ts `keyed`): a propose_spec write can no
-    // longer land between their read of spec-proposal.json and their conditional delete below.
+    // Dedicated spec-proposal lock (approve/reject hold it inside the graph lock around their
+    // read-compare-delete): a write can no longer land in that window, and this never waits on
+    // the graph lock DELETE holds while aborting this conversation (see lock order above).
     // (Not withProposalLock: approve calls the graph propose handler, which takes that lock itself.)
-    return withGraphLock(projectDir, name, async (): Promise<ProposeResult> => {
+    return withSpecProposalLock(projectDir, name, async (): Promise<ProposeResult> => {
       const current = await readArchitect(projectDir, name);
       if (!current?.specFirst) return { ok: false, text: "Spec-first mode is disabled for this graph." };
       await writeAtomic(specProposalPath(projectDir, name), JSON.stringify(raw, null, 2) + "\n");
@@ -557,15 +573,17 @@ async function discardProposalLocked(projectDir: string, name: string, engine: E
  */
 export async function deleteGraphState(projectDir: string, name: string, engine: Engine | null): Promise<void> {
   const meta = await readArchitect(projectDir, name).catch(() => null);
-  // Forget the engine side outside the proposal lock: aborting the Architect conversation waits for a
-  // propose tool call that may itself be queued on this lock, which would deadlock.
+  // Forget the engine side outside the spec/proposal locks: aborting the Architect conversation waits
+  // for an in-flight propose/propose_spec tool call that may itself be queued on those locks.
   if (engine) await engine.forgetGraph(name, meta && typeof meta.conversationId === "number" ? meta.conversationId : null);
-  await withProposalLock(projectDir, name, async () => {
+  // Spec lock outermost (lock order above): a propose_spec queued after the abort re-reads the
+  // architect meta inside it and refuses instead of recreating state we are removing.
+  await withSpecProposalLock(projectDir, name, () => withProposalLock(projectDir, name, async () => {
     const root = join(projectDataDir(projectDir), "graphs");
     const dir = stateGraphDir(projectDir, name);
     if (dirname(dir) !== root || basename(dir) !== name) throw new Error("refusing to delete outside the graph state folder");
     await rm(dir, { recursive: true, force: true });
-  });
+  }));
 }
 
 /**

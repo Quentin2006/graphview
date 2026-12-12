@@ -12,7 +12,7 @@ import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
 import {
   applyProposal, architectStatePaths, createArchitectForGraph, createProposeHandler, deleteGraphState, deleteSpecProposalIfUnchanged, discardProposal, ensureSubgraphArchitect, listArchitectNames, maxAttachments, readArchitect, readChildArchitect, readProposal, readProposalChecked,
-  readSpec, readSpecProposal, sendArchitectMessage, writeArchitect, writeChildArchitect, type ArchitectMeta, type Proposal,
+  readSpec, readSpecProposal, sendArchitectMessage, withSpecProposalLock, writeArchitect, writeChildArchitect, type ArchitectMeta, type Proposal,
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
 import { isPreviewAsset, previewHeaders, readPreviewFile } from "./preview.ts";
@@ -495,7 +495,9 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     api.post("/graphs/:name/spec/approve", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-      return keyed(name, async () => {
+      // Graph -> spec lock (see architect.ts lock order): propose_spec writes queue on the spec
+      // lock, so none can land between the read above and the conditional delete below.
+      return keyed(name, () => withSpecProposalLock(projectDir, name, async () => {
         const meta = await readArchitect(projectDir, name);
         if (!meta?.specFirst) return c.json({ errors: ["spec-first mode is not enabled"] }, 409);
         const pending = await readSpecProposal(projectDir, name).catch(() => null);
@@ -508,25 +510,25 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const propose = createProposeHandler(projectDir, () => {}, { specApproval: true, ...(models ? { models } : {}), ...(skills ? { skills } : {}), ...(settings ? { settings } : {}) });
         const result = await propose(meta.conversationId, checked.graph);
         if (!result.ok) return c.json({ errors: [result.text] }, 422);
-        // Delete only the exact proposal read above (the graph lock already excludes propose_spec
+        // Delete only the exact proposal read above (the spec lock already excludes propose_spec
         // writes; this guards a write that bypassed it). On mismatch, leave the new proposal pending.
         if (!(await deleteSpecProposalIfUnchanged(projectDir, name, pending))) return c.json({ errors: ["spec proposal changed while approving; review the pending spec again"] }, 409);
         await writeAtomic(join(projectDir, ".graph", name, "spec.json"), JSON.stringify(pending, null, 2) + "\n");
         if (engine) await engine.note(meta.conversationId, `The user approved the spec. It is saved at .graph/${name}/spec.json and has been compiled into a graph proposal. Task IDs are on each node as taskIds; the final milestone reviews requirement coverage.`).catch(() => {});
         return c.json({ ok: true, proposal: true });
-      });
+      }));
     });
 
     api.post("/graphs/:name/spec/reject", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-      return keyed(name, async () => {
+      return keyed(name, () => withSpecProposalLock(projectDir, name, async () => {
         if (!(await readArchitect(projectDir, name))?.specFirst) return c.json({ errors: ["spec-first mode is not enabled"] }, 409);
         const pending = await readSpecProposal(projectDir, name).catch(() => null);
         if (!pending) return c.json({ errors: ["no pending spec proposal"] }, 409);
         if (!(await deleteSpecProposalIfUnchanged(projectDir, name, pending))) return c.json({ errors: ["spec proposal changed; review the pending spec again"] }, 409);
         return c.json({ ok: true });
-      });
+      }));
     });
 
     // New graph: a folder plus an Architect; the goal is the first message. `name` is optional (generated from the goal).

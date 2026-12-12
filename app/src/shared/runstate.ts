@@ -122,6 +122,8 @@ export interface LiveNode {
   resumeAt?: string;
   /** Text of the last transient model error. */
   lastModelError?: string;
+  /** Fallback switches (A3) this attempt: each retryable provider error that moved to the next chain model. */
+  modelSwitches?: ModelSwitch[];
   /** True when Retry would continue the node's existing conversation. */
   resumable?: boolean;
   /** Condition: the chosen route. */
@@ -163,6 +165,14 @@ export interface LiveNode {
   /** Set when this node's result was seeded from a continued run or a grafted donor. */
   origin?: NodeOrigin;
 }
+
+/** One fallback switch on a node run (A3): from one model ref to the next, why, and when. */
+export type ModelSwitch = {
+  from: string;
+  to: string;
+  reason: string;
+  at: string;
+};
 
 export type LiveInboxKind = "question" | "held" | "failed" | "raise";
 

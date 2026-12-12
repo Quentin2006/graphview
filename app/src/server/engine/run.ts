@@ -26,8 +26,8 @@ import {
 } from "./tools-core.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
-import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import { modelChainStrings, type Graph, type GraphEdge, type GraphNode, type NodeKind, type NodeMount } from "../../shared/types.ts";
+import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelSwitch, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
@@ -328,6 +328,10 @@ export type NodeRunRec = {
   lastModelError: string | null;
   /** Model ref the conversation was created with; null on old records (treated as unknown, so resume). */
   conversationModel: string | null;
+  /** Index into the node's resolved model chain (A3); 0 = primary. Advanced on each fallback switch. */
+  modelChainIndex: number;
+  /** Fallback switches for this node in this run (A3), oldest first; append-only history. */
+  modelSwitches: ModelSwitch[];
   /** A condition's choice, recorded by its tool before the scheduler consumes it. */
   route: string | null;
   routeReason: string | null;
@@ -725,6 +729,8 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     resumeAt: r.resumeAt ?? null,
     lastModelError: r.lastModelError ?? null,
     conversationModel: r.conversationModel ?? null,
+    modelChainIndex: r.modelChainIndex ?? 0,
+    modelSwitches: Array.isArray(r.modelSwitches) ? r.modelSwitches : [],
     resumeNote: r.resumeNote ?? null,
     freshNext: r.freshNext ?? false,
     routeReason: r.routeReason ?? null,
@@ -1579,6 +1585,8 @@ export interface RunEngineOptions {
   models?: Pick<Models, "getModel">;
   /** The default node model from the settings, used when neither node.model nor graph.defaultModel is set. */
   resolveNodeModel?: () => Promise<ModelRef>;
+  /** The settings' default-node fallback chain (A3); wins over resolveNodeModel when provided. */
+  resolveNodeModels?: () => Promise<ModelRef[]>;
   /** Folder for detached fork worktrees, under the per-project data dir (never inside the project). */
   worktreeRoot: string;
   /** Optional skill store; without one the engine behaves exactly as before. */
@@ -3862,25 +3870,44 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   // ---- starting one node -------------------------------------------------------------
 
-  /** node.model, else graph.defaultModel, else the settings' default node model. A string result is the failure message. */
-  async function resolveModelFor(node: GraphNode, graph: Graph): Promise<ModelRef | string> {
-    let ref: ModelRef;
+  /**
+   * The node's fallback chain (A3): node.model, else graph.defaultModel, else the settings' default
+   * node models — each a single ref or an ordered chain. Entries the catalog does not have are dropped
+   * (a chain whose primary is gone still starts on its first available fallback). A string result is
+   * the failure message, as before.
+   */
+  async function resolveModelChainFor(node: GraphNode, graph: Graph): Promise<ModelRef[] | string> {
+    let refs: ModelRef[];
     let source = "";
     try {
-      if (node.model) { ref = parseModel(node.model); source = `node "${node.id}" asks for`; }
-      else if (graph.defaultModel) { ref = parseModel(graph.defaultModel); source = "the graph's default model is"; }
+      const fromNode = modelChainStrings(node.model);
+      const fromGraph = modelChainStrings(graph.defaultModel);
+      if (fromNode.length) { refs = fromNode.map(parseModel); source = `node "${node.id}" asks for`; }
+      else if (fromGraph.length) { refs = fromGraph.map(parseModel); source = "the graph's default model is"; }
       else {
-        if (!opts.resolveNodeModel) return `Node "${node.id}" has no model: set a default node model in Settings.`;
-        ref = await opts.resolveNodeModel();
+        if (!opts.resolveNodeModels && !opts.resolveNodeModel) return `Node "${node.id}" has no model: set a default node model in Settings.`;
+        refs = opts.resolveNodeModels ? await opts.resolveNodeModels() : [await opts.resolveNodeModel!()];
         source = "the default node model is";
       }
     } catch (e) {
       return `Node "${node.id}" cannot start: ${(e as Error).message}. Choose a model in Settings or on the node.`;
     }
-    if (opts.models && !opts.models.getModel(ref.provider, ref.modelId)) {
-      return `Node "${node.id}" cannot start: ${source} ${formatModel(ref)}, which is not available. Choose another model on the node or in Settings, then retry.`;
+    const seen = new Set<string>();
+    refs = refs.filter((r) => !seen.has(formatModel(r)) && seen.add(formatModel(r)));
+    if (opts.models) {
+      const available = refs.filter((r) => opts.models!.getModel(r.provider, r.modelId));
+      if (!available.length) {
+        return `Node "${node.id}" cannot start: ${source} ${refs.map(formatModel).join(", ")}, which ${refs.length === 1 ? "is" : "are"} not available. Choose another model on the node or in Settings, then retry.`;
+      }
+      refs = available;
     }
-    return ref;
+    return refs;
+  }
+
+  /** node.model, else graph.defaultModel, else the settings' default node model. A string result is the failure message. */
+  async function resolveModelFor(node: GraphNode, graph: Graph): Promise<ModelRef | string> {
+    const chain = await resolveModelChainFor(node, graph);
+    return typeof chain === "string" ? chain : chain[0]!;
   }
 
   /** Handoff text of every DONE upstream node. Skipped parents are named separately in the first message. */
@@ -3925,10 +3952,10 @@ export function createRunEngine(opts: RunEngineOptions): {
   // ---- incremental re-run fingerprints (recording only in this PR; see fingerprint.ts) -------------------
   // Everything here is best-effort provenance: a failure logs and records nothing, never fails the node.
 
-  /** The model ref a node's spec fingerprint covers; null when it did not resolve (uncacheable). */
+  /** The model chain a node's spec fingerprint covers (A3: the whole chain, joined); null when it did not resolve. */
   async function fingerprintModel(node: GraphNode, graph: Graph): Promise<string | null> {
-    const model = await resolveModelFor(node, graph);
-    return typeof model === "string" ? null : formatModel(model);
+    const chain = await resolveModelChainFor(node, graph);
+    return typeof chain === "string" ? null : chain.map(formatModel).join(",");
   }
 
   /** Skill bodies (hashed, never stored), unknown names and Architect-only names, resolved like withSkills does for the prompt. */
@@ -4083,7 +4110,11 @@ export function createRunEngine(opts: RunEngineOptions): {
 
     let convId = rec.conversationId;
     let created = false;
-    const model = await resolveModelFor(node, graph);
+    // A3: after a fallback switch the conversation already runs on chain[modelChainIndex] (configured
+    // in place at settle time); a fresh conversation is created on that same entry.
+    const chain = await resolveModelChainFor(node, graph);
+    const model: ModelRef | string = typeof chain === "string" ? chain
+      : chain[Math.min(rec.modelChainIndex ?? 0, chain.length - 1)]!;
     if (typeof model === "string") {
       // A model problem on a resumed node is fatal: make the next attempt start fresh.
       if (convId !== null) {
@@ -5090,6 +5121,46 @@ Do the work now.`;
         }, ctx);
       return false;
     }
+    // A3 fallback switch: a retryable provider error (transient or quota/rate-limit — classifyModelFailureKind
+    // already excludes fatal content/auth/context/abort outcomes) with a next chain entry moves this same
+    // conversation to that model in place and resumes it at once. No attempt or resume budget is spent.
+    if (failure && rec.conversationId !== null && rec.conversationModel) {
+      const graph = await readGraph(name).catch(() => null);
+      const node = graph && nodeOf(graph, id);
+      const resolved = graph && node ? await resolveModelChainFor(node, graph).catch(() => null) : null;
+      const chain = Array.isArray(resolved) ? resolved : null;
+      const idx = chain ? chain.findIndex((m) => formatModel(m) === rec.conversationModel) : -1;
+      const next = chain && idx >= 0 ? chain[idx + 1] : undefined;
+      if (chain && next) {
+        const from = formatModel(chain[idx]!);
+        const to = formatModel(next);
+        let switched = false;
+        try {
+          const conv = await harness.conversation(rec.conversationId as never, ctx);
+          if (conv) { await (conv as any).configure({ model: next }, ctx); switched = true; }
+        } catch (e) {
+          console.warn(`[graphview] graph "${name}": fallback switch ${from} -> ${to} for node "${id}" could not configure the conversation: ${(e as Error).message}`);
+        }
+        if (switched) {
+          await harness.commit(async (tx) => {
+            const d = await runDoc(tx, name);
+            const r = d.nodes[id];
+            if (!r || r.status !== "running" || r.notifyKey !== rec.notifyKey) return;
+            r.modelChainIndex = idx + 1;
+            r.modelSwitches = [...(r.modelSwitches ?? []), { from, to, reason: failure.text, at: new Date().toISOString() }];
+            r.conversationModel = to;
+            r.quotaParked = false;
+            r.resumeAt = new Date().toISOString();
+            r.lastModelError = failure.text;
+            r.submitted = false;
+            r.resumeNote = `[Graphview] The ${from} model call failed (${failure.text}), so this node switched to ${to} (fallback chain). Your work so far is intact: continue exactly where you left off and finish with ${finishTool(r.kind)}.`;
+          }, ctx);
+          await armResumes(name);
+          await wakeRun(name);
+          return true;
+        }
+      }
+    }
     // Resolve the model this conversation used, for the per-provider cooldown key.
     const modelKey = rec.conversationModel ?? undefined;
     await harness.commit(async (tx) => {
@@ -5528,6 +5599,8 @@ Do the work now.`;
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
+              // A fresh (re)start begins on the chain primary again (A3); the switch history stays.
+              modelChainIndex: 0,
               lastModelError: null,
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
@@ -5667,7 +5740,7 @@ Do the work now.`;
       route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
       lastCheckFailSha: null, noProgressChecks: 0,
 
-      resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
+      resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, modelChainIndex: 0, modelSwitches: [], resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, reviewHistory: [], milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
@@ -5809,7 +5882,7 @@ Do the work now.`;
         ...(r.resumes ? { resumes: r.resumes } : {}), ...(r.quotaResumes ? { quotaResumes: r.quotaResumes } : {}),
         ...(r.quotaParked && r.resumeAt ? { quotaParked: true } : {}), ...(r.conversationModel ? { model: r.conversationModel } : {}),
         ...(r.resumes || r.lastModelError ? { maxResumes: maxResumes() } : {}), ...(r.resumeAt ? { resumeAt: r.resumeAt } : {}),
-        ...(r.lastModelError ? { lastModelError: r.lastModelError } : {}), ...(r.status !== "running" && r.conversationId !== null ? { resumable: true } : {}),
+        ...(r.lastModelError ? { lastModelError: r.lastModelError } : {}), ...(r.modelSwitches?.length ? { modelSwitches: r.modelSwitches } : {}), ...(r.status !== "running" && r.conversationId !== null ? { resumable: true } : {}),
         ...(r.isolation ? { isolation: r.isolation } : {}), ...(r.lane ? { lane: r.lane } : {}),
         ...(r.stopped ? { stopped: true } : {}),
         ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}), ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
@@ -6536,6 +6609,7 @@ Do the work now.`;
         r.quotaParkedMs = 0;
         r.quotaParked = false;
         r.lastModelError = null;
+        r.modelChainIndex = 0;
         // A manual Retry grants one more attempt beyond the automatic budget.
         if (!(rec.status === "held" && rec.nextNotes && !opts?.fresh)) {
           r.attempt = (r.attempt ?? 0) + 1;

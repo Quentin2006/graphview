@@ -367,6 +367,49 @@ describe("node conversation resume", () => {
     expect(failed.nodes.a.status).toBe("failed");
   }, 60_000);
 
+  it("A3: a retryable provider error switches to the next fallback model, records it, and completes", async () => {
+    const probe = flakyModels(0);
+    const primary = `${probe.model.provider}/${probe.model.modelId}`;
+    const fallback = `${probe.otherModel.provider}/${probe.otherModel.modelId}`;
+    const node = agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"]);
+    node.model = [primary, fallback];
+    await setup(graphOf([node]), 1, false, MODEL_ERROR);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.attempt).toBe(1);
+    expect(done.nodes.a.resumes ?? 0).toBe(0); // a switch spends no resume budget
+    expect(done.nodes.a.model).toBe(fallback);
+    expect(done.nodes.a.modelSwitches).toHaveLength(1);
+    expect(done.nodes.a.modelSwitches![0]).toMatchObject({ from: primary, to: fallback });
+    expect(done.nodes.a.modelSwitches![0]!.reason).toContain(MODEL_ERROR);
+    expect(Number.isFinite(Date.parse(done.nodes.a.modelSwitches![0]!.at))).toBe(true);
+    // The switch is on the persisted node record, not just the live view.
+    const stored = await storedNode("g", "a");
+    expect(stored.modelSwitches).toHaveLength(1);
+    expect(stored.modelSwitches[0]).toMatchObject({ from: primary, to: fallback });
+    expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe("ok");
+  }, 60_000);
+
+  it("A3: a non-retryable auth error does not switch models", async () => {
+    const probe = flakyModels(0);
+    const primary = `${probe.model.provider}/${probe.model.modelId}`;
+    const fallback = `${probe.otherModel.provider}/${probe.otherModel.modelId}`;
+    const node = agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"]);
+    node.model = [primary, fallback];
+    await setup(graphOf([node]), 100, false, "401 Unauthorized: invalid API key");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("node terminally failed", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "failed" ? v : null;
+    });
+    const settled = (await view("g"))!;
+    expect(settled.nodes.a.modelSwitches).toBeUndefined();
+    expect(settled.nodes.a.model).toBe(primary);
+    const stored = await storedNode("g", "a");
+    expect(stored.modelSwitches ?? []).toEqual([]);
+  }, 60_000);
+
   it("a recovered transient error is not shown on a later terminal failure", async () => {
     // First call: transient (parked for a resume). Second call: auth failure, which fails the node
     // terminally. The failure card must not also show the stale ECONNRESET-style error.

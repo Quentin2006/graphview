@@ -494,6 +494,10 @@ function checkNoRunSettings(o: Record<string, unknown>, where: string, errors: s
       errors.push(`${where}: "${k}" is a global Run setting and cannot be set here (set it in Settings → Run)`);
 }
 
+/** A model ref, or an ordered fallback chain of 1-8 refs (A3). Mirrored in graph.schema.json. */
+export const isModelChain = (v: unknown): v is string | string[] =>
+  typeof v === "string" || (Array.isArray(v) && v.length >= 1 && v.length <= 8 && v.every((s) => typeof s === "string"));
+
 export function checkShape(g: unknown, errors: string[], opts: ValidateOptions = {}): g is Graph {
   if (!isObj(g)) {
     errors.push("graph must be an object");
@@ -503,7 +507,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
   if (typeof g.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(g.name)) errors.push("name must be a simple identifier (letters, digits, - _)");
   if (typeof g.goal !== "string") errors.push("goal must be a string");
   if (!Number.isInteger(g.version) || (g.version as number) < 1) errors.push("version must be a positive integer");
-  if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
+  if (g.defaultModel !== undefined && !isModelChain(g.defaultModel)) errors.push("defaultModel must be a string or a fallback chain of 1-8 model strings");
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
   if (g.services !== undefined) checkServices(g.services, errors);
   checkNoRunSettings(g, "graph", errors, ["parallelCap"]);
@@ -529,7 +533,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
         errors.push(`${w}: node id must match ^[a-z0-9][a-z0-9-]{0,62}$ (lowercase letters, digits and hyphens)`);
       if (typeof n.title !== "string" || !n.title.trim()) errors.push(`${w}: title must be a non-empty string`);
       if (typeof n.prompt !== "string" || (((n.kind ?? "agent") === "agent") && !n.prompt.trim())) errors.push(`${w}: prompt must be a string`);
-      if (n.model !== undefined && typeof n.model !== "string") errors.push(`${w}: model must be a string`);
+      if (n.model !== undefined && !isModelChain(n.model)) errors.push(`${w}: model must be a string or a fallback chain of 1-8 model strings`);
 
       for (const f of REMOVED_NODE_FIELDS)
         if (n[f] !== undefined)

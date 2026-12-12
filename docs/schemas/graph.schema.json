@@ -9,7 +9,7 @@
     "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$" },
     "goal": { "type": "string" },
     "version": { "type": "integer", "minimum": 1 },
-    "defaultModel": { "type": "string" },
+    "defaultModel": { "$ref": "#/$defs/modelChain" },
     "parallelCap": false,
     "services": {
       "type": "array",
@@ -27,6 +27,13 @@
   },
   "propertyNames": { "not": { "$ref": "#/$defs/globalOnlyField" } },
   "$defs": {
+    "modelChain": {
+      "description": "A model ref, or an ordered fallback chain [primary, fallback1, ...] (at most 8). On a retryable provider error the run moves to the next entry.",
+      "anyOf": [
+        { "type": "string" },
+        { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 8 }
+      ]
+    },
     "globalOnlyField": {
       "description": "A global Run setting (or the old resumeDelays alias). It belongs in settings.json, never on a graph or node.",
       "enum": ["maxAttempts", "raiseAfter", "loopBudget", "parallelCap", "globalParallelCap", "checkTimeoutSec", "subagentTimeoutSec", "subagentMaxSteps", "warmPoolSize", "readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles", "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars", "overviewMaxFiles", "detailMaxFiles", "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars", "diffSourceChars", "verifyTimeoutSec", "verifyKeepPerNode", "uploadMaxBytes", "maxAttachments", "automationMaxRunsPerDay", "stewardMaxScansPerDay", "stewardTimeoutSec", "tokenWarnAt", "tokenStopAt", "maxReplansPerRun", "maxAddedNodesPerReplan", "maxAddedNodesPerRun", "maxNodeProposalsPerNode", "maxNodeProposalsPerRun", "workerLossMaxRequeues", "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars", "resumeDelays"]
@@ -40,7 +47,7 @@
         "prompt": { "type": "string" },
         "input": { "$ref": "#/$defs/input" },
         "output": { "$ref": "#/$defs/output" },
-        "model": { "type": "string" },
+        "model": { "$ref": "#/$defs/modelChain" },
         "kind": {
           "anyOf": [
             { "enum": ["agent", "condition", "join", "milestone", "subgraph"] },

@@ -18,6 +18,21 @@ export interface OutputContract {
 
 export type NodeKind = "agent" | "condition" | "join" | "milestone" | "subgraph";
 
+/**
+ * A model choice: one "provider/modelId" ref, or an ordered fallback chain
+ * [primary, fallback1, ...] (A3). On a retryable provider error the run moves
+ * to the next entry and records the switch.
+ */
+export type ModelChain = string | string[];
+
+/** The ordered refs of a model choice (empty when unset). */
+export const modelChainStrings = (m: ModelChain | undefined | null): string[] =>
+  m === undefined || m === null ? [] : typeof m === "string" ? [m] : m;
+
+/** The primary ref of a model choice (undefined when unset). */
+export const firstModelString = (m: ModelChain | undefined | null): string | undefined =>
+  modelChainStrings(m)[0];
+
 /** One way out of a subgraph node: a child node (optionally through one of its condition routes). */
 export interface SubgraphExit {
   node: string;
@@ -97,8 +112,8 @@ export interface GraphNode {
   prompt: string;
   input: InputContract;
   output: OutputContract;
-  /** Allowed on agent, join and condition nodes; forbidden on milestone. */
-  model?: string;
+  /** Allowed on agent, join and condition nodes; forbidden on milestone. A fallback chain (ModelChain) is allowed. */
+  model?: ModelChain;
   /** Missing means "agent". An "ext:<extId>:<kindName>" kind is declared by an extension manifest. */
   kind?: NodeKindId;
   /** Extension-kind options, validated against the kind's configSchema (at most 8 KB serialized). */
@@ -157,7 +172,8 @@ export interface Graph {
   name: string;
   goal: string;
   version: number;
-  defaultModel?: string;
+  /** Graph-wide default node model; a fallback chain (ModelChain) is allowed. */
+  defaultModel?: ModelChain;
   nodes: GraphNode[];
   edges: GraphEdge[];
   /** At most one per kind, at most 2 total. Absent means no services (old graphs stay valid). */

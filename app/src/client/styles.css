@@ -338,6 +338,7 @@ button.iconbtn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(
   color: var(--muted); background: var(--bg-hover); white-space: nowrap; font-variant-numeric: tabular-nums;
 }
 .pill.ok { color: var(--done); background: color-mix(in srgb, var(--done) 12%, transparent); }
+.pill.bad { color: var(--you); background: color-mix(in srgb, var(--you) 12%, transparent); }
 .tag { font-size: 11px; padding: 0 6px; border-radius: var(--radius-xs); color: var(--muted); background: var(--bg-hover); }
 code { font: 12px var(--font-mono); background: var(--bg-active); padding: 1px 5px; border-radius: var(--radius-xs); }
 

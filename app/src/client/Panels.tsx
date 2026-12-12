@@ -2,6 +2,7 @@ import "./panel.css";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from "react";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { SkillProposal, SkillSummary } from "../shared/skills.ts";
+import type { KnowledgeProposal } from "../shared/knowledge.ts";
 import type { LibrarySummary } from "../shared/library.ts";
 import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
 import { graphAccessFlags, type AccessFlag } from "./proposalDiff.ts";
@@ -452,6 +453,32 @@ function Chip({ color, label, spin }: { color: string; label: string; spin?: boo
   </span>;
 }
 
+/** A knowledge entry proposed by the Architect, with a diff for updates and approve/reject actions. */
+function KnowledgeProposalCard({ proposal, busy, onDecide }: {
+  proposal: KnowledgeProposal; busy: boolean; onDecide: (approve: boolean) => Promise<void>;
+}) {
+  const diff = proposal.previous ? lineDiff(proposal.previous.body, proposal.entry.body) : null;
+  return (
+    <div className="card arch skill-proposal">
+      <div className="chead"><I.Graph /><h4>Knowledge proposal: {proposal.entry.title}</h4></div>
+      <div className="cbody">
+        <span className="pill">{proposal.entry.kind === "constitution" ? "constitution" : "fact"}</span>{" "}
+        <span className="pill">{proposal.previous ? "update" : "new"}</span>
+      </div>
+      <details className="fold" open>
+        <summary>{diff ? "Changes" : "Entry"}<span className="cmeta">{proposal.entry.title}</span></summary>
+        {diff ? (
+          <pre className="skill-diff"><code>{diff.map((l, i) => <span key={i} className={`dl-${l.op}`}>{l.op === "same" ? "  " : l.op === "add" ? "+ " : "- "}{l.text}{"\n"}</span>)}</code></pre>
+        ) : <pre className="cmd"><code>{proposal.entry.body}</code></pre>}
+      </details>
+      <div className="cactions">
+        <button className="primary sm" disabled={busy} onClick={() => void onDecide(true)}>Approve</button>
+        <button className="sm" disabled={busy} onClick={() => void onDecide(false)}>Reject</button>
+      </div>
+    </div>
+  );
+}
+
 /** A skill edit proposed by the Architect, with a line diff for updates and approve/reject actions. */
 function SkillProposalCard({ proposal, busy, onDecide }: {
   proposal: SkillProposal; busy: boolean; onDecide: (approve: boolean) => Promise<void>;
@@ -530,7 +557,7 @@ export function PanelTabs({ tab, hasNode, onChange }: { tab: PanelTab; hasNode: 
  * Architect chat. Props: `architectModel` is GraphData.architectModel (falls back to graph.defaultModel);
  * `onRefresh` is also called after the model was changed.
  */
-export function ArchitectPanel({ client, graph, proposal, actions, raises, skillProposals = [], hasArchitect, architectModel, referencedNodes, onRemoveReferenced, onClearReferenced, onReview, onJumpToNode, onApprove, onDiscard, onRefresh, onOpenSettings, readOnly = false, graphKey, hidden = false, inProposed = false }: {
+export function ArchitectPanel({ client, graph, proposal, actions, raises, skillProposals = [], knowledgeProposals = [], hasArchitect, architectModel, referencedNodes, onRemoveReferenced, onClearReferenced, onReview, onJumpToNode, onApprove, onDiscard, onRefresh, onOpenSettings, readOnly = false, graphKey, hidden = false, inProposed = false }: {
   client: ProjectApi;
   graph: Graph;
   proposal: Proposal | null;
@@ -540,6 +567,8 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
   raises?: LiveInboxItem[];
   /** Pending skill edits from the Architect (GraphData.skillProposals). */
   skillProposals?: SkillProposal[];
+  /** Pending knowledge entries from the Architect (GraphData.knowledgeProposals). */
+  knowledgeProposals?: KnowledgeProposal[];
   hasArchitect: boolean;
   readOnly?: boolean;
   architectModel?: string;
@@ -609,6 +638,17 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
       else await client.rejectSkillProposal(graph.name, proposal.id);
       setNotice(approve ? `Skill "${proposal.skill.name}" saved.` : "Skill proposal discarded.");
       refreshSkills(); // an approved skill may now be mentionable
+      onRefresh();
+    } catch (e) { setError(errText(e)); }
+    finally { setActing(false); }
+  };
+  const decideKnowledge = async (proposal: KnowledgeProposal, approve: boolean) => {
+    if (readOnly) return;
+    setActing(true); setNotice(""); setError("");
+    try {
+      if (approve) await client.approveKnowledgeProposal(graph.name, proposal.id);
+      else await client.rejectKnowledgeProposal(graph.name, proposal.id);
+      setNotice(approve ? `Knowledge "${proposal.entry.title}" saved.` : "Knowledge proposal discarded.");
       onRefresh();
     } catch (e) { setError(errText(e)); }
     finally { setActing(false); }
@@ -737,6 +777,8 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
             }} />}
           {skillProposals.map((p) => <SkillProposalCard key={p.id} proposal={p} busy={acting || readOnly}
             onDecide={(approve) => decideSkill(p, approve)} />)}
+          {knowledgeProposals.map((p) => <KnowledgeProposalCard key={p.id} proposal={p} busy={acting || readOnly}
+            onDecide={(approve) => decideKnowledge(p, approve)} />)}
           {proposal && (
             <div className="card arch">
               <PlanDiagram graph={proposal.graph} />

@@ -81,7 +81,6 @@ const bootLink = ((): DeepLink | null => {
 
 interface Current { projectId: string; name: string | null }
 
-/** Count raised nodes even if there is no corresponding inbox item in the snapshot. */
 /** Activity-list prefix for a held inbox item; mirrors the node panel's headings. */
 export function heldPrefix(reason: string | undefined): string {
   return reason === "graph PR merge" ? "Held merge: "
@@ -89,6 +88,7 @@ export function heldPrefix(reason: string | undefined): string {
     : "Held command: ";
 }
 
+/** Count raised nodes even if there is no corresponding inbox item in the snapshot. */
 function countRunAttention(run: LiveRunState | null): number {
   if (!run) return 0;
   const open = run.inbox.filter((i) => !i.resolved);

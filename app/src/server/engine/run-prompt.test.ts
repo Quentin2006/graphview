@@ -1,6 +1,6 @@
 // Unit tests for the plan context in a node's first message (C1 / BUG-2).
 import { describe, expect, it } from "vitest";
-import { milestoneResolverInstructions, nodeFirstMessage } from "./run.ts";
+import { milestoneResolverInstructions, nodeFirstMessage, nodePrompt } from "./run.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 
 const node = (id: string, title = id, extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -71,6 +71,15 @@ describe("nodeFirstMessage plan context", () => {
     expect(none).not.toContain(".graph/<graph>/refs/");
     expect(none).not.toContain("read tool can open image files");
     expect(none).toContain("# Milestone merge resolver rules");
+  });
+
+  it("interpolates launch parameters in the goal, title and prompt, leaving undeclared placeholders", () => {
+    const build = node("build", "Build ${target}", { prompt: "Edit ${target}/x.ts and keep ${HOME}" });
+    const g = graph([build], [], "Ship ${target}");
+    const msg = nodeFirstMessage(g, build, [], 1, undefined, [], { target: "src" });
+    expect(msg).toContain("Goal: Ship src");
+    expect(msg).toContain('Role: agent — "Build src"');
+    expect(nodePrompt(build, undefined, undefined, { target: "src" })).toContain("Edit src/x.ts and keep ${HOME}");
   });
 
   it("handles a graph with no edges and no goal", () => {

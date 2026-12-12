@@ -687,7 +687,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             if (!seeded.ok) { await rm(childDir, { recursive: true, force: true }); return c.json({ errors: [seeded.error] }, 409); }
             let started = false;
             if (input.start === true) {
-              const result = await engine.run.startRun(newName);
+              const result = await engine.run.startRun(newName, from.params);
               if (!result.ok) return c.json({ errors: [result.error], name: newName, seeded: seeded.seeded, dropped: seeded.dropped }, 409);
               started = true;
             }
@@ -1201,8 +1201,12 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const { proposal, error } = await readProposalChecked(projectDir, name);
         if (error) return c.json({ errors: [`the pending proposal is unreadable (${error}) — discard it first`] }, 409);
         if (proposal) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
+        const body: unknown = await c.req.json().catch(() => ({}));
+        const params = (body && typeof body === "object" && !Array.isArray(body)) ? (body as { params?: unknown }).params : undefined;
+        if (params !== undefined && (typeof params !== "object" || params === null || Array.isArray(params) || Object.values(params).some((v) => typeof v !== "string")))
+          return c.json({ errors: ["params must be an object of string values"] }, 400);
         const before = await engine.run.runView(name).catch(() => null);
-        const started = await engine.run.startRun(name);
+        const started = await engine.run.startRun(name, params as Record<string, string> | undefined);
         if (!started.ok) return c.json({ errors: [started.error] }, 409);
         // The run starts: the Architect carries a compact summary of the plan, the goal and what the user wants into supervising it.
         // In the background (a summary is one model call); a failure leaves the transcript as it was.

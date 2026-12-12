@@ -153,11 +153,30 @@ export interface GraphExtensionPin {
   digest: string;
 }
 
+/**
+ * A launch parameter: a named value supplied when a run starts, usable as `${name}` in node prompts
+ * and the graph goal. Values are strings; interpolation is textual.
+ */
+export interface GraphParam {
+  /** Referenced as `${name}`. Letters, digits and underscores, starting with a letter or underscore. */
+  name: string;
+  /** Short human label in the launch form; defaults to the name. */
+  label?: string;
+  /** One-line help in the launch form. */
+  description?: string;
+  /** Used when the launch form leaves the field empty. */
+  default?: string;
+  /** Refuse to start without a value (unless a default exists). */
+  required?: boolean;
+}
+
 export interface Graph {
   name: string;
   goal: string;
   version: number;
   defaultModel?: string;
+  /** Launch parameters, interpolated into prompts and the goal as `${name}`. */
+  params?: GraphParam[];
   nodes: GraphNode[];
   edges: GraphEdge[];
   /** At most one per kind, at most 2 total. Absent means no services (old graphs stay valid). */

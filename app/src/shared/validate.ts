@@ -2,6 +2,7 @@ import picomatch from "picomatch";
 import type { Egress, Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount, SubgraphExit } from "./types.ts";
 import { SKILL_NAME_RE } from "./skills.ts";
 import { RUN_SETTINGS_KEYS } from "./settings.ts";
+import { PARAM_NAME_RE } from "./params.ts";
 import { EXTENSION_CONFIG_MAX_CHARS, EXTENSION_ID_RE, isExtKind, parseExtKind, validateConfigValue, type KindRegistry } from "./extensions.ts";
 
 export type { ConditionRoute, ConditionSpec, NodeKind } from "./types.ts";
@@ -507,6 +508,21 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
   if (g.services !== undefined) checkServices(g.services, errors);
   checkNoRunSettings(g, "graph", errors, ["parallelCap"]);
+  if (g.params !== undefined) {
+    if (!Array.isArray(g.params)) errors.push("params must be an array");
+    else {
+      const names = new Set<string>();
+      g.params.forEach((p: unknown, i: number) => {
+        if (!isObj(p) || typeof p.name !== "string" || !PARAM_NAME_RE.test(p.name))
+          return void errors.push(`params[${i}] must be {name} with a name matching ${PARAM_NAME_RE}`);
+        if (names.has(p.name)) return void errors.push(`params[${i}]: duplicate parameter name "${p.name}"`);
+        names.add(p.name);
+        for (const f of ["label", "description", "default"] as const)
+          if (p[f] !== undefined && typeof p[f] !== "string") errors.push(`params[${i}]: ${f} must be a string`);
+        if (p.required !== undefined && typeof p.required !== "boolean") errors.push(`params[${i}]: required must be a boolean`);
+      });
+    }
+  }
   if (g.extensions !== undefined) {
     if (!Array.isArray(g.extensions)) errors.push("extensions must be an array");
     else {

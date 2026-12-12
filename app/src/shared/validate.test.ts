@@ -22,6 +22,15 @@ describe("validateGraph", () => {
     expect(validateGraph(g).ok).toBe(true);
   });
 
+  it("accepts graph parameters and rejects malformed ones", () => {
+    const g = { ...base([node("a", [], ["a.md"])], []), params: [{ name: "target", default: "src", required: true }] };
+    expect(errs(g)).toEqual([]);
+    expect(errs({ ...g, params: [{ name: "target" }, { name: "target" }] }).join("\n")).toMatch(/duplicate parameter name/);
+    expect(errs({ ...g, params: [{ name: "not a name" }] }).join("\n")).toMatch(/name matching/);
+    expect(errs({ ...g, params: [{ name: "x", default: 1 }] }).join("\n")).toMatch(/default must be a string/);
+    expect(errs({ ...g, params: [{ name: "x", required: "yes" }] }).join("\n")).toMatch(/required must be a boolean/);
+  });
+
   it("accepts the shipped fixtures", () => {
     for (const n of ["recipe-app-v1", "add-dark-mode"]) {
       const g = JSON.parse(readFileSync(new URL(`../../fixtures/recipe-app/.graph/${n}/graph.json`, import.meta.url), "utf8"));

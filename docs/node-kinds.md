@@ -7,10 +7,12 @@
 ### Graph root
 
 ```jsonc
-{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "services": Service[]?, "nodes": Node[], "edges": Edge[] }
+{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "services": Service[]?, "params": Param[], "nodes": Node[], "edges": Edge[] }
 ```
 
 `services` declares seeded sidecars (`{ "kind": "postgres" | "redis", "seed"?: string }`, at most one per kind and 2 total). A `seed` is a repo-relative literal file path (no glob or directory; `.sql` for postgres). Services need at least one container agent or join and are rejected on host nodes.
+
+`Param` is `{ "name": string, "label"?: string, "description"?: string, "default"?: string, "required"?: boolean }`. Names match `^[A-Za-z_][A-Za-z0-9_]{0,63}$` and are unique. At run start the launch values (defaults filled in) are stored with the run; `${name}` in every node prompt and in the goal is replaced with the value. Placeholders that are not declared parameters stay literal, so shell text like `${HOME}` is unchanged. A required parameter without a default must be supplied before the run starts.
 
 A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate.ts` ships at [`docs/schemas/graph.schema.json`](schemas/graph.schema.json). Paste `"$schema": "../../docs/schemas/graph.schema.json"` (relative to `.graph/<name>/graph.json`) at the top of a hand-edited `graph.json` for editor autocomplete; the app ignores the extra field — `checkShape` rejects unknown fields inside mounts, conditions, routes and egress, and rejects every global Run-setting name on a graph or node. Node `isolation`, `mounts` and `egress` are real fields (see the table below); edges have no egress/network field. Graph-wide rules (cycles, fork/join closure, upstream-produced inputs, overlapping parallel outputs, route/edge matching) are not expressible in JSON Schema and remain `validateGraph`'s job.
 

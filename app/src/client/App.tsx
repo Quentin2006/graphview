@@ -23,6 +23,8 @@ import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } fr
 import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
 import { escapeHeld } from "./escapeOwnership.ts";
 import { SettingsDialog, type SettingsTab } from "./SettingsDialog.tsx";
+import { LaunchParamsDialog } from "./LaunchParamsDialog.tsx";
+import type { ParamValues } from "../shared/params.ts";
 import { useEscapeClose } from "./modalEscape.ts";
 import { useModels } from "./settingsApi.ts";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
@@ -658,6 +660,8 @@ export function App() {
   };
   // Run-button no-model popover: Run stays clickable and explains itself (no disabled title).
   const [runHintOpen, setRunHintOpen] = useState(false);
+  /** Parameter launch form: open for a graph with params before a fresh run, or for "Run again". */
+  const [launch, setLaunch] = useState<{ initial?: ParamValues; rerun: boolean } | null>(null);
   /** Header Stop two-click arm ("Stop run? Completed nodes are kept"); auto-disarms after 3 s / when not running. */
   const [stopArmed, setStopArmed] = useState(false);
   const runBtnRef = useRef<HTMLButtonElement>(null);
@@ -1412,9 +1416,22 @@ export function App() {
     if (effLive?.status !== "running" && noModel) { setError("No model connected. Add one in Settings → Models."); return; }
     try {
       const wasRunning = effLive?.status === "running";
-      if (wasRunning) await client.pause(name); else await client.run(name);
+      if (wasRunning) await client.pause(name);
+      else if ((!effLive || effLive.status === "draft") && graph?.params?.length) { setLaunch({ initial: effLive?.params, rerun: false }); return; }
+      else await client.run(name);
       await refresh();
       announce(wasRunning ? "Run paused" : "Run running");
+    } catch (e) { setError(humanError(e)); }
+  };
+  // Launch form submit. A finished run is reset first so the new values start a fresh run.
+  const runWithParams = async (values: ParamValues) => {
+    if (!client || !name) return;
+    setLaunch(null);
+    try {
+      if (effLive?.status === "finished") await client.resetRun(name);
+      await client.run(name, values);
+      await refresh();
+      announce("Run running");
     } catch (e) { setError(humanError(e)); }
   };
   // Stop (header): two-click arm, then POST /run/stop (= pauseRun server-side: scheduler task aborted,
@@ -2142,6 +2159,10 @@ export function App() {
               if (sidebarFinishRef.current) sidebarFinishRef.current({ projectId, name, title });
               else void paletteFinish().then((m) => { if (m) setError(m); });
             }}>Finish…</button>}
+          {isFinishedRun && graph.params?.length ? (
+            <button className="sm" title="Start a fresh run with new parameter values"
+              onClick={() => setLaunch({ initial: effLive?.params, rerun: true })}>Run again…</button>
+          ) : null}
           <span className="run-wrap" ref={runWrapRef}>
             <button ref={runBtnRef} className={"sm run-btn" + (isRunning ? "" : " primary")}
               aria-label={primaryRunAria}
@@ -2208,6 +2229,11 @@ export function App() {
       {content}
       {notifierReady && (
         <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
+      )}
+      {launch && graph && name && projectId && (
+        <LaunchParamsDialog graph={graph} initial={launch.initial} rerun={launch.rerun}
+          storageKey={`graphview:launch-profiles:${projectId}/${name}`}
+          onSubmit={(values) => void runWithParams(values)} onClose={() => setLaunch(null)} />
       )}
       {settingsOpen && <SettingsDialog projectId={projectId} initialTab={settingsTab} invoker={settingsInvoker} focusAccount={settingsFocusAccount} scrollToId={settingsScrollTo} onClose={closeSettings}
         onViewPrefChange={(kind, value) => {

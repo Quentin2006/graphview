@@ -14,6 +14,7 @@ import type { LibraryEntry, LibraryKind, LibraryOrigin } from "../shared/library
 import { librarySecretProblem, type LibraryStore } from "./library.ts";
 import { SkillStore } from "./skills.ts";
 import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
+import { validateSpec, type ProjectSpec } from "../shared/spec.ts";
 import type { ChatImage, Engine, ProposeResult } from "./engine/engine.ts";
 import { extensionOf, loadAsBase64, readUpload, writeBinaryAtomic } from "./uploads.ts";
 import { projectDataDir, projectId } from "./engine/paths.ts";
@@ -35,6 +36,7 @@ export interface ArchitectMeta {
   conversationId: number;
   goal: string;
   model: string;
+  specFirst?: boolean;
   /** Every upload sent in this conversation, in order. Apply copies them to .graph/<graph>/refs/<name>. */
   attachments?: ArchitectAttachment[];
 }
@@ -63,9 +65,27 @@ const graphJsonPath = (projectDir: string, name: string) => join(graphDir(projec
 const stateGraphDir = (projectDir: string, name: string) => join(projectDataDir(projectDir), "graphs", name);
 const metaPath = (projectDir: string, name: string) => join(stateGraphDir(projectDir, name), "architect.json");
 const proposalPath = (projectDir: string, name: string) => join(stateGraphDir(projectDir, name), "proposal.json");
+const specProposalPath = (projectDir: string, name: string) => join(graphDir(projectDir, name), "spec-proposal.json");
+const specPath = (projectDir: string, name: string) => join(graphDir(projectDir, name), "spec.json");
 
 export const readArchitect = (projectDir: string, name: string) => readJson<ArchitectMeta>(metaPath(projectDir, name));
 export const readProposal = (projectDir: string, name: string) => readJson<Proposal>(proposalPath(projectDir, name));
+export const readSpecProposal = (projectDir: string, name: string) => readJson<ProjectSpec>(specProposalPath(projectDir, name));
+export const readSpec = (projectDir: string, name: string) => readJson<ProjectSpec>(specPath(projectDir, name));
+
+/** Save the Architect's spec as a pending, user-approval-required project artifact. */
+export function createProposeSpecHandler(projectDir: string) {
+  return async (conversationId: number, raw: unknown): Promise<ProposeResult> => {
+    const found = (await listArchitects(projectDir)).find(([, m]) => m.conversationId === conversationId);
+    if (!found) return { ok: false, text: "No graph owns this Architect conversation." };
+    const [name, meta] = found;
+    if (!meta.specFirst) return { ok: false, text: "Spec-first mode is disabled for this graph." };
+    const errors = validateSpec(raw);
+    if (errors.length) return { ok: false, text: `The spec was rejected. Fix these errors and call propose_spec again:\n- ${errors.join("\n- ")}` };
+    await writeAtomic(specProposalPath(projectDir, name), JSON.stringify(raw, null, 2) + "\n");
+    return { ok: true, text: "spec saved for review. Wait for the user to approve or reject it before proposing a graph." };
+  };
+}
 
 /**
  * The pending proposal for a decision path (apply, discard, run), with a corrupt proposal.json reported
@@ -688,10 +708,10 @@ export function createSaveLibraryEntryHandler(
 /** A new graph's first Architect, created before any graph.json exists. `attachments` are upload ids sent with the goal.
  *  `template` (a library template name) adds ONE note before the goal message telling the Architect to instantiate it. */
 export async function createArchitectForGraph(
-  projectDir: string, name: string, goal: string, model: ModelRef, engine: Engine, attachments: readonly string[] = [], template?: string,
+  projectDir: string, name: string, goal: string, model: ModelRef, engine: Engine, attachments: readonly string[] = [], template?: string, specFirst = false,
 ): Promise<ArchitectMeta> {
-  const conversationId = await engine.createArchitect({ graphName: name, model });
-  const meta: ArchitectMeta = { conversationId, goal, model: formatModel(model) };
+  const conversationId = await engine.createArchitect({ graphName: name, model, specFirst });
+  const meta: ArchitectMeta = { conversationId, goal, model: formatModel(model), ...(specFirst ? { specFirst: true } : {}) };
   await writeArchitect(projectDir, name, meta);
   if (template) {
     await engine.note(conversationId, `The user chose the library template "${template}" for this graph. Load it with load_template, keep its shape, substitute the user's goal, rename nodes/paths as needed, then propose_graph.`).catch(() => {});

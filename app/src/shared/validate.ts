@@ -381,6 +381,10 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
       if (typeof n.title !== "string" || !n.title.trim()) errors.push(`${w}: title must be a non-empty string`);
       if (typeof n.prompt !== "string" || (((n.kind ?? "agent") === "agent") && !n.prompt.trim())) errors.push(`${w}: prompt must be a string`);
       if (n.model !== undefined && typeof n.model !== "string") errors.push(`${w}: model must be a string`);
+      if (n.taskIds !== undefined && (!Array.isArray(n.taskIds) || n.taskIds.length === 0 || n.taskIds.some((id: unknown) => typeof id !== "string" || !/^T[0-9]+$/.test(id))))
+        errors.push(`${w}: taskIds must be a non-empty array of task IDs like T1`);
+      else if (Array.isArray(n.taskIds) && new Set(n.taskIds).size !== n.taskIds.length)
+        errors.push(`${w}: taskIds must not contain duplicates`);
 
       for (const f of REMOVED_NODE_FIELDS)
         if (n[f] !== undefined)

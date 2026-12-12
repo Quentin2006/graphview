@@ -284,6 +284,14 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 
 /* Skill proposal cards + node skill pills */
 .panel .card.skill-proposal .cbody .pill { margin-right: 4px; }
+.panel .spec-coverage table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.panel .spec-coverage th, .panel .spec-coverage td { padding: 5px 7px; border-bottom: 1px solid var(--line); text-align: left; }
+.panel .spec-coverage .coverage-pass { color: var(--done); }
+.panel .spec-coverage .coverage-fail, .panel .spec-coverage .coverage-uncovered { color: var(--attention); }
+.panel .spec-proposal ul { margin: 8px 0; padding-left: 20px; }
+.panel .toggle-line { display: flex; align-items: flex-start; gap: 9px; margin: 8px 0; cursor: pointer; }
+.panel .toggle-line span { display: grid; gap: 2px; }
+.panel .toggle-line small { color: var(--muted); }
 .panel .card .skill-diff {
   margin: 0; padding: 8px 10px; max-height: 220px; overflow: auto; background: var(--bg); border: 1px solid var(--line-soft);
   border-radius: var(--radius-sm); font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;

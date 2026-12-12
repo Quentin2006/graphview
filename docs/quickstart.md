@@ -87,6 +87,8 @@ In your project repo:
 
 - `.graph/<name>/graph.json` — the applied graph. `.graph/<name>/refs/` —
   screenshots attached while designing (only written on Apply).
+- `.graph/<name>/spec.json` — approved requirements, design notes and task IDs
+  for graphs created in [Spec-first mode](spec-first.md).
 - `.graph/hooks.json` — optional lifecycle hooks (trusted project code;
   [node-kinds.md](node-kinds.md) §8, schema in `docs/schemas/hooks.schema.json`).
 - `.graph/Dockerfile`, `.graph/container.env` — optional container image

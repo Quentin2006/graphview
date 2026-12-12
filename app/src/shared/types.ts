@@ -83,6 +83,8 @@ export type Isolation = "container" | "host";
 export interface GraphNode {
   id: string;
   title: string;
+  /** Spec task IDs this node implements (spec-first graphs). */
+  taskIds?: string[];
   /** Required by the type; use "" for join/milestone nodes that need no prompt (join: resolver/picker guidance; milestone: review guidance). */
   prompt: string;
   input: InputContract;

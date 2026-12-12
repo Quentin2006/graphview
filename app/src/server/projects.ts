@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { SettingsService } from "./engine/settings.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
-import { createEditGraphHandler, createProposeHandler, createProposeSkillHandler, createSaveLibraryEntryHandler, listArchitects, readArchitect } from "./architect.ts";
+import { createEditGraphHandler, createProposeHandler, createProposeSkillHandler, createProposeSpecHandler, createSaveLibraryEntryHandler, listArchitects, readArchitect } from "./architect.ts";
 import { SkillStore } from "./skills.ts";
 import { LibraryStore } from "./library.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
@@ -60,6 +60,7 @@ export function createProjects(opts: ProjectsOptions): Projects {
       skills,
       library,
       onPropose: createProposeHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),
+      onProposeSpec: createProposeSpecHandler(projectDir),
       onProposeSkill: createProposeSkillHandler(projectDir, skills),
       onSaveLibraryEntry: createSaveLibraryEntryHandler(projectDir, library, skills),
       graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,

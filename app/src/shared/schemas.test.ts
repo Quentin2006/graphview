@@ -119,6 +119,12 @@ describe("JSON schemas vs code", () => {
     expect(src("./validate.ts")).toContain('kind must be one of "agent", "condition", "join", "milestone", "subgraph"');
   });
 
+  it("describes task IDs used for spec traceability", () => {
+    expect(graphSchema.$defs.node.properties.taskIds).toMatchObject({ type: "array", minItems: 1, uniqueItems: true });
+    expect(schemaErrs(graphSchema, { ...allKindsGraph, nodes: [node({ id: "start", taskIds: ["T1"] })], edges: [] })).toEqual([]);
+    expect(schemaErrs(graphSchema, { ...allKindsGraph, nodes: [node({ id: "start", taskIds: ["R1"] })], edges: [] }).join(" ")).toMatch(/does not match/);
+  });
+
   it("accepts an extension kind with config and a graph extension pin", () => {
     const g = {
       name: "t", goal: "g", version: 1,

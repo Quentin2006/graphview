@@ -52,4 +52,13 @@ describe("built-in graphview-architect skill", () => {
     expect(prompt).toContain("keeps the named stash and reports it");
     expect(prompt).not.toContain("the user's checkout is never touched");
   });
+
+  it("only enters spec-first planning when the graph opts in", () => {
+    expect(architectPrompt("guide-test", [], [], [], [], false)).not.toContain("Spec-first mode is enabled");
+    const prompt = architectPrompt("guide-test", [], [], [], [], true);
+    expect(prompt).toContain("Spec-first mode is enabled");
+    expect(prompt).toContain("call propose_spec");
+    expect(prompt).toContain("Read .graph/guide-test/spec.json");
+    expect(prompt).toContain("taskIds containing its task ID");
+  });
 });

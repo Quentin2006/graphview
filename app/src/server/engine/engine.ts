@@ -49,6 +49,8 @@ export interface EngineOptions {
   dataDir?: string;
   /** Called by the propose_graph tool. The app validates and stores the proposal; the engine never writes graph.json. */
   onPropose(conversationId: number, graph: unknown): Promise<ProposeResult>;
+  /** Called by propose_spec; only enabled for opt-in Architect conversations. */
+  onProposeSpec?(conversationId: number, spec: unknown): Promise<ProposeResult>;
   /** Called by the propose_skill tool. Validates and queues a pending proposal; the engine never writes a skill. */
   onProposeSkill?(conversationId: number, raw: unknown): Promise<ProposeResult>;
   /** Called by the save_library_entry tool. Silently saves a reusable entry to the project library only. */
@@ -72,7 +74,7 @@ export interface EngineOptions {
 
 export interface Engine {
   readonly dataDir: string;
-  createArchitect(opts: { graphName: string; model: ModelRef }): Promise<number>;
+  createArchitect(opts: { graphName: string; model: ModelRef; specFirst?: boolean }): Promise<number>;
   /**
    * Switch an existing Architect conversation to another model (Pi Durable `configure({ model })`): the transcript
    * stays, the next turn uses the new model. Refused while the Architect is mid-turn.
@@ -123,6 +125,7 @@ const nodeSchema = obj({
     id: str({ pattern: NODE_ID_RE.source }),
     title: str(),
     prompt: str(),
+    taskIds: opt(arr(str({ pattern: "^T[0-9]+$" }), { description: "Spec task IDs this node implements." })),
     kind: opt(oneOf(["agent", "condition", "join", "milestone"], { description: "Defaults to agent." })),
     input: obj({ files: arr(str(), { description: "Project-relative files or globs produced upstream." }) }),
     output: obj({
@@ -413,6 +416,22 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     },
   });
 
+  const proposeSpecTool = defineTool({
+    name: "propose_spec",
+    description: "Propose a spec-first plan containing requirements (R1...), design notes, and tasks (T1...) with requirement IDs, dependency task IDs, and output paths. The user must approve the spec before you compile it into a graph.",
+    parameters: obj({
+      requirements: arr(obj({ id: str({ pattern: "^R[0-9]+$" }), text: str() }), { minItems: 1 }),
+      design: arr(str(), { minItems: 1 }),
+      tasks: arr(obj({ id: str({ pattern: "^T[0-9]+$" }), title: str(), description: str(), requirements: arr(str(), { minItems: 1 }), dependsOn: arr(str()), outputs: arr(str(), { minItems: 1 }) }), { minItems: 1 }),
+    }),
+    replay: "safe",
+    execute: async (args, api) => {
+      if (!opts.onProposeSpec) return text("spec-first mode is unavailable", true);
+      const result = await opts.onProposeSpec(Number(api.conversationId), args);
+      return text(result.text, !result.ok);
+    },
+  });
+
 
   // ---- run control (Architect actions on the running graph) -----------------------------
   const KIND_MEANING: Record<string, string> = {
@@ -518,7 +537,7 @@ Do not write a chat reply for the user unless you need to say something that not
 
   const registry = createRegistry();
   // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
-  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
+  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, proposeSpecTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
     ...(opts.skills ? { skills: opts.skills } : {}),
@@ -606,7 +625,7 @@ Do not write a chat reply for the user unless you need to say something that not
     dataDir,
     activeWatches: () => watches.size,
     run: run.api,
-    async createArchitect({ graphName, model }) {
+    async createArchitect({ graphName, model, specFirst = false }) {
       const available = await listAvailableModels(opts.models);
       const skills = opts.skills ? await opts.skills.list(opts.projectDir).catch(() => []) : [];
       const architectSkills = opts.skills ? await opts.skills.architectSkills(opts.projectDir).catch(() => []) : [];
@@ -615,7 +634,7 @@ Do not write a chat reply for the user unless you need to say something that not
         {
           ownership: { kind: "ownerless" },
           agent: {
-            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library), cwd: opts.projectDir,
+            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library, specFirst), cwd: opts.projectDir,
             // pi-durable: an unset maxTurns means unlimited (generation.js checks it before ending a run).
             // Architect tools only — never the node extension's bash/submit_output.
             extensions: [architectExtension] as any,

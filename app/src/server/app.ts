@@ -11,7 +11,7 @@ import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runs
 import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
 import {
-  applyProposal, architectStatePaths, createArchitectForGraph, deleteGraphState, discardProposal, listArchitectNames, maxAttachments, readArchitect, readProposal, readProposalChecked,
+  applyProposal, architectStatePaths, createArchitectForGraph, createProposeHandler, deleteGraphState, discardProposal, listArchitectNames, maxAttachments, readArchitect, readProposal, readProposalChecked, readSpec, readSpecProposal,
   sendArchitectMessage, writeArchitect, type ArchitectMeta, type Proposal,
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
@@ -25,6 +25,7 @@ import type { ProjectSummary } from "../shared/projects.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, parseModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
 import { humanizeGraphId } from "../shared/graphTitle.ts";
+import { compileSpec, specCoverage, validateSpec } from "../shared/spec.ts";
 import { generateGraphTitle, isReservedGraphName, sanitizeName, uniqueName, unreservedSlug } from "./engine/titles.ts";
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
 import { SkillStore, skillProposalsPath } from "./skills.ts";
@@ -454,14 +455,29 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const graph = loaded?.graph ?? null;
         const meta = await readArchitect(projectDir, name);
         const proposal = await readProposal(projectDir, name).catch(() => null);
+        const spec = await readSpec(projectDir, name).catch(() => null);
+        const specProposal = await readSpecProposal(projectDir, name).catch(() => null);
+        const liveState = graph ? await liveOf(name) : null;
+        const passedRequirements = new Set<string>();
+        let coverageEvaluated = false;
+        if (graph && liveState) for (const node of graph.nodes) {
+          if (node.kind !== "milestone" || liveState.nodes[node.id]?.status !== "done") continue;
+          const summary = liveState.nodes[node.id]?.summary ?? "";
+          for (const line of summary.split(/\r?\n/)) {
+            if (/\bR[0-9]+\b[^\r\n]*\b(?:PASS|FAIL)\b/i.test(line)) coverageEvaluated = true;
+            const match = line.match(/\b(R[0-9]+)\b[^\r\n]*\bPASS\b/i);
+            if (match) passedRequirements.add(match[1]!.toUpperCase());
+          }
+        }
         const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
         if (!graph) {
           if (!meta) return c.json({ errors: ["no such graph"] }, 404);
-          return c.json({ graph: draftGraph(name, meta.goal, meta.model), title, live: null, proposal, skillProposals, draft: true, architect: true, architectModel: meta.model, ...(sample ? { sample: true } : {}) });
+          const coverageGraph = proposal?.graph ?? draftGraph(name, meta.goal, meta.model);
+          return c.json({ graph: draftGraph(name, meta.goal, meta.model), title, live: null, proposal, spec, specProposal, specFirst: meta.specFirst === true, coverage: spec ? specCoverage(spec, coverageGraph) : [], skillProposals, draft: true, architect: true, architectModel: meta.model, ...(sample ? { sample: true } : {}) });
         }
         const graphMeta = await readMeta(name);
         return c.json({
-          graph, title, live: await liveOf(name), proposal, skillProposals, draft: false, architect: meta !== null,
+          graph, title, live: liveState, proposal, spec, specProposal, specFirst: meta?.specFirst === true, coverage: spec ? specCoverage(spec, proposal?.graph ?? graph, [...passedRequirements], coverageEvaluated) : [], skillProposals, draft: false, architect: meta !== null,
           architectModel: meta?.model ?? graph.defaultModel ?? "",
           ...(typeof graphMeta.lineage === "object" ? { lineage: graphMeta.lineage } : {}),
           ...(sample ? { sample: true } : {}),
@@ -473,11 +489,45 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       }
     });
 
+    api.post("/graphs/:name/spec/approve", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      return keyed(name, async () => {
+        const meta = await readArchitect(projectDir, name);
+        if (!meta?.specFirst) return c.json({ errors: ["spec-first mode is not enabled"] }, 409);
+        const pending = await readSpecProposal(projectDir, name).catch(() => null);
+        if (!pending) return c.json({ errors: ["no pending spec proposal"] }, 409);
+        const errors = validateSpec(pending);
+        if (errors.length) return c.json({ errors }, 422);
+        const compiled = compileSpec(name, meta.goal, pending);
+        const checked = validateGraph(compiled);
+        if (!checked.ok) return c.json({ errors: checked.errors }, 422);
+        const propose = createProposeHandler(projectDir, () => {}, { ...(models ? { models } : {}), ...(skills ? { skills } : {}), ...(settings ? { settings } : {}) });
+        const result = await propose(meta.conversationId, checked.graph);
+        if (!result.ok) return c.json({ errors: [result.text] }, 422);
+        await writeAtomic(join(projectDir, ".graph", name, "spec.json"), JSON.stringify(pending, null, 2) + "\n");
+        await rm(join(projectDir, ".graph", name, "spec-proposal.json"), { force: true });
+        if (engine) await engine.note(meta.conversationId, `The user approved the spec. It is saved at .graph/${name}/spec.json and has been compiled into a graph proposal. Task IDs are on each node as taskIds; the final milestone reviews requirement coverage.`).catch(() => {});
+        return c.json({ ok: true, proposal: true });
+      });
+    });
+
+    api.post("/graphs/:name/spec/reject", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      return keyed(name, async () => {
+        if (!(await readArchitect(projectDir, name))?.specFirst) return c.json({ errors: ["spec-first mode is not enabled"] }, 409);
+        if (!(await readSpecProposal(projectDir, name).catch(() => null))) return c.json({ errors: ["no pending spec proposal"] }, 409);
+        await rm(join(projectDir, ".graph", name, "spec-proposal.json"), { force: true });
+        return c.json({ ok: true });
+      });
+    });
+
     // New graph: a folder plus an Architect; the goal is the first message. `name` is optional (generated from the goal).
     api.post("/graphs", async (c) => {
       let body: unknown;
       try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
-      const { name: rawName, goal, model: rawModel, attachments: rawAttachments, template: rawTemplate } = (body ?? {}) as { name?: unknown; goal?: unknown; model?: unknown; attachments?: unknown; template?: unknown };
+      const { name: rawName, goal, model: rawModel, attachments: rawAttachments, template: rawTemplate, specFirst: rawSpecFirst } = (body ?? {}) as { name?: unknown; goal?: unknown; model?: unknown; attachments?: unknown; template?: unknown; specFirst?: unknown };
       const generate = rawName === undefined || rawName === null || (typeof rawName === "string" && rawName.trim() === "");
       if (!generate && (typeof rawName !== "string" || !NAME_RE.test(rawName))) {
         return c.json({ errors: ["name must be a simple identifier (letters, digits, - _)"] }, 400);
@@ -515,6 +565,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       }
       const architectModel = model!;
       const goalText = goal.trim();
+      if (rawSpecFirst !== undefined && typeof rawSpecFirst !== "boolean") return c.json({ errors: ["specFirst must be a boolean"] }, 400);
       const attached = await checkAttachments(rawAttachments);
       if (!attached.ok) return c.json({ errors: [attached.error] }, 400);
       if (attached.ids.length) {
@@ -552,7 +603,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             return c.json({ errors: [`could not save the graph title: ${(e as Error).message}`] }, 500);
           }
           try {
-            await createArchitectForGraph(projectDir, name, goalText, architectModel, engine, attached.ids, template);
+            await createArchitectForGraph(projectDir, name, goalText, architectModel, engine, attached.ids, template, rawSpecFirst === true);
           } catch (e) {
             await undo();
             return c.json({ errors: [`could not start the Architect: ${(e as Error).message}`] }, 500);

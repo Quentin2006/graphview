@@ -21,7 +21,7 @@ test("canvas renders distinct node-kind glyphs and node selection", async ({ pag
   await expect(page.getByRole("heading", { name: "left", exact: true })).toBeVisible();
 });
 
-test("loop labels report the exact pass count", async ({ page, api, createGraph }) => {
+test("loop labels report the exact pass count", async ({ page, api, createGraph, waitFor }) => {
   const name = await createGraph(qaLoop, "canvas-loop-count");
   const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
   await selectGraph(page, api, name);
@@ -36,9 +36,17 @@ test("loop labels report the exact pass count", async ({ page, api, createGraph 
   expect(build.id).toBe("build");
   const loopEdge = response.graph.edges.find((e) => e.from === "gate" && e.to === "build")!;
   expect(loopEdge).toMatchObject({ route: "again" });
-  // The display is driven by live run state; verify its exact formatting via the stable label helper's output
-  // contract by checking zero before a run (the loop edge remains represented even while pending).
   await expect(page.locator(".elabel.loop")).toContainText("↶ again · 0 passes");
+  // The qa-loop gate routes `again` once, then `pass`: running it must take the back edge
+  // exactly once, so the live label reaches 1 pass (not just the formatted zero).
+  await page.getByRole("button", { name: "Run graph" }).click();
+  await expect(page.locator(".elabel.loop")).toContainText("↶ again · 1 pass", { timeout: 15_000 });
+  const live = await waitFor(
+    async () => (await api.json<any>(`/api/projects/${project.id}/graphs/${name}`)).live,
+    (l) => l?.nodes?.gate?.loopPasses?.build === 1 && l?.nodes?.gate?.route === "pass",
+    "gate loops once then passes",
+  );
+  expect(live.nodes.build.status).toBe("done");
 });
 
 test("chosen and untaken routes, skipped branch, and live convergence are visible", async ({ page, api, createGraph }) => {

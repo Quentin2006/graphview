@@ -109,8 +109,13 @@ describe("settings + models with nothing configured", () => {
     expect(s.body).toEqual({
       architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null,
       modelsRefreshedAt: null,
-      prBackend: "auto", hostReview: "ask", workers: [], run: defaultRunSettings(),
+      prBackend: "auto", hostReview: "ask", containerRuntime: "auto", workers: [], run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
+      runtimes: expect.objectContaining({
+        selected: "auto",
+        podman: expect.objectContaining({ available: expect.any(Boolean) }),
+        docker: expect.objectContaining({ available: expect.any(Boolean) }),
+      }),
       effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null }, ready: false, customEndpoints: [],
     });
     expect((await call<ModelOption[]>("GET", "/models")).body).toEqual([]);
@@ -205,6 +210,26 @@ describe("isolation settings and Podman status", () => {
     writeFileSync(built.settings.path, JSON.stringify({ reviewRounds: 4, reviewModel: "a/b", run: { maxAttempts: 2, raiseAfter: 0, bogus: 1 } }));
     const parsed = parseSettings(readFileSync(built.settings.path, "utf8"));
     expect(parsed.settings).toEqual({ customEndpoints: [], run: { maxAttempts: 2 } });
+  });
+
+  it("round-trips containerRuntime, defaults it to auto and rejects other values", async () => {
+    expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ containerRuntime: "auto" });
+    const updated = await call<SettingsView>("PUT", "/settings", { containerRuntime: "docker" });
+    expect(updated.status).toBe(200);
+    expect(updated.body).toMatchObject({ containerRuntime: "docker" });
+    expect((await call("PUT", "/settings", { containerRuntime: "nope" })).status).toBe(400);
+    expect((await call("PUT", "/settings", { containerRuntime: 3 })).status).toBe(400);
+    expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ containerRuntime: "docker" });
+  });
+
+  it("serves container runtime status and keeps /podman/status as the Podman slice", async () => {
+    await call("PUT", "/settings", { containerRuntime: "podman" });
+    const all = await call<import("../shared/settings.ts").ContainerRuntimeStatus>("GET", "/container-runtime/status");
+    expect(all.status).toBe(200);
+    expect(all.body).toMatchObject({ selected: "podman", podman: expect.objectContaining({ available: expect.any(Boolean) }), docker: expect.objectContaining({ available: expect.any(Boolean) }) });
+    if (all.body.resolved !== null) expect(all.body.resolved).toBe("podman");
+    const podman = await call<{ available: boolean }>("GET", "/podman/status");
+    expect(podman.body).toEqual(all.body.podman);
   });
 
   it("reports Podman availability and setup instructions", async () => {

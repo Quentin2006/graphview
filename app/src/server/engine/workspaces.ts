@@ -8,7 +8,8 @@ import { analyzeLanes, type LaneAnalysis } from "../../shared/lanes.ts";
 import { analyzeWorkspaces } from "../../shared/validate.ts";
 import { ensureGraphBranch, type GitRunner } from "./gitflow.ts";
 import { projectId } from "./paths.ts";
-import { detectPodman, PODMAN_SETUP, type CliRunner } from "./podman.ts";
+import { DOCKER_SETUP, PODMAN_SETUP, resolveRuntime, type CliRunner, type ResolvedRuntime } from "./podman.ts";
+import type { ContainerRuntimeSetting } from "../../shared/settings.ts";
 
 export type ForkRecord = { snapshot: string; parentDir: string; branches: Record<string, string> };
 export type ForkDoc = Record<string, ForkRecord>;
@@ -64,6 +65,8 @@ export async function setupGraph(args: {
   dataDir: string;
   gitRunner?: GitRunner;
   podmanRunner?: CliRunner;
+  /** The global containerRuntime setting; defaults to "auto" (Podman, else Docker). */
+  containerRuntime?: ContainerRuntimeSetting;
 }): Promise<GraphSetup> {
   const { graph, projectDir, dataDir } = args;
   const git = await ensureGraphBranch({ hostRepo: projectDir, graph: graph.name, ...(args.gitRunner ? { runner: args.gitRunner } : {}) });
@@ -71,27 +74,43 @@ export async function setupGraph(args: {
   const notes: string[] = [];
   if (git.dirty) notes.push(`Uncommitted changes in the user's checkout were left out of ${git.branch}.`);
   const lanes = analyzeLanes(graph);
-  // Podman is required only when a node actually needs a container.
+  // A container runtime is required only when a node actually needs a container.
   if (graph.nodes.some((n) => (n.kind === undefined || n.kind === "agent" || n.kind === "join") && n.isolation !== "host")) {
-    const podman = args.podmanRunner
-      ? await detectPodman(args.podmanRunner, true)
-      : await detectPodman();
-    if (!podman.available) {
-      const instructions = [
-        "Podman is not installed. Install it with one of:",
-        `  Arch: ${PODMAN_SETUP.commands.arch}`,
-        `  Debian/Ubuntu: ${PODMAN_SETUP.commands.debian}`,
-        `  Fedora: ${PODMAN_SETUP.commands.fedora}`,
-        `  macOS: ${PODMAN_SETUP.commands.macos}`,
-        PODMAN_SETUP.rootlessHint,
-      ].join("\n");
-      return { ok: false, error: instructions };
-    }
+    const selected = args.containerRuntime ?? "auto";
+    const resolved = await resolveRuntime(selected, args.podmanRunner ? { runner: args.podmanRunner } : {});
+    if (!resolved.ok) return { ok: false, error: runtimeSetupInstructions(selected, resolved) };
   }
   // Create the lane root once; individual clones are created lazily when a lane's first node starts.
   try { await mkdir(laneRoot(dataDir, projectDir), { recursive: true }); }
   catch (e) { return { ok: false, error: `cannot create lane directory: ${(e as Error).message}` }; }
   return { ok: true, branch: git.branch, head: git.head, created: git.created, dirty: git.dirty, lanes, notes };
+}
+
+/** Install/start instructions for the run gate: the selected runtime's block, both when "auto" has neither. */
+export function runtimeSetupInstructions(selected: ContainerRuntimeSetting, resolved: Extract<ResolvedRuntime, { ok: false }>): string {
+  const blocks: string[] = [];
+  if (selected !== "docker" && !resolved.podman.available) {
+    blocks.push([
+      "Podman is not installed. Install it with one of:",
+      `  Arch: ${PODMAN_SETUP.commands.arch}`,
+      `  Debian/Ubuntu: ${PODMAN_SETUP.commands.debian}`,
+      `  Fedora: ${PODMAN_SETUP.commands.fedora}`,
+      `  macOS: ${PODMAN_SETUP.commands.macos}`,
+      PODMAN_SETUP.rootlessHint,
+    ].join("\n"));
+  }
+  if (selected !== "podman" && resolved.docker && !resolved.docker.available) {
+    blocks.push([
+      `Docker is not available${resolved.docker.error ? `: ${resolved.docker.error}` : ""}. Install it with one of:`,
+      `  Arch: ${DOCKER_SETUP.commands.arch}`,
+      `  Debian/Ubuntu: ${DOCKER_SETUP.commands.debian}`,
+      `  Fedora: ${DOCKER_SETUP.commands.fedora}`,
+      `  macOS: ${DOCKER_SETUP.commands.macos}`,
+      DOCKER_SETUP.daemonHint,
+      DOCKER_SETUP.securityHint,
+    ].join("\n"));
+  }
+  return blocks.join("\n\n") || resolved.error;
 }
 
 /** Kept for callers that still ask: git is always needed now (every node gets a clone). */

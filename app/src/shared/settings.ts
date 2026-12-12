@@ -81,10 +81,38 @@ export const PR_BACKENDS: readonly PrBackend[] = ["auto", "github", "local"];
 export type HostReview = "ask" | "auto";
 export const HOST_REVIEWS: readonly HostReview[] = ["ask", "auto"];
 
+/** Which container runtime lanes use: "auto" prefers Podman, else Docker. */
+export type ContainerRuntimeSetting = "auto" | "podman" | "docker";
+export const CONTAINER_RUNTIMES: readonly ContainerRuntimeSetting[] = ["auto", "podman", "docker"];
+
+/** One runtime's availability, as GET /container-runtime/status reports it. */
+export interface RuntimeStatus {
+  available: boolean;
+  version?: string;
+  /** Populated only when !available. */
+  commands?: Record<"arch" | "debian" | "fedora" | "macos", string>;
+  /** Podman only: rootless subuid/subgid hint, present when unavailable. */
+  rootlessHint?: string;
+  error?: string;
+  /** Docker only: true/false when the daemon answered, undefined when it could not be probed. */
+  rootless?: boolean;
+  /** Docker only: the daemon could not be reached. */
+  daemonHint?: string;
+}
+
+/** GET /container-runtime/status: the selected setting, what it resolves to, and both runtimes. */
+export interface ContainerRuntimeStatus {
+  selected: ContainerRuntimeSetting;
+  resolved: "podman" | "docker" | null;
+  podman: RuntimeStatus;
+  docker: RuntimeStatus;
+}
+
 /** The container/isolation settings. All additive with defaults; old settings.json stays valid. */
 export interface IsolationSettings {
   prBackend: PrBackend;
   hostReview: HostReview;
+  containerRuntime: ContainerRuntimeSetting;
 }
 
 /** One remote worker machine (a dumb per-lane executor reached over ssh). */
@@ -299,8 +327,10 @@ export interface ModelsRefreshResult { refreshedAt: string; providers: ProviderR
 export interface SettingsView extends ModelSettings, Partial<IsolationSettings> {
   modelsRefreshedAt: string | null;
   effective: ModelSettings;
-  /** Whether Podman is installed and usable (see GET /podman/status). */
+  /** Whether the resolved container runtime is usable (see GET /container-runtime/status). */
   podmanAvailable?: boolean;
+  /** Both container runtimes' availability; filled by the updated settings API. */
+  runtimes?: ContainerRuntimeStatus;
   /** True when at least one model of a configured provider exists. */
   ready: boolean;
   customEndpoints: CustomEndpoint[];

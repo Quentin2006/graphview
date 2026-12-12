@@ -35,7 +35,7 @@ import { createGlobalLibraryApi, mountProjectLibrary } from "./library-api.ts";
 import { buildExportBundle } from "./export.ts";
 import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
-import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
+import { containerRuntimeStatus } from "./settings-api.ts";
 import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
@@ -1635,18 +1635,13 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     };
   })();
 
-  // Podman status is global: the cached detection is refreshed on demand.
-  app.get("/api/podman/status", async (c) => {
-    const detection = await detectPodman(undefined, c.req.query("refresh") === "1");
-    return c.json({
-      available: detection.available,
-      ...(detection.version ? { version: detection.version } : {}),
-      ...(detection.available ? {} : {
-        commands: PODMAN_SETUP.commands, rootlessHint: PODMAN_SETUP.rootlessHint,
-        ...(detection.error ? { error: detection.error } : {}),
-      }),
-    });
-  });
+  // Container runtime status is global: the cached detection is refreshed on demand.
+  const runtimeSetting = () => settings?.settings.isolation().containerRuntime ?? "auto";
+  app.get("/api/container-runtime/status", async (c) =>
+    c.json(await containerRuntimeStatus(runtimeSetting(), c.req.query("refresh") === "1")));
+  // Deprecated one-release alias: the Podman slice, for existing clients and tests.
+  app.get("/api/podman/status", async (c) =>
+    c.json((await containerRuntimeStatus(runtimeSetting(), c.req.query("refresh") === "1")).podman));
 
   if (settings) setIsolationSettingsProvider(() => settings.settings.isolation());
 

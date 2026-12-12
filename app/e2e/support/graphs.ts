@@ -1,7 +1,6 @@
 // Deterministic validated e2e graph templates. Raw legacy/invalid examples deliberately stay
 // outside VALID_SCENARIOS so callers cannot accidentally run them.
 import type { Graph, GraphNode, GraphEdge, ConditionRoute } from "../../src/shared/types.ts";
-import { validateGraph } from "../../src/shared/validate.ts";
 
 const agent = (id: string, plan: string, files: string[], extra: Partial<GraphNode> = {}): GraphNode => ({
   id, title: id, prompt: `DIRECTIVE: ${plan.replaceAll("\n", "\\n")}`, input: { files: [] }, output: { files, summary: true }, ...extra,
@@ -45,7 +44,7 @@ export const qaRetry = graph("qa-retry", "Retry a benign output check", [
 export const qaLoop = graph("qa-loop", "Repeat a build until the condition passes", [
   write("plan", "plan.md", "# Plan\nA small benign plan.\n"),
   write("build", "build.md", "# Build\nA deterministic build note.\n", ["plan.md"]),
-  condition("gate", [{ name: "pass", description: "build is acceptable" }, { name: "again", description: "repeat the build" }], "pass"),
+  { ...condition("gate", [{ name: "pass", description: "build is acceptable" }, { name: "again", description: "repeat the build" }], "pass"), prompt: "DIRECTIVE: ROUTE again|Repeat the build once; ROUTE pass|Build is acceptable" },
   write("finish", "finish.md", "# Finish\nCompleted.\n", ["build.md"]), milestone("review"),
 ], [edge("plan", "build", "plan.md"), edge("build", "gate", "build.md"), route("gate", "finish", "pass", "pass"), route("gate", "build", "again", "again"), edge("finish", "review", "finish.md")]);
 
@@ -104,12 +103,6 @@ export const qaInvalid: Record<string, unknown> = {
   ], edges: [{ from: "dup", to: "missing", label: "dangling" }, { from: "dup", to: "milestone", label: "wrong route", route: "not-a-condition" }],
 };
 
-export function validateScenarios(): Record<string, { ok: boolean; errors: string[] }> {
-  return Object.fromEntries(Object.entries(VALID_SCENARIOS).map(([name, g]) => {
-    const result = validateGraph(g);
-    return [name, result.ok ? { ok: true, errors: [] } : { ok: false, errors: result.errors }];
-  }));
-}
 export const VALID_SCENARIOS: Record<string, Graph> = {
   "qa-handoff": qaHandoff, "qa-stable-run": qaStableRun, "qa-question": qaQuestion, "qa-retry": qaRetry,
   "qa-loop": qaLoop, "qa-skip-convergence": qaSkipConvergence, "qa-merge-all": qaMergeAll, "qa-pick": qaPick,

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decideAutopilot, destructiveReason, normalizeAutopilot, undoLocalMerge } from "./autopilot.ts";
-import { systemGitRunner } from "./gitflow.ts";
+import { systemGitRunner, type GitRunner } from "./gitflow.ts";
 import { defaultRunSettings, type RunSettings } from "../../shared/settings.ts";
 
 const policy = (over: Partial<RunSettings> = {}): RunSettings => ({
@@ -84,6 +84,65 @@ describe("decideAutopilot", () => {
     }
     expect(destructiveReason("rm -rf scratch && git push origin feature")).toBeNull();
   });
+
+  it("refuses recursive rm targets that resolve outside the project root through a symlink", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gv-autopilot-root-"));
+    const outside = await mkdtemp(join(tmpdir(), "gv-autopilot-outside-"));
+    try {
+      await mkdir(join(outside, "sub"));
+      await symlink(outside, join(root, "build"));
+      await symlink(outside, join(root, "node_modules"));
+      await mkdir(join(root, "dist"));
+      const deny = (text: string) =>
+        expect(decideAutopilot(policy({ autopilotAllowlist: [text] }), 0, { kind: "held-command", text }, root).allow, text).toBe(false);
+      // Trailing slash: GNU rm follows the top-level symlink instead of unlinking it.
+      deny("rm -rf build/");
+      expect(destructiveReason("rm -rf build/", root)).not.toBeNull();
+      // Nested path and non-existent tail under a symlinked parent.
+      deny("rm -rf node_modules/.cache");
+      deny("rm -rf build/newdir");
+      // `..` applies to the symlink target's parent, not the project's.
+      deny("rm -rf build/../x");
+      // No root known: a slashed target cannot be shown to stay inside.
+      expect(decideAutopilot(policy({ autopilotAllowlist: ["rm -rf build/"] }), 0, { kind: "held-command", text: "rm -rf build/" }).allow).toBe(false);
+      // Controls: a real directory inside the root still approves, slash or not.
+      for (const text of ["rm -rf dist/", "rm -rf dist"])
+        expect(decideAutopilot(policy({ autopilotAllowlist: [text] }), 0, { kind: "held-command", text }, root).allow, text).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the matched argv equal to the executed argv on backslash-in-quotes and non-IFS whitespace", () => {
+    const allow = (autopilotAllowlist: string[]) => policy({ autopilotAllowlist });
+    // Bash keeps \ before t inside double quotes, so this runs `git sta\tus`, not `git status`.
+    expect(decideAutopilot(allow(["git status"]), 0, { kind: "held-command", text: 'git "sta\\tus"' }).allow).toBe(false);
+    // The same spelling on both sides matches: executed argv == matched argv.
+    expect(decideAutopilot(allow(['git "sta\\tus"']), 0, { kind: "held-command", text: 'git "sta\\tus"' }).allow).toBe(true);
+    // JS \s splits on CR/VT/FF/NBSP where bash's IFS does not: refuse those characters.
+    for (const ws of ["\r", "\v", "\f", "\u00a0"])
+      expect(decideAutopilot(allow(["git status"]), 0, { kind: "held-command", text: `git status${ws}` }).allow, JSON.stringify(ws)).toBe(false);
+    expect(decideAutopilot(policy(), 0, { kind: "held-command", text: "rm -rf scratch\r" }).allow).toBe(false);
+  });
+
+  it("refuses force/mirror/delete pushes spelled past the raw-text patterns", () => {
+    for (const text of [
+      "git push '--for'ce origin release",
+      "git push origin +release",
+      "git push --mirror origin release",
+      "git push origin --mirror",
+      "git push --delete origin feature",
+      "git -c a=b push -f origin release",
+      "git -C /tmp/x push --force origin release",
+      "sh -c 'git push -f origin release'",
+    ]) {
+      expect(destructiveReason(text), text).not.toBeNull();
+      expect(decideAutopilot(policy({ autopilotAllowlist: [text] }), 0, { kind: "held-command", text }).allow, text).toBe(false);
+    }
+    expect(destructiveReason("git push origin feature")).toBeNull();
+    expect(destructiveReason("git status")).toBeNull();
+  });
 });
 
 describe("normalizeAutopilot", () => {
@@ -141,5 +200,42 @@ describe("undoLocalMerge", () => {
       const again = await undoLocalMerge({ repo, base: "main", baseSha, mergeSha, runner: systemGitRunner });
       expect(again.ok).toBe(false);
     } finally { await rm(repo, { recursive: true, force: true }); }
+  });
+
+  it("rolls the ref move back and refuses when a worktree grabs the base during undo", async () => {
+    const repo = await mkdtemp(join(tmpdir(), "gv-autopilot-race-"));
+    const wt = `${repo}-wt`;
+    try {
+      await git(repo, "init", "-b", "main", ".");
+      await writeFile(join(repo, "a.txt"), "a\n");
+      await git(repo, "add", "-A"); await git(repo, "commit", "-m", "base");
+      const baseSha = await git(repo, "rev-parse", "HEAD");
+      await git(repo, "checkout", "-b", "feature");
+      await writeFile(join(repo, "b.txt"), "b\n");
+      await git(repo, "add", "-A"); await git(repo, "commit", "-m", "feature");
+      await git(repo, "checkout", "main");
+      await git(repo, "merge", "--no-ff", "feature", "-m", "merge");
+      const mergeSha = await git(repo, "rev-parse", "HEAD");
+      await git(repo, "checkout", "-b", "elsewhere");
+
+      // Simulate the race: a worktree checks out main right after the ref move lands.
+      let raced = false;
+      const racingRunner: GitRunner = async (args, cwd, e, opts) => {
+        const r = await systemGitRunner(args, cwd, e, opts);
+        if (!raced && r.ok && args[0] === "update-ref" && args[2] === baseSha) {
+          raced = true;
+          await git(repo, "worktree", "add", wt, "main");
+        }
+        return r;
+      };
+      expect(await undoLocalMerge({ repo, base: "main", baseSha, mergeSha, runner: racingRunner })).toMatchObject({ ok: false });
+      expect(raced).toBe(true);
+      // Rolled back: main is still at the merge commit, not silently moved under the worktree.
+      expect(await git(repo, "rev-parse", "main")).toBe(mergeSha);
+    } finally {
+      await git(repo, "worktree", "remove", "--force", wt).catch(() => {});
+      await rm(repo, { recursive: true, force: true });
+      await rm(wt, { recursive: true, force: true });
+    }
   });
 });

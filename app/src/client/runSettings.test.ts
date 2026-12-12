@@ -65,6 +65,9 @@ describe("run settings form", () => {
     expect(runSettingProblem("autopilotAllowlist", Array.from({ length: 21 }, (_, i) => `p${i}`))).not.toBeNull();
     expect(runSettingProblem("autopilotAllowlist", ["x".repeat(201)])).not.toBeNull();
     expect(runSettingProblem("autopilotEnabled", "yes")).not.toBeNull();
+    // Help must describe the exact-argv match, not the old substring behaviour.
+    expect(runFieldInfo("autopilotAllowlist").help).toContain("whole argv exactly matches");
+    expect(runFieldInfo("autopilotAllowlist").help).not.toContain("substring");
     expect(defaultRunSettings()).toMatchObject({ autopilotEnabled: false, autopilotMilestone: false, autopilotAllowlist: [], autopilotMaxPerRun: 10 });
   });
   it("keeps a newer save when an overlapping save's older full response resolves last", () => {

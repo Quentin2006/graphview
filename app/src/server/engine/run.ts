@@ -3450,7 +3450,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (state?.kind === "value" && !state.value.allow) return text("The user denied this command. Do not retry it as-is.", true);
         if (state === undefined) {
           let reviewerAllowed = false;
-          if (where && await tryAutopilot(where.graph, where.node, "held-command", command)) {
+          if (where && await tryAutopilot(where.graph, where.node, "held-command", command, { cwd: rec?.workspaceDir ?? projectDir })) {
             await signalGateAllow(api, key, context);
             reviewerAllowed = true;
           } else if (where && isolationSettings().hostReview === "auto") {
@@ -3796,15 +3796,17 @@ export function createRunEngine(opts: RunEngineOptions): {
    * The caller then signals the gate allow (replays re-read the signal, never re-decide).
    */
   async function tryAutopilot(graph: string, node: string, kind: AutopilotKind, text: string,
-    extra?: { base?: string; baseSha?: string; backend?: "local" | "github" }): Promise<string | null> {
-    const first = decideAutopilot(runSettings(), (await readRun(graph))?.autopilotTotal ?? 0, { kind, text });
+    extra?: { base?: string; baseSha?: string; backend?: "local" | "github"; cwd?: string }): Promise<string | null> {
+    // rm targets resolve against the command's cwd; without one, the project root.
+    const root = extra?.cwd ?? projectDir;
+    const first = decideAutopilot(runSettings(), (await readRun(graph))?.autopilotTotal ?? 0, { kind, text }, root);
     if (!first.allow) return null;
     let rule: string | null = null;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, graph);
       d.autopilot ??= [];
       d.autopilotTotal = Math.max(d.autopilotTotal ?? 0, d.autopilot.length);
-      const again = decideAutopilot(runSettings(), d.autopilotTotal, { kind, text });
+      const again = decideAutopilot(runSettings(), d.autopilotTotal, { kind, text }, root);
       if (!again.allow) return;
       d.autopilotTotal += 1;
       d.autopilot = [...d.autopilot, {

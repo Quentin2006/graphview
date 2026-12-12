@@ -210,7 +210,7 @@ export const DEFAULT_PUBLISHED_PORTS: readonly number[] = [3000, 3001, 4000, 417
 /** Bounds of the list settings. */
 export const RESUME_DELAYS_BOUNDS = { minCount: 1, maxCount: 20, min: 0, max: 3_600_000 } as const;
 export const PUBLISHED_PORTS_BOUNDS = { maxCount: 50, min: 1024, max: 65535 } as const;
-/** Bounds of the auto-pilot command allowlist: short substrings, at most 20 distinct entries. */
+/** Bounds of the auto-pilot command allowlist: short whole commands, at most 20 distinct entries. */
 export const AUTOPILOT_ALLOWLIST_BOUNDS = { maxCount: 20, maxLength: 200 } as const;
 
 /** The global run settings. One object, one accessor (runSettings() on the server). */
@@ -233,7 +233,7 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   autopilotEnabled: boolean;
   /** Auto-approve a milestone merge once its checks passed and the reviewer approved. */
   autopilotMilestone: boolean;
-  /** Substrings: a held command containing one is auto-approved (destructive commands never are). */
+  /** Whole commands: a held command is auto-approved only on an exact argv match (destructive commands never are). */
   autopilotAllowlist: string[];
 };
 

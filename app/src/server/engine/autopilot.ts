@@ -1,7 +1,9 @@
 // Auto-pilot approval policies: deterministic rules that answer held gates without the user.
 // Off by default; every allowance is bounded per run, logged by the caller, and destructive
-// commands are refused no matter what the allowlist says. Pure decisions only — run.ts records
-// the log entry (atomically, re-checking the cap) and signals the gate.
+// commands are refused no matter what the allowlist says. run.ts records the log entry
+// (atomically, re-checking the cap) and signals the gate.
+import { realpathSync } from "node:fs";
+import { sep } from "node:path";
 import type { AutopilotKind, AutopilotRec } from "../../shared/runstate.ts";
 import type { RunSettings } from "../../shared/settings.ts";
 import type { GitRunner } from "./gitflow.ts";
@@ -39,7 +41,14 @@ function simpleCommands(text: string): string[][] | null {
     if (c === '"') {
       hasWord = true;
       for (i++; i < text.length && text[i] !== '"'; i++) {
-        if (text[i] === "\\" && i + 1 < text.length) { word += text[++i]; continue; }
+        if (text[i] === "\\" && i + 1 < text.length) {
+          const next = text[i + 1]!;
+          if (next === "\n") return null;
+          // Bash drops \ only before $, `, " or \; before anything else the backslash is literal.
+          if ('$`"\\'.includes(next)) { word += next; i++; }
+          else word += "\\";
+          continue;
+        }
         if (text[i] === "$" || text[i] === "`") return null; // expansion / substitution
         word += text[i];
       }
@@ -48,11 +57,11 @@ function simpleCommands(text: string): string[][] | null {
     }
     if (c === "\\") return null; // escapes make the argv ambiguous
     if (c === "$" || c === "`" || c === "~" || c === "*" || c === "?" || c === "[" || c === "]") return null; // expansion / glob
-    if (/\s/.test(c)) {
-      if (c === "\n") return null; // a second line is chaining
+    if (c === " " || c === "\t") { // bash IFS whitespace is only space/tab/newline
       pushWord();
       continue;
     }
+    if (/\s/.test(c)) return null; // newline (chaining) and CR/VT/FF/NBSP (bash would not split): refuse
     if (";&|()<>{}".includes(c)) return null; // chaining, redirection or grouping
     if (c === "#" && !hasWord) return null; // comment: refuse rather than guess what runs
     hasWord = true;
@@ -95,8 +104,34 @@ function simpleArgv(text: string, depth = 0): string[][] | null {
   return out;
 }
 
-/** Why a recursive-force rm is destructive (root, home, parent, cwd, glob or .git), or null. */
-function rmWordsReason(words: string[]): string | null {
+/**
+ * Physical path of `p`: symlinks in existing components are resolved (realpath), any
+ * non-existent tail is kept under the resolved parent. Components are walked in order, so
+ * `..` applies to the physical parent (`link/../x` where link points out stays out).
+ */
+function realPathOf(p: string): string {
+  if (!p.startsWith(sep)) p = `${process.cwd()}/${p}`;
+  let cur: string = sep;
+  for (const part of p.split(sep)) {
+    if (!part || part === ".") continue; // empty parts cover trailing/double slashes
+    if (part === "..") { cur = `${cur}/..`; continue; }
+    const next = cur === sep ? `${sep}${part}` : `${cur}/${part}`;
+    try { cur = realpathSync(next); } catch { cur = next; }
+  }
+  // Resolve any trailing .. left physical by the walk above.
+  try { return realpathSync(cur); } catch { return cur; }
+}
+
+/** True when an rm target (relative to `root`) physically lands outside `root`. */
+function resolvesOutsideRoot(target: string, root: string): boolean {
+  const abs = target.startsWith(sep) ? target : `${root.replace(/\/+$/, "")}/${target}`;
+  const resolved = realPathOf(abs.replace(/\/+$/, "") || sep);
+  const rootReal = realPathOf(root);
+  return resolved !== rootReal && !resolved.startsWith(rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`);
+}
+
+/** Why a recursive-force rm is destructive (root, home, parent, cwd, glob, .git, or a target resolving outside `root`), or null. */
+function rmWordsReason(words: string[], root?: string): string | null {
   const at = words.findIndex((w) => /^(?:.*\/)?rm$/.test(w));
   if (at < 0) return null;
   let recursive = false;
@@ -117,29 +152,72 @@ function rmWordsReason(words: string[]): string | null {
   const dangerous = (t: string) =>
     t === "." || t === ".." || t === "/" || t === "~"
     || t.startsWith("./") || t.startsWith("../") || t.startsWith("/") || t.startsWith("~")
-    || /^\$(?:\{?HOME)/.test(t) || t.includes(".git") || /[*?[]/.test(t);
-  return targets.some(dangerous) ? "recursive delete of a root/home/parent path" : null;
+    || /^\$(?:\{?HOME)/.test(t) || t.includes(".git") || /[*?[]/.test(t)
+    // Without the project root a slashed target cannot be shown to stay inside (a symlinked
+    // component would be followed by rm, e.g. `rm -rf build/` where build -> outside).
+    || (root === undefined && t.includes("/"));
+  if (targets.some(dangerous)) return "recursive delete of a root/home/parent path";
+  if (root !== undefined && targets.some((t) => resolvesOutsideRoot(t, root)))
+    return "recursive delete of a path resolving outside the project root";
+  return null;
 }
 
 /** rm check over the raw line, so $HOME/${…} targets are still seen when argv parsing refuses it. */
-function rmReason(text: string): string | null {
+function rmReason(text: string, root?: string): string | null {
   for (const segment of text.replace(/[<>]+&?/g, " ").split(/[;&|\n()`]/)) {
     const words = segment.trim().split(/\s+/).filter(Boolean)
       .map((w) => w.replace(/^\\/, "").replace(/^["']+/, "").replace(/["']+$/, ""));
-    const reason = rmWordsReason(words);
+    const reason = rmWordsReason(words, root);
     if (reason) return reason;
   }
   return null;
 }
 
-/** Why `text` must never be auto-approved, or null. */
-export function destructiveReason(text: string): string | null {
+/**
+ * Destructive check on parsed argv (so quoting like '--for'ce, `git -c … push -f`, a forced
+ * `+refspec` or `--mirror` cannot spell past the raw-text patterns above). The raw patterns
+ * stay as a backstop for lines argv parsing refuses.
+ */
+function argvDestructiveReason(argv: string[]): string | null {
+  const name = (argv[0] ?? "").split("/").pop()!;
+  if (name === "mkfs" || name.startsWith("mkfs.")) return "filesystem creation";
+  if (name !== "git") return null;
+  // Find the push subcommand, skipping git global options (-c/-C/--git-dir/… take a value).
+  let pushAt = -1;
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "push") { pushAt = i; break; }
+    if (["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(a)) { i++; continue; }
+    if (a.startsWith("-")) continue;
+    break; // first non-option word is some other subcommand
+  }
+  if (pushAt < 0) return null;
+  let options = true;
+  for (const a of argv.slice(pushAt + 1)) {
+    if (a === "--") { options = false; continue; }
+    if (options) {
+      // Long options may be abbreviated (--for, --mirr…); match both spellings.
+      if (a.startsWith("--force") || "--force".startsWith(a)) return "force-push";
+      if (a.startsWith("--mirror") || "--mirror".startsWith(a)) return "mirror push";
+      if (a.startsWith("--delete") || "--delete".startsWith(a) || /^-[A-Za-z]*d[A-Za-z]*$/.test(a)) return "push deleting a remote branch";
+      if (/^-[A-Za-z]*f[A-Za-z]*$/.test(a)) return "force-push";
+    }
+    if (a.startsWith("+")) return "force-push"; // forced refspec, e.g. +release or +HEAD:main
+    const dest = a.startsWith("+") ? a.slice(1) : a;
+    if (dest === "main" || dest === "master" || dest.endsWith(":main") || dest.endsWith(":master"))
+      return "push to main branch";
+  }
+  return null;
+}
+
+/** Why `text` must never be auto-approved, or null. `root` is the command's project root/cwd. */
+export function destructiveReason(text: string, root?: string): string | null {
   for (const [re, label] of DESTRUCTIVE) if (re.test(text)) return label;
-  const raw = rmReason(text);
+  const raw = rmReason(text, root);
   if (raw) return raw;
   const commands = simpleArgv(text);
   if (commands) for (const argv of commands) {
-    const reason = rmWordsReason(argv);
+    const reason = argvDestructiveReason(argv) ?? rmWordsReason(argv, root);
     if (reason) return reason;
   }
   return null;
@@ -163,6 +241,7 @@ export function decideAutopilot(
   policy: Pick<RunSettings, "autopilotEnabled" | "autopilotMilestone" | "autopilotAllowlist" | "autopilotMaxPerRun">,
   used: number,
   gate: AutopilotGate,
+  root?: string,
 ): AutopilotDecision {
   if (!policy.autopilotEnabled) return { allow: false, reason: "auto-pilot is off" };
   if (used >= policy.autopilotMaxPerRun) return { allow: false, reason: `auto-pilot cap reached (${policy.autopilotMaxPerRun} per run)` };
@@ -171,7 +250,7 @@ export function decideAutopilot(
       ? { allow: true, rule: "milestone-merge" }
       : { allow: false, reason: "auto-pilot milestone merges are off" };
   }
-  const destructive = destructiveReason(gate.text);
+  const destructive = destructiveReason(gate.text, root);
   if (destructive) return { allow: false, reason: `destructive command (${destructive}) is never auto-approved` };
   const commands = simpleArgv(gate.text);
   if (!commands) return { allow: false, reason: "not one plain command: chaining, substitution, redirection or expansion is never auto-approved" };
@@ -214,6 +293,12 @@ export function normalizeAutopilot(raw: unknown): AutopilotRec[] {
  * Undo a local milestone merge: put the base ref back at its pre-merge tip. Refuses when the
  * base moved since (tip no longer the merge commit — undoing would drop someone else's work)
  * or when any worktree has the base checked out (moving its ref would leave that worktree dirty).
+ *
+ * shortcut: the worktree check and the ref move cannot be one atomic step in git (a checkout
+ * takes no ref lock), so the move is re-checked afterwards and rolled back with a
+ * compare-and-swap when a worktree grabbed the base in between. Residual: a worktree that
+ * checks out while the ref transiently sits at the pre-merge tip may still be left dirty by
+ * that rollback — a window of two git calls. Revisit if git ever makes this atomic.
  */
 export async function undoLocalMerge(args: {
   repo: string; base: string; baseSha: string; mergeSha: string; runner: GitRunner;
@@ -225,11 +310,26 @@ export async function undoLocalMerge(args: {
   const tip = await runner(["rev-parse", "--verify", ref], repo);
   if (!tip.ok || tip.stdout.trim() !== mergeSha)
     return { ok: false, error: `base ${base} moved since the auto-merge; undo refused` };
-  const listed = await runner(["worktree", "list", "--porcelain", "-z"], repo);
-  if (!listed.ok) return { ok: false, error: `git worktree list failed: ${listed.stderr.trim() || listed.stdout.trim()}` };
-  if (listed.stdout.split("\0\0").some((entry) => entry.split("\0").includes(`branch ${ref}`)))
-    return { ok: false, error: `base ${base} is checked out in a worktree; undo refused` };
+  // True = base checked out somewhere, string = the listing itself failed.
+  const checkedOut = async (): Promise<boolean | string> => {
+    const listed = await runner(["worktree", "list", "--porcelain", "-z"], repo);
+    if (!listed.ok) return `git worktree list failed: ${listed.stderr.trim() || listed.stdout.trim()}`;
+    return listed.stdout.split("\0\0").some((entry) => entry.split("\0").includes(`branch ${ref}`));
+  };
+  const pre = await checkedOut();
+  if (typeof pre === "string") return { ok: false, error: pre };
+  if (pre) return { ok: false, error: `base ${base} is checked out in a worktree; undo refused` };
   const moved = await runner(["update-ref", ref, baseSha, mergeSha], repo);
   if (!moved.ok) return { ok: false, error: `git update-ref failed: ${moved.stderr.trim() || moved.stdout.trim()}` };
+  // A worktree may have checked the base out between the check above and the move; undo the
+  // move (compare-and-swap back) rather than leave that worktree dirty under a moved ref.
+  const post = await checkedOut();
+  if (post === true || typeof post === "string") {
+    const rolled = await runner(["update-ref", ref, mergeSha, baseSha], repo);
+    const why = post === true
+      ? `base ${base} was checked out in a worktree during undo; ref move rolled back`
+      : `${post}; ref move rolled back unverified`;
+    return { ok: false, error: rolled.ok ? why : `${why}, but the rollback failed: ${rolled.stderr.trim() || rolled.stdout.trim()}` };
+  }
   return { ok: true };
 }

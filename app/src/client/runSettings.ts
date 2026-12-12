@@ -60,7 +60,7 @@ export function runFieldInfo(key: Key): { label: string; help: string } {
   if (key === "publishedPorts") return { label: "Preview ports published from containers", help: "Comma-separated, distinct ports. Leave empty to publish none." };
   if (key === "autopilotEnabled") return { label: "Auto-pilot: answer approvals automatically", help: "Off by default. When on, gates matching the rules below are approved without waiting for you; every decision is logged in the run." };
   if (key === "autopilotMilestone") return { label: "Auto-pilot: approve milestone merges", help: "Approve a milestone merge once its check passed and the reviewer approved. Local merges can be undone from the run panel while the base tip is unchanged." };
-  if (key === "autopilotAllowlist") return { label: "Auto-pilot: command allowlist", help: "Comma-separated substrings. A held command containing one is auto-approved. Force-pushes, pushes to main and recursive deletes of / are never auto-approved." };
+  if (key === "autopilotAllowlist") return { label: "Auto-pilot: command allowlist", help: "Comma-separated whole commands. A held command is auto-approved only when its whole argv exactly matches an entry (quotes and whitespace normalised; sh -c, bash -lc and eval bodies are unwrapped). Force-pushes, pushes to main and recursive deletes of / are never auto-approved." };
   if (key === "serviceSidecars") return { label: "Service sidecars", help: "Run Postgres/Redis sidecars for graphs that declare services." };
   const spec: NumberSpec = RUN_NUMBER_SPECS[key];
   const range = `${spec.min.toLocaleString()}–${spec.max.toLocaleString()}${spec.unit ? ` ${spec.unit}` : ""}.`;

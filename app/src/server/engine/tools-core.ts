@@ -145,7 +145,7 @@ export interface NodeToolHost {
   signalGateAllow(api: any, key: string, context: any): Promise<void>;
   /** Auto-pilot: record an approval for this gate if policy allows; returns the rule fired, else null (park for the user). */
   tryAutopilot(graph: string, node: string, kind: AutopilotKind, text: string,
-    extra?: { base?: string; baseSha?: string; backend?: "local" | "github" }): Promise<string | null>;
+    extra?: { base?: string; baseSha?: string; backend?: "local" | "github"; cwd?: string }): Promise<string | null>;
   transcriptTail(conversationId: number): Promise<string[]>;
 }
 
@@ -314,7 +314,7 @@ export class NodeToolService {
         if (state?.kind === "value" && !state.value.allow) return holdCheck(`The user denied the check command: ${node.output.check}`);
         if (state === undefined) {
           let reviewerAllowed = false;
-          if (await this.host.tryAutopilot(name, where.node, "held-command", node.output.check!)) {
+          if (await this.host.tryAutopilot(name, where.node, "held-command", node.output.check!, { cwd: rec.workspaceDir ?? projectDir })) {
             await signalGateAllow(api, key, context);
             reviewerAllowed = true;
           } else if (isolationSettings().hostReview === "auto") {

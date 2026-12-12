@@ -6,7 +6,8 @@ import { join } from "node:path";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import { defaultRunSettings, type RunSettings } from "../../shared/settings.ts";
 import type { PreflightItem, PreflightResult } from "../../shared/preflight.ts";
-import { effectiveIsolation, flattenGraph, nodeKind } from "../../shared/validate.ts";
+import { effectiveIsolation, flattenGraph, mountProblem, nodeKind } from "../../shared/validate.ts";
+import { analyzeLanes } from "../../shared/lanes.ts";
 import { systemGitRunner, type GitRunner } from "./gitflow.ts";
 import { PODMAN_SETUP, resolveCanonicalMounts, resolveRuntime } from "./podman.ts";
 import { parseModel } from "./settings.ts";
@@ -69,8 +70,13 @@ async function gitChecks(deps: PreflightDeps, items: PreflightItem[]): Promise<v
   const runGit = (args: string[]) => git(args, dir, undefined, { timeoutMs: gitTimeoutMs });
   const inside = await runGit(["rev-parse", "--is-inside-work-tree"]);
   if (!inside.ok || inside.stdout.trim() !== "true") {
-    // Host-isolation projects run without git today; the git checks simply do not apply.
-    items.push(item("git", "Git repository", "pass", "not a git repository — git checks skipped"));
+    // A production start goes through setupGraph -> ensureGraphBranch, which refuses a non-repo.
+    items.push(item("git", "Git repository", "fail", "not a git repository — a run branches from HEAD, so it cannot start", `Run 'git init' in ${dir} and make a first commit, then run again`));
+    return;
+  }
+  const head = await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  if (!head.ok) {
+    items.push(item("git", "Git repository", "fail", "the project has no commits yet — a run branches from HEAD, so it cannot start", "Make a first commit, then run again"));
     return;
   }
   // .graph is Graphview's own state (the engine reads the host copy), excluded like advanceBranch does.
@@ -148,25 +154,50 @@ async function containerCheck(deps: PreflightDeps, items: PreflightItem[]): Prom
 }
 
 function mountCheck(deps: PreflightDeps, items: PreflightItem[]): void {
-  const mounts = flattenGraph(deps.graph).graph.nodes.flatMap((n) => n.mounts ?? []);
-  if (!mounts.length) {
+  const flat = flattenGraph(deps.graph).graph;
+  if (!flat.nodes.some((n) => n.mounts?.length)) {
     items.push(item("mounts", "Mounts", "pass", "no extra mounts"));
     return;
   }
-  const canon = resolveCanonicalMounts(mounts);
-  if (!canon.ok) {
-    items.push(item("mounts", "Mounts", "fail", canon.error, "Fix or remove the offending mount on the node"));
-    return;
+  // The engine's first-line validation (laneMounts -> unsafeGraphMount), before canonicalising.
+  for (const n of flat.nodes) {
+    for (const m of n.mounts ?? []) {
+      const problem = mountProblem(m.path);
+      if (problem) {
+        items.push(item("mounts", "Mounts", "fail", `refusing mount "${m.path}": ${problem}`, "Fix or remove the offending mount on the node"));
+        return;
+      }
+    }
+  }
+  // The engine authorises mounts per lane, so a path may be ro in one lane and rw in another.
+  const { laneOf } = analyzeLanes(flat);
+  const byLane = new Map<string, NonNullable<GraphNode["mounts"]>>();
+  for (const n of flat.nodes) {
+    const lane = laneOf[n.id] ?? n.id;
+    byLane.set(lane, [...(byLane.get(lane) ?? []), ...(n.mounts ?? [])]);
   }
   const access = deps.access ?? ((p: string, writable: boolean) => {
     try { accessSync(p, writable ? constants.W_OK : constants.R_OK); return true; } catch { return false; }
   });
-  const problems = canon.mounts
-    .filter((m) => !access(m.path, m.mode === "rw"))
-    .map((m) => `"${m.path}" is not ${m.mode === "rw" ? "writable" : "readable"}`);
+  const checked = new Map<string, { path: string; mode: string }>();
+  const problems: string[] = [];
+  for (const laneMounts of byLane.values()) {
+    if (!laneMounts.length) continue;
+    const canon = resolveCanonicalMounts(laneMounts);
+    if (!canon.ok) {
+      items.push(item("mounts", "Mounts", "fail", canon.error, "Fix or remove the offending mount on the node"));
+      return;
+    }
+    for (const m of canon.mounts) {
+      const key = `${m.path}:${m.mode}`;
+      if (checked.has(key)) continue;
+      checked.set(key, m);
+      if (!access(m.path, m.mode === "rw")) problems.push(`"${m.path}" is not ${m.mode === "rw" ? "writable" : "readable"}`);
+    }
+  }
   items.push(problems.length
     ? item("mounts", "Mounts", "fail", problems.slice(0, 3).join("; "), "Create the path or fix its permissions, or remove the mount")
-    : item("mounts", "Mounts", "pass", `${canon.mounts.length} mount(s) exist and are usable`));
+    : item("mounts", "Mounts", "pass", `${checked.size} mount(s) exist and are usable`));
 }
 
 function budgetCheck(deps: PreflightDeps, items: PreflightItem[]): void {
@@ -212,7 +243,13 @@ async function modelChecks(deps: PreflightDeps, items: PreflightItem[]): Promise
     items.push(item("models", "Models", "pass", "model availability not checked (no model registry)"));
     return;
   }
-  const available = await deps.models.getAvailable().catch(() => [] as PreflightModel[]);
+  let available: readonly PreflightModel[];
+  try {
+    available = await deps.models.getAvailable();
+  } catch (e) {
+    items.push(item("models", "Models", "warn", `model availability check failed: ${(e as Error).message}`, "Start anyway if you know why, or fix the cause and retry"));
+    return;
+  }
   for (const [ref, refNodes] of byRef) {
     const id = `model:${ref}`;
     const label = `Model ${ref}`;

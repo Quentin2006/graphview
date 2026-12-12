@@ -70,7 +70,7 @@ async function setup(graph: Graph) {
   const { models, model } = nodeModels();
   initProject({ ...graph, defaultModel: `${model.provider}/${model.modelId}` });
   engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
   return model;
 }
 
@@ -144,7 +144,7 @@ describe("MVP run engine", () => {
     mkdirSync(join(dir, ".graph", "b"), { recursive: true });
     writeFileSync(join(dir, ".graph", "b", "graph.json"), JSON.stringify(delayed("b"), null, 2) + "\n");
     engine = await createEngine({ projectDir: dir, models, scheduler: new GlobalScheduler(), onPropose: async () => ({ ok: true, text: "stub" }) });
-    app = createApp({ projectDir: dir, engine, defaultModel: model });
+    app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 
     expect((await post("/api/graphs/b/run")).status).toBe(200);
     await until("graph b to hold the only global lease", async () => (await view("b"))?.nodes.n.status === "running");
@@ -176,7 +176,7 @@ describe("MVP run engine", () => {
       writeFileSync(join(dir, ".graph", name, "graph.json"), JSON.stringify(graph(name, name === "b" ? 2000 : 0), null, 2) + "\n");
     }
     engine = await createEngine({ projectDir: dir, models, scheduler: new GlobalScheduler(), onPropose: async () => ({ ok: true, text: "stub" }) });
-    app = createApp({ projectDir: dir, engine, defaultModel: model });
+    app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 
     expect((await post("/api/graphs/b/run")).status).toBe(200);
     await until("graph b to hold the only global lease", async () => (await view("b"))?.nodes.n.status === "running");
@@ -203,7 +203,7 @@ describe("MVP run engine", () => {
       const scheduler = new GlobalScheduler();
       initProject({ ...graph3(2), defaultModel: `${model.provider}/${model.modelId}` });
       engine = await createEngine({ projectDir: dir, models, scheduler, onPropose: async () => ({ ok: true, text: "stub" }) });
-      app = createApp({ projectDir: dir, engine, defaultModel: model });
+      app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
       expect((await post("/api/graphs/g/run")).status).toBe(200);
       await waitDone("g");
       // The flag-off path never registers, primes or releases: no lease ever existed.
@@ -218,7 +218,7 @@ describe("MVP run engine", () => {
       const scheduler = new GlobalScheduler();
       initProject({ ...graph3(2), defaultModel: `${model.provider}/${model.modelId}` });
       engine = await createEngine({ projectDir: dir, models, scheduler, onPropose: async () => ({ ok: true, text: "stub" }) });
-      app = createApp({ projectDir: dir, engine, defaultModel: model });
+      app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
       expect((await post("/api/graphs/g/run")).status).toBe(200);
       const done = await waitDone("g");
       expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done", "done"]);

@@ -55,7 +55,7 @@ async function setup(graph: Graph, beforeEngine?: (models: ReturnType<typeof nod
   writeGraph(graph);
   if (beforeEngine) await beforeEngine(models);
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 }
 
 /** Seed a run doc straight into storage while no engine owns it. */

@@ -185,7 +185,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return runPreflight({
         graph, projectDir, resolvedDefaultModel, runSettings: settings?.run(),
         // pi's Model has heterogeneously-typed compat shapes; the preflight reads a narrow slice.
-        ...(models ? { models: { getAvailable: async () => (await models.getAvailable().catch(() => [])) as unknown as PreflightModel[] } } : {}),
+        ...(models ? { models: { getAvailable: async () => (await models.getAvailable()) as unknown as PreflightModel[] } } : {}),
       });
     };
 

@@ -71,7 +71,7 @@ async function setup(graph: Graph, opts: { git?: boolean; initial?: Record<strin
     if (Object.keys(opts.initial ?? {}).length) { gc("add", "-A"); gc("commit", "-qm", "initial"); }
   }
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 }
 const post = (path: string, body?: unknown) => app!.request(path, {
   method: "POST", headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),

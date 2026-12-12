@@ -9,7 +9,7 @@ if (!projectDir) throw new Error("PROJECT_DIR is required");
 
 const { models, model } = nodeModels();
 const engine = await createEngine({ projectDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-const app = createApp({ projectDir, engine, defaultModel: model });
+const app = createApp({ projectDir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, (info) => {
   console.log(`LISTENING ${info.port}`);
 });

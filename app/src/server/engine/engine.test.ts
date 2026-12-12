@@ -36,7 +36,7 @@ beforeEach(async () => {
   const { models, model } = proposalModels("g");
   modelRef = model;
   engine = await createEngine({ projectDir: dir, models, onPropose: createProposeHandler(dir) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 });
 
 afterEach(async () => {
@@ -308,7 +308,7 @@ describe("deleting a graph", () => {
     mkdirSync(join(dir, ".graph/r"), { recursive: true });
     writeFileSync(join(dir, ".graph/r/graph.json"), JSON.stringify(graph, null, 2) + "\n");
     engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-    app = createApp({ projectDir: dir, engine, defaultModel: model });
+    app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 
     expect((await json("/api/graphs/r/run", { method: "POST" })).status).toBe(200);
     const done = await until("run to finish", async () => {

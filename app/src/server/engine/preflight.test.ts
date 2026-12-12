@@ -17,10 +17,11 @@ const ok = (stdout = "") => ({ ok: true, code: 0, stdout, stderr: "" });
 const bad = (stderr = "nope") => ({ ok: false, code: 1, stdout: "", stderr });
 
 /** Scripted git: clean tree, no MERGE_HEAD, no upstream, unless overridden. */
-function fakeGit(over: { dirty?: boolean; merge?: boolean; upstream?: string; counts?: string; inside?: boolean; statusFail?: string; countsFail?: string } = {}): GitRunner {
+function fakeGit(over: { dirty?: boolean; merge?: boolean; upstream?: string; counts?: string; inside?: boolean; head?: boolean; statusFail?: string; countsFail?: string } = {}): GitRunner {
   return async (args) => {
     const key = args.join(" ");
     if (key.startsWith("rev-parse --is-inside-work-tree")) return over.inside === false ? bad() : ok("true\n");
+    if (key.includes("HEAD^{commit}")) return over.head === false ? bad("unknown revision") : ok("abc123\n");
     if (key.startsWith("status")) return over.statusFail !== undefined ? bad(over.statusFail) : ok(over.dirty ? " M file.ts\n?? new.txt\n" : "");
     if (key.startsWith("rev-parse --git-dir")) return ok(".git\n");
     if (key.includes("MERGE_HEAD")) return over.merge ? ok("abc123\n") : bad();
@@ -120,10 +121,19 @@ describe("runPreflight: git checks", () => {
     expect(byId(r, "git-diverged")).toMatchObject({ status: "warn", detail: expect.stringContaining("could not read upstream state") });
   });
 
-  it("skips git checks (pass) outside a repository", async () => {
+  it("fails outside a repository (a production start cannot run without git), with the git init fix", async () => {
     const r = await runPreflight(deps({ git: fakeGit({ inside: false }) }));
-    expect(byId(r, "git")?.status).toBe("pass");
+    expect(byId(r, "git")).toMatchObject({ status: "fail" });
+    expect(byId(r, "git")!.fix).toContain("git init");
     expect(byId(r, "git-dirty")).toBeUndefined();
+    expect(r.ok).toBe(false);
+  });
+
+  it("fails when HEAD does not resolve (a repo with no commits cannot start)", async () => {
+    const r = await runPreflight(deps({ git: fakeGit({ head: false }) }));
+    expect(byId(r, "git")).toMatchObject({ status: "fail", detail: expect.stringContaining("no commits") });
+    expect(byId(r, "git")!.fix).toContain("commit");
+    expect(r.ok).toBe(false);
   });
 });
 
@@ -184,6 +194,27 @@ describe("runPreflight: mounts", () => {
     const r = await runPreflight(deps());
     expect(byId(r, "mounts")).toMatchObject({ status: "pass", detail: expect.stringContaining("no extra mounts") });
   });
+
+  it("passes the same path mounted ro in one lane and rw in another (per-lane authorisation)", async () => {
+    // No edges: a and b are separate lanes, so the engine never unions ro+rw into one set.
+    const g = graph({
+      nodes: [
+        node({ mounts: [{ path: "/home/user/data", mode: "ro", why: "read it" }] }),
+        node({ id: "b", mounts: [{ path: "/home/user/data", mode: "rw", why: "write it" }] }),
+      ],
+    });
+    const r = await runPreflight(deps({ graph: g }));
+    expect(byId(r, "mounts")).toMatchObject({ status: "pass" });
+  });
+
+  it("fails a relative or .. mount the engine would refuse at start, even if it resolves readably", async () => {
+    for (const path of ["data", "/home/user/../etc/data"]) {
+      const g = graph({ nodes: [node({ mounts: [{ path, mode: "ro", why: "needs it" }] })] });
+      const r = await runPreflight(deps({ graph: g }));
+      expect(byId(r, "mounts")?.status).toBe("fail");
+      expect(r.ok).toBe(false);
+    }
+  });
 });
 
 describe("runPreflight: budget", () => {
@@ -241,6 +272,14 @@ describe("runPreflight: models", () => {
 
     const noTools: PreflightModel = { ...goodModel, supportsTools: false };
     expect(byId(await runPreflight(deps({ models: { getAvailable: async () => [noTools] } })), "model:p/m")?.detail).toContain("tool calls");
+  });
+
+  it("warns (does not fabricate 'no models') when the registry probe throws", async () => {
+    const r = await runPreflight(deps({ models: { getAvailable: async () => { throw new Error("provider unreachable"); } } }));
+    expect(byId(r, "models")).toMatchObject({ status: "warn", detail: expect.stringContaining("model availability check failed") });
+    expect(byId(r, "models")?.detail).toContain("provider unreachable");
+    expect(byId(r, "model:p/m")).toBeUndefined();
+    expect(r.ok).toBe(true);
   });
 
   it("passes (does not block) when there is no model registry to check against", async () => {

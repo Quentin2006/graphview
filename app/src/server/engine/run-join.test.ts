@@ -118,7 +118,7 @@ async function setup(graph: Graph) {
   gitCmd("add", "seed.txt");
   gitCmd("commit", "-q", "-m", "initial");
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 }
 const json = async (path: string, init?: RequestInit) => {
   const res = await app!.request(path, init);
@@ -139,7 +139,7 @@ const restart = async () => {
   await engine!.close();
   const { models, model } = joinModels();
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 };
 
 function forkGraph(roots: GraphNode[], join: GraphNode, source = "up"): Graph {

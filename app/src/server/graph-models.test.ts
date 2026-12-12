@@ -468,7 +468,9 @@ describe("running nodes picks the right model", () => {
     };
     mkdirSync(join(dir, ".graph", "g"), { recursive: true });
     writeFileSync(join(dir, ".graph", "g", "graph.json"), JSON.stringify(graph));
-    const app = createApp({ projectDir: dir, engine });
+    // Bypass the real preflight gate: these tests exercise the engine's model resolution, and a
+    // plain temp folder is not a git repo (which preflight now correctly refuses).
+    const app = createApp({ projectDir: dir, engine, preflight: async () => ({ ok: true, items: [] }) });
     expect((await app.request("/api/graphs/g/run", { method: "POST" })).status).toBe(200);
     const live = await until("the run to settle", async () => {
       const v = ((await (await app.request("/api/graphs/g")).json()) as any).live;
@@ -499,7 +501,9 @@ describe("running nodes picks the right model", () => {
     const graph: Graph = { name: "g", goal: "x", version: 1,  edges: [], nodes: [node("a", "SUBMIT", "src/a.ts")] };
     mkdirSync(join(dir, ".graph", "g"), { recursive: true });
     writeFileSync(join(dir, ".graph", "g", "graph.json"), JSON.stringify(graph));
-    const app = createApp({ projectDir: dir, engine });
+    // Bypass the real preflight gate: these tests exercise the engine's model resolution, and a
+    // plain temp folder is not a git repo (which preflight now correctly refuses).
+    const app = createApp({ projectDir: dir, engine, preflight: async () => ({ ok: true, items: [] }) });
     expect((await app.request("/api/graphs/g/run", { method: "POST" })).status).toBe(200);
     const live = await until("the run to need attention", async () => {
       const v = ((await (await app.request("/api/graphs/g")).json()) as any).live;

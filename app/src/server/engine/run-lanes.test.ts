@@ -74,7 +74,7 @@ async function setup(graph: Graph | ((dir: string) => Graph), opts: { symlinkedP
     : dir;
   const { models } = nodeModels();
   engine = await createEngine({ projectDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+  app = createApp({ projectDir, engine, defaultModel: { provider: "faux", modelId: "faux-1" }, preflight: async () => ({ ok: true, items: [] }) });
   return testFakePodman();
 }
 
@@ -654,6 +654,8 @@ describe("lane engine", () => {
         mounts: [{ path: "/etc/shadow", mode: "ro", why: "needs to read the shadow file" }],
       }),
     ] });
+    // This test asserts the real preflight gate, so rebuild the app without the suite's bypass hook.
+    app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
     const started = await post("/api/graphs/g/run");
     expect(started.status).toBe(409);
     // The preflight gate refuses the protected mount before the engine sees it.
@@ -670,7 +672,7 @@ describe("lane engine", () => {
     process.env.GRAPHVIEW_DATA_DIR = dataDir;
     const { models } = nodeModels();
     engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-    app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+    app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" }, preflight: async () => ({ ok: true, items: [] }) });
     const blocked = await post("/api/graphs/g/run");
     expect(blocked.status).toBe(409);
     expect(blocked.body.errors[0]).toMatch(/Podman is not installed/);
@@ -682,7 +684,7 @@ describe("lane engine", () => {
     await engine!.close();
     engine = undefined;
     engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-    app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+    app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" }, preflight: async () => ({ ok: true, items: [] }) });
     expect((await post("/api/graphs/h/run")).status).toBe(200);
     const done = await waitDone("h");
     expect(done.nodes.a.status).toBe("done");
@@ -900,7 +902,7 @@ it("rewind and retry discard a node's stale join merge state", async () => {
   expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
   const reopen = async () => {
     engine = await createEngine({ projectDir: dir, models: nodeModels().models, onPropose: async () => ({ ok: true, text: "stub" }) });
-    app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+    app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" }, preflight: async () => ({ ok: true, items: [] }) });
   };
   const seedJoinState = () => editStoredRun("g", (d) => {
     d.joins.b = { source: "x", merged: [], branchFiles: { x: ["stale.txt"] }, bases: { x: "deadbeef" }, conflicts: [], picked: null, resolverStarted: false };
@@ -1108,7 +1110,7 @@ it("a rewind claim left by a crash is cleared on restart instead of blocking the
   // Restart on the same data dir: startup reconcile must clear the stale claim.
   const { models } = nodeModels();
   engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+  app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" }, preflight: async () => ({ ok: true, items: [] }) });
   // The claim bumped seq/notifyKey; reconcile must restore them. Leaving the claim key would park a
   // failed node forever on a SubmissionSettled signal that no submission ever emits.
   const afterRestart = (await engine!.run.nodeRecordForTests!("g", "b"))!;

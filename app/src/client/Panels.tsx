@@ -25,6 +25,7 @@ import { ContainerView, PrChip } from "./ContainerView.tsx";
 import { HtmlPreview } from "./HtmlPreview.tsx";
 import { containerShortName, effectiveIsolation } from "./container.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
+import { parseUnifiedDiff, type DiffLineInfo } from "./diffComment.ts";
 
 const errText = (e: unknown): string => humanError(e);
 
@@ -1054,11 +1055,20 @@ function MilestoneResult({ live }: { live: LiveNode | null }) {
  * Renders through Timeline's DiffView: unified-diff header lines are space-prefixed so it
  * shows them as context instead of slicing a meaningful first character.
  */
-function LaneDiffCard({ client, graph, node, running }: {
+function LaneDiffCard({ client, graph, node, running, milestone = false, allNodes = [], canComment = true }: {
   client: ProjectApi; graph: string; node: GraphNode; running: boolean;
+  /** On a milestone's diff the comment goes to the file's owning node (asked when unknown). */
+  milestone?: boolean; allNodes?: GraphNode[]; canComment?: boolean;
 }) {
   const [data, setData] = useState<{ diff: string; truncated: boolean; ref: string } | null>(null);
   const [error, setError] = useState("");
+  // D4: the clicked diff line awaiting a comment, plus the box's own state.
+  const [sel, setSel] = useState<DiffLineInfo | null>(null);
+  const [commentText, setCommentText] = useState("");
+  const [commentTarget, setCommentTarget] = useState("");
+  const [commentBusy, setCommentBusy] = useState(false);
+  const [commentMsg, setCommentMsg] = useState("");
+  const [commentErr, setCommentErr] = useState("");
   /** 404 = no lane yet: an empty state, not a red error. */
   const [noLane, setNoLane] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -1101,6 +1111,23 @@ function LaneDiffCard({ client, graph, node, running }: {
     });
     return { path: node.id, added, removed, lines: mapped, ...(data.truncated ? { truncated: true } : {}) };
   }, [data, node.id]);
+  const lineInfos = useMemo(() => (data?.diff ? parseUnifiedDiff(data.diff) : []), [data]);
+  const sendComment = async () => {
+    const t = commentText.trim();
+    if (!sel?.file || !t || commentBusy) return;
+    setCommentBusy(true); setCommentErr(""); setCommentMsg("");
+    try {
+      const r = await client.diffComment(graph, node.id, {
+        file: sel.file, text: t,
+        lineStart: sel.newLine ?? sel.oldLine, lineEnd: sel.newLine ?? sel.oldLine,
+        hunk: sel.hunk, ...(milestone && commentTarget ? { targetNode: commentTarget } : {}),
+      });
+      setCommentMsg(r.delivered === "steered" ? `Comment sent to ${r.node}.` : `Comment sent — ${r.node} was reopened to address it.`);
+      setSel(null); setCommentText("");
+    } catch (e) {
+      setCommentErr(e instanceof ApiError ? e.errors.map(humanError).join(" ") : humanError(e));
+    } finally { setCommentBusy(false); }
+  };
   return (
     <div className="card">
       <div className="chead"><I.Graph /><h4>Lane changes</h4>
@@ -1112,7 +1139,35 @@ function LaneDiffCard({ client, graph, node, running }: {
         {noLane && "No changes yet — the diff appears after this node runs."}
         {error && <Errors errors={[error]} />}
         {!error && !noLane && data && !data.diff.trim() && <>No changes vs <code>{data.ref}</code>.</>}
-        {data && data.diff.trim() && archDiff && <DiffView diff={archDiff} />}
+        {data && data.diff.trim() && archDiff && <DiffView diff={archDiff} {...(canComment ? {
+          onLineComment: (i: number) => {
+            const info = lineInfos[i];
+            if (info?.file) { setSel(info); setCommentErr(""); setCommentMsg(""); }
+          },
+        } : {})} />}
+        {canComment && commentMsg && <div className="tl-note" role="status">{commentMsg}</div>}
+        {canComment && sel?.file && (
+          <div className="diff-comment">
+            <div className="diff-comment-head">
+              Comment on <code>{sel.file}{sel.newLine ?? sel.oldLine ? `:${sel.newLine ?? sel.oldLine}` : ""}</code>
+              {milestone && (
+                <label> to{" "}
+                  <select aria-label="Node to receive the comment" value={commentTarget} onChange={(e) => setCommentTarget(e.target.value)}>
+                    <option value="">auto (owner of this file)</option>
+                    {allNodes.filter((n) => n.id !== node.id).map((n) => <option key={n.id} value={n.id}>{n.title || n.id}</option>)}
+                  </select>
+                </label>)}
+            </div>
+            <textarea rows={3} autoFocus value={commentText} placeholder="Write a comment for this line…"
+              aria-label="Diff comment" onChange={(e) => setCommentText(e.target.value)} />
+            {commentErr && <div className="att-msg att-error" role="alert">{commentErr}</div>}
+            <div className="diff-comment-actions">
+              <button type="button" className="sm" disabled={commentBusy || !commentText.trim()} onClick={() => void sendComment()}>
+                {commentBusy ? "Sending…" : "Send comment"}
+              </button>
+              <button type="button" className="sm" disabled={commentBusy} onClick={() => { setSel(null); setCommentErr(""); }}>Cancel</button>
+            </div>
+          </div>)}
       </div>
     </div>
   );
@@ -1564,7 +1619,8 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
               </div>)}
             {previewFiles.length === 0 || outputSeg === "changes" ? (
               <LaneDiffCard key={`${graph.name}:${node.id}`} client={client} graph={graph.name} node={node}
-                running={status === "running" || live?.status === "running"} />
+                running={status === "running" || live?.status === "running"}
+                milestone={nodeKind(node) === "milestone"} allNodes={graph.nodes} canComment={!readOnly} />
             ) : (
               <div className="card">
                 <div className="chead"><I.Graph /><h4>Preview</h4></div>

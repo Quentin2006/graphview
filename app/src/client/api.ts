@@ -251,6 +251,9 @@ function makeProjectApi(projectId: string) {
     /** Live per-lane diff: capped unified diff of the node's lane vs its parent branch (`ref`). 404 ApiError when the node has no lane yet. */
     nodeDiff: (name: string, node: string, signal?: AbortSignal) =>
       fetch(`${nodePath(name, node)}/diff`, { signal }).then((r) => json<{ diff: string; truncated: boolean; ref: string }>(r)),
+    /** Diff comment (D4): steering to the file's owning node; `delivered: "continued"` when it reopened a finished node. 409 `needsNode` when the owner must be picked. */
+    diffComment: (name: string, node: string, body: { file: string; text: string; lineStart?: number | null; lineEnd?: number | null; hunk?: string; targetNode?: string }) =>
+      post(`${nodePath(name, node)}/diff-comments`, body).then((r) => json<{ ok: true; node: string; delivered: "steered" | "continued" }>(r)),
     /** GET url of the run export bundle (JSON download; Content-Disposition names the file). */
     exportUrl: (name: string) => `${graphPath(name)}/export`,
     runStream: (name: string) => `${graphPath(name)}/run/stream`,

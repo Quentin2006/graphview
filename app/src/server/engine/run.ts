@@ -1205,8 +1205,9 @@ export interface RunApi {
   watchRun(name: string, listener: (run: LiveRunState | null) => void): Promise<() => Promise<void>>;
   answerQuestion(name: string, node: string, taskId: number, text: string): Promise<boolean>;
   decideHeld(name: string, node: string, taskId: number, allow: boolean): Promise<boolean>;
-  /** Re-run a node: by default continue its conversation; `fresh: true` starts a new one. */
-  retryNode(name: string, node: string, opts?: { fresh?: boolean }): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Re-run a node: by default continue its conversation; `fresh: true` starts a new one.
+   *  `note` (diff comments, D4) replaces the default repair note as the continuation text. */
+  retryNode(name: string, node: string, opts?: { fresh?: boolean; note?: string }): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Re-run a node and its transitive downstream over forward edges (upstream untouched), then start the run. Target attempt+1 like retry (only if it had attempts); downstream attempt resets to 0 and conversations are discarded (usage folded). No run record yet: behaves like startRun. Refused while the graph is running; `unknown` for a missing graph/node. Previous lane outputs remain on disk until overwritten. */
   runFromNode(name: string, node: string): Promise<{ ok: true; reset: string[] } | { ok: false; error: string; unknown?: boolean }>;
   /** Rewind a container lane's files to its current-attempt start checkpoint and discard its conversation (fresh-retry style), leaving the node waiting and retry-ready. Refused for a done node (downstream may have built on it), while the graph or a lane-mate is running. */
@@ -5786,7 +5787,7 @@ Do the work now.`;
           return { ok: true };
         }
       }
-      const notes = rec.nextNotes ?? repairNotes(rec.failure ?? "", rec.kind);
+      const notes = opts?.note ?? rec.nextNotes ?? repairNotes(rec.failure ?? "", rec.kind);
       const graphNode = graph && nodeOf(graph, node);
       const model = graphNode && graph ? await resolveModelFor(graphNode, graph) : null;
       let conv = rec.conversationId;

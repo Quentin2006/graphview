@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { decideAutopilot, destructiveReason, normalizeAutopilot, undoLocalMerge } from "./autopilot.ts";
 import { systemGitRunner, type GitRunner } from "./gitflow.ts";
 import { defaultRunSettings, type RunSettings } from "../../shared/settings.ts";
@@ -77,6 +77,7 @@ describe("decideAutopilot", () => {
       "rm -rf $HOME/elsewhere",
       "rm -rf .",
       "mkfs.ext4 /dev/sda1",
+      "mke2fs /dev/sda1",
     ]) {
       expect(destructiveReason(text), text).not.toBeNull();
       // Even with the exact text allowlisted, the decision must refuse.
@@ -112,6 +113,70 @@ describe("decideAutopilot", () => {
       await rm(root, { recursive: true, force: true });
       await rm(outside, { recursive: true, force: true });
     }
+  });
+
+  it("refuses rm targets whose .. tail escapes through a dangling or looping symlink", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gv-autopilot-dotdot-"));
+    const parent = dirname(root);
+    const dangling = join(parent, `gv-dangling-${basename(root)}`);
+    const loop = join(parent, `gv-loop-${basename(root)}`);
+    try {
+      await mkdir(join(root, "sub"));
+      await symlink(join(parent, "does-not-exist"), dangling);
+      await symlink(loop, loop);
+      for (const text of [`rm -rf sub/../../${basename(dangling)}`, `rm -rf sub/../../${basename(loop)}`]) {
+        expect(destructiveReason(text, root), text).not.toBeNull();
+        expect(decideAutopilot(policy({ autopilotAllowlist: [text] }), 0, { kind: "held-command", text }, root).allow, text).toBe(false);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(dangling, { force: true });
+      await rm(loop, { force: true });
+    }
+  });
+
+  it("refuses recursive rm behind a cwd-changing prefix", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gv-autopilot-cwd-"));
+    const outside = await mkdtemp(join(tmpdir(), "gv-autopilot-cwd-out-"));
+    try {
+      await mkdir(join(root, "dist"));
+      await mkdir(join(outside, "dist"));
+      for (const text of [
+        `env -C ${outside} rm -rf dist/`,
+        `env --chdir=${outside} rm -rf dist/`,
+        `env --chdir ${outside} rm -rf dist/`,
+        `git -C ${outside} rm -rf dist/`,
+        `chroot ${outside} rm -rf dist/`,
+      ]) {
+        expect(destructiveReason(text, root), text).not.toBeNull();
+        expect(decideAutopilot(policy({ autopilotAllowlist: [text] }), 0, { kind: "held-command", text }, root).allow, text).toBe(false);
+      }
+      // Control: env without a cwd change still resolves against the project root.
+      expect(decideAutopilot(policy({ autopilotAllowlist: ["env FOO=1 rm -rf dist/"] }), 0, { kind: "held-command", text: "env FOO=1 rm -rf dist/" }, root).allow).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses push spellings that can update main", () => {
+    for (const text of [
+      "git push --all origin",
+      "git push --branches origin",
+      "git push origin 'refs/heads/*'",
+      "git push origin HEAD",
+      "git push origin @",
+      "git push origin",
+      "git push",
+      "git push origin :refs/heads/main",
+      "git push origin feature:refs/heads/main",
+    ]) {
+      expect(destructiveReason(text), text).not.toBeNull();
+      expect(decideAutopilot(policy({ autopilotAllowlist: [text] }), 0, { kind: "held-command", text }).allow, text).toBe(false);
+    }
+    // Controls: pushes that cannot update main stay allowed.
+    for (const text of ["git push origin feature", "git push --tags origin", "git push origin feature:backup"])
+      expect(destructiveReason(text), text).toBeNull();
   });
 
   it("keeps the matched argv equal to the executed argv on backslash-in-quotes and non-IFS whitespace", () => {

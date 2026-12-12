@@ -3,7 +3,7 @@
 // commands are refused no matter what the allowlist says. run.ts records the log entry
 // (atomically, re-checking the cap) and signals the gate.
 import { realpathSync } from "node:fs";
-import { sep } from "node:path";
+import { dirname, sep } from "node:path";
 import type { AutopilotKind, AutopilotRec } from "../../shared/runstate.ts";
 import type { RunSettings } from "../../shared/settings.ts";
 import type { GitRunner } from "./gitflow.ts";
@@ -14,8 +14,8 @@ export type AutopilotDecision = { allow: true; rule: string } | { allow: false; 
 /** Hard refusals: checked before the allowlist, never overridable by configuration. */
 const DESTRUCTIVE: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bgit\s+push\b[^;&|]*(?:--force(?:-with-lease)?\b|\s-[a-z]*f[a-z]*\b)/i, "force-push"],
-  [/\bgit\s+push\b[^;&|]*(?:\bmain\b|\bmaster\b|HEAD:(?:main|master)\b)/i, "push to main branch"],
-  [/\bmkfs(?:\.\w+)?\b/i, "filesystem creation"],
+  [/\bgit\s+push\b[^;&|]*(?:--all\b|--branches\b|\bmain\b|\bmaster\b|HEAD:(?:main|master)\b)/i, "push to main branch"],
+  [/\bmk(?:e2)?fs(?:\.\w+)?\b/i, "filesystem creation"],
 ];
 
 /**
@@ -107,19 +107,21 @@ function simpleArgv(text: string, depth = 0): string[][] | null {
 /**
  * Physical path of `p`: symlinks in existing components are resolved (realpath), any
  * non-existent tail is kept under the resolved parent. Components are walked in order, so
- * `..` applies to the physical parent (`link/../x` where link points out stays out).
+ * `..` applies to the physical parent (`link/../x` where link points out stays out) and is
+ * collapsed immediately: carrying a literal `..` would hide it behind a later dangling or
+ * looping component whose realpath fails (`sub/../../dangling` is outside even though the
+ * unresolved string starts with the root).
  */
 function realPathOf(p: string): string {
   if (!p.startsWith(sep)) p = `${process.cwd()}/${p}`;
   let cur: string = sep;
   for (const part of p.split(sep)) {
     if (!part || part === ".") continue; // empty parts cover trailing/double slashes
-    if (part === "..") { cur = `${cur}/..`; continue; }
+    if (part === "..") { cur = dirname(cur); continue; }
     const next = cur === sep ? `${sep}${part}` : `${cur}/${part}`;
     try { cur = realpathSync(next); } catch { cur = next; }
   }
-  // Resolve any trailing .. left physical by the walk above.
-  try { return realpathSync(cur); } catch { return cur; }
+  return cur;
 }
 
 /** True when an rm target (relative to `root`) physically lands outside `root`. */
@@ -149,6 +151,11 @@ function rmWordsReason(words: string[], root?: string): string | null {
     } else targets.push(w);
   }
   if (!recursive || !force) return null;
+  // A cwd changer before rm (env -C/--chdir, git -C, sudo -D, chroot) makes relative targets
+  // resolve somewhere else than the root we were given, so refuse rather than guess.
+  if (words.slice(0, at).some((w) =>
+    w === "chroot" || w === "-C" || w === "-D" || /^-C./.test(w) || w === "--chdir" || w.startsWith("--chdir=")))
+    return "recursive delete after a directory change";
   const dangerous = (t: string) =>
     t === "." || t === ".." || t === "/" || t === "~"
     || t.startsWith("./") || t.startsWith("../") || t.startsWith("/") || t.startsWith("~")
@@ -180,7 +187,7 @@ function rmReason(text: string, root?: string): string | null {
  */
 function argvDestructiveReason(argv: string[]): string | null {
   const name = (argv[0] ?? "").split("/").pop()!;
-  if (name === "mkfs" || name.startsWith("mkfs.")) return "filesystem creation";
+  if (name === "mkfs" || name.startsWith("mkfs.") || name === "mke2fs") return "filesystem creation";
   if (name !== "git") return null;
   // Find the push subcommand, skipping git global options (-c/-C/--git-dir/… take a value).
   let pushAt = -1;
@@ -192,21 +199,36 @@ function argvDestructiveReason(argv: string[]): string | null {
     break; // first non-option word is some other subcommand
   }
   if (pushAt < 0) return null;
+  // Long options may be abbreviated (--for, --mirr…); match both spellings.
+  const long = (a: string, option: string) => a.startsWith(option) || (a.startsWith("--") && option.startsWith(a));
   let options = true;
+  let tags = false;
+  const positional: string[] = [];
   for (const a of argv.slice(pushAt + 1)) {
     if (a === "--") { options = false; continue; }
-    if (options) {
-      // Long options may be abbreviated (--for, --mirr…); match both spellings.
-      if (a.startsWith("--force") || "--force".startsWith(a)) return "force-push";
-      if (a.startsWith("--mirror") || "--mirror".startsWith(a)) return "mirror push";
-      if (a.startsWith("--delete") || "--delete".startsWith(a) || /^-[A-Za-z]*d[A-Za-z]*$/.test(a)) return "push deleting a remote branch";
+    if (options && a.startsWith("-") && a !== "-") {
+      if (long(a, "--force")) return "force-push";
+      if (long(a, "--mirror")) return "mirror push";
+      if (long(a, "--all") || long(a, "--branches")) return "push of all branches";
+      if (long(a, "--delete") || /^-[A-Za-z]*d[A-Za-z]*$/.test(a)) return "push deleting a remote branch";
+      if (long(a, "--tags")) tags = true;
       if (/^-[A-Za-z]*f[A-Za-z]*$/.test(a)) return "force-push";
+      continue;
     }
     if (a.startsWith("+")) return "force-push"; // forced refspec, e.g. +release or +HEAD:main
-    const dest = a.startsWith("+") ? a.slice(1) : a;
-    if (dest === "main" || dest === "master" || dest.endsWith(":main") || dest.endsWith(":master"))
-      return "push to main branch";
+    positional.push(a);
   }
+  // The first positional is the remote; every later one is a refspec (or a bare ref).
+  const refspecs = positional.slice(1);
+  for (const a of refspecs) {
+    if (a.includes("*")) return "push of a glob refspec";
+    if (a === ":") return "push of matching branches";
+    const dest = (a.includes(":") ? a.slice(a.indexOf(":") + 1) : a).replace(/^refs\/heads\//, "");
+    if (dest === "HEAD" || dest === "@") return "push of the current branch";
+    if (dest === "main" || dest === "master") return "push to main branch";
+  }
+  // No refspec pushes the current branch (or all of them with --all/--branches, already refused).
+  if (refspecs.length === 0 && !tags) return "push without an explicit refspec";
   return null;
 }
 

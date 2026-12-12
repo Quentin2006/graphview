@@ -12,16 +12,18 @@ const items: ArchItem[] = [{ id: "u1", kind: "user", text: "hello world" }];
 let root: Root;
 let host: HTMLDivElement;
 
-const render = async (visible: boolean) => {
+const render = async (visible: boolean, convItems: ArchItem[] = items) => {
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
   await act(async () => {
-    root.render(createElement(Conversation, { items, locals: [], uploadUrl: () => "", visible }));
+    root.render(createElement(Conversation, { items: convItems, locals: [], uploadUrl: () => "", visible }));
   });
 };
 const press = async (target: EventTarget, init: KeyboardEventInit) => {
-  await act(async () => { target.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, ...init })); });
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  await act(async () => { target.dispatchEvent(event); });
+  return event;
 };
 const findInput = () => host.querySelector<HTMLInputElement>('input[aria-label="Find in conversation"]');
 
@@ -48,6 +50,13 @@ describe("conversation find shortcut", () => {
     document.body.append(textarea);
     textarea.focus();
     await press(textarea, { key: "f", ctrlKey: true });
+    expect(findInput()).toBeNull();
+  });
+
+  it("leaves the browser find alone when the conversation has no blocks", async () => {
+    await render(true, []);
+    const event = await press(document, { key: "f", ctrlKey: true });
+    expect(event.defaultPrevented).toBe(false);
     expect(findInput()).toBeNull();
   });
 

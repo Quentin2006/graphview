@@ -864,7 +864,7 @@ function NotifyButton({ notify, history, iconOnly }: { notify: SidebarProps["not
     : state === "blocked" ? "Notifications blocked" : "Notifications";
   return (
     <span ref={wrap} className={iconOnly ? "rail-popwrap" : "notify-wrap"}>
-      <button type="button" className={`iconbtn bell ${state}` + (iconOnly ? " rail-btn" : "")} aria-pressed={state === "on"}
+      <button type="button" className={`iconbtn bell ${state}` + (iconOnly ? " rail-btn" : "")}
         aria-expanded={open} aria-haspopup="dialog" aria-label={`${label}${history.unread ? `, ${history.unread} unread` : ""}`}
         title={notify.hint ? `${label}: ${notify.hint}` : label}
         onClick={() => { if (!open) history.onRead(); setOpen((v) => !v); }}>

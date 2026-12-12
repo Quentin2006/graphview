@@ -242,12 +242,14 @@ export function Conversation({ items, actions, raises, locals, uploadUrl, skillN
       const el = document.activeElement;
       if (el instanceof HTMLElement && (el.isContentEditable || el.closest("input, textarea, select"))) return;
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      // No blocks, no find bar: leave the browser's find alone in an empty conversation.
+      if (!blocks.length) return;
       e.preventDefault();
       setFindOpen(true);
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [visible]);
+  }, [visible, blocks.length]);
 
   // Find opens from the button or the shortcut: focus the input so Enter/Escape work right away.
   useEffect(() => {

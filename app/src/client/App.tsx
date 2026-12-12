@@ -51,6 +51,13 @@ function lsJson<T>(key: string, fallback: T): T {
   try { const v = lsGet(key); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; }
 }
 
+/* The Activity row prefix for a held inbox item: a start gate has no taskId, so it is not a command. */
+export function heldRowPrefix(it: LiveRunState["inbox"][number] | undefined): string {
+  if (it?.kind !== "held") return "";
+  if (it.taskId === null) return "Held at start: ";
+  return it.reason === "graph PR merge" ? "Held merge: " : "Held command: ";
+}
+
 /* Per-graph draft persistence: keys `graphview:draft:<kind>:<graphKey>[:<nodeId>]`. */
 const DRAFT_CAP = 100_000;
 const draftKey = (kind: string, graphKey: string, nodeId?: string) =>
@@ -1497,7 +1504,7 @@ export function App() {
         failedRows.push(row("failed", why.slice(0, 120)));
       } else if (attention[n.id] || isHeldStatus(st)) {
         const it = inbox.find((i) => i.node === n.id && i.kind !== "failed");
-        const prefix = it && it.kind === "held" ? (it.reason === "graph PR merge" ? "Held merge: " : "Held command: ") : "";
+        const prefix = heldRowPrefix(it);
         attentionRows.push(row("attention", it ? prefix + it.text.slice(0, 120) : ST[st]?.label ?? ""));
       } else if (st === "running") runningRows.push(row("running", ""));
       else if (st === "done") doneRows.push(row("done", ""));
@@ -2069,7 +2076,7 @@ export function App() {
           {nodeForPanel && (
             <NodePanel key={projectId + graph.name + nodeForPanel.id} client={client} graph={graph} node={nodeForPanel} readOnly={!!legacy} graphRunning={graphRunning} status={statuses[nodeForPanel.id]!}
               graphKey={curKey ?? undefined} hidden={activeTab !== "node"}
-              runGate={{ stepMode: !!effLive?.stepMode, breakpoints: effLive?.breakpoints ?? [] }}
+              runGate={effLive ? { stepMode: !!effLive.stepMode, breakpoints: effLive.breakpoints ?? [] } : undefined}
               live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} providerCooldowns={effLive?.providerCooldowns} inbox={panelInbox(nodeForPanel, graph, inbox)}
               onAction={() => void refresh()} onBack={() => select({ type: "architect" })} onDismissToCanvas={() => setPhoneView("canvas")} onAnnounce={announce} onRunGraph={() => void toggleRun()}
               onOpenSettings={(tab, invoker) => openSettings(tab, invoker)} />

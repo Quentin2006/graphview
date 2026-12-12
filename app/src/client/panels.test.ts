@@ -79,6 +79,15 @@ describe("node and Architect controls", () => {
     expect(noCooldown).not.toContain("cooling down");
   });
 
+  it("shows the Breakpoint toggle only once a run exists", () => {
+    const render = (runGate?: { stepMode: boolean; breakpoints: string[] }) => renderToStaticMarkup(createElement(NodePanel, {
+      client, graph, node, status: "waiting", live: null, inbox: [], onAction: noop, onBack: noop, runGate,
+    }));
+    expect(render()).not.toContain(">Breakpoint</button>");
+    expect(render({ stepMode: false, breakpoints: [] })).toContain(">Breakpoint</button>");
+    expect(render({ stepMode: false, breakpoints: [node.id] })).toContain(">Remove breakpoint</button>");
+  });
+
   it("shows the Edit affordance for a waiting node, not when read-only or running", () => {
     const waiting = renderToStaticMarkup(createElement(NodePanel, {
       client, graph, node, status: "waiting", live: null, inbox: [], onAction: noop, onBack: noop,

@@ -1926,20 +1926,20 @@ export function createRunEngine(opts: RunEngineOptions): {
   const pushHeld = (state: RunDocState, item: Omit<InboxRec, "kind" | "resolved">): void =>
     pushInbox(state, { ...item, kind: "held", resolved: false });
 
-  /** Hold a waiting node before it starts (step mode or a breakpoint): the user approves it from the panel. */
-  function holdAtStart(d: RunDocState, nodeId: string): void {
+  /** Hold a waiting node before it starts (step mode or a breakpoint): the user approves it from the panel.
+   *  The inbox id carries the attempt seq so a later re-gate is a new card (and a new push), not a replay. */
+  function holdAtStart(d: RunDocState, nodeId: string): { id: string; text: string } | null {
     const r = d.nodes[nodeId];
-    if (!r || r.status !== "waiting") return;
+    if (!r || r.status !== "waiting") return null;
     r.status = "held";
     // A continuation note makes the approval a Retry of the same attempt, not a new one.
     r.nextNotes = r.nextNotes ?? r.resumeNote ?? "Approved at the start gate.";
     r.finishedAt = null;
     d.startGatesPassed = [...new Set([...d.startGatesPassed, nodeId])];
     d.breakpoints = d.breakpoints.filter((id) => id !== nodeId);
-    pushHeld(d, {
-      id: `held-start-${nodeId}`, node: nodeId, conversationId: r.conversationId ?? 0, taskId: null,
-      text: `Approval gate: "${nodeId}" is ready to start. Approve to run it.`,
-    });
+    const item = { id: `held-start-${nodeId}-${r.seq}`, text: `Approval gate: "${nodeId}" is ready to start. Approve to run it.` };
+    pushHeld(d, { ...item, node: nodeId, conversationId: r.conversationId ?? 0, taskId: null });
+    return item;
   }
 
   /** Gate signal key for a held inbox id: `held-check-7` → `held-check.7`, `held-check-host-7` → `held-check-host.7` (legacy `held-7` → `held.7`), so decideHeld resolves the gate the item was created for. */
@@ -2610,9 +2610,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       () => notifier.notify(event),
     );
   }
-  const fireHeld = (graph: string, node: string, itemId: string, text: string, taskId: number): void => {
+  const fireHeld = (graph: string, node: string, itemId: string, text: string, taskId?: number): void => {
     void firePushEvent(pushEvent({
-      id: itemId, kind: "needs-you", graph, node, itemId, taskId,
+      id: itemId, kind: "needs-you", graph, node, itemId, ...(taskId === undefined ? {} : { taskId }),
       title: "Graphview: approval needed", body: clipNotifyText(text),
     })).catch(() => {});
   };
@@ -5515,14 +5515,18 @@ Do the work now.`;
           }
           // Start gate: step mode or a breakpoint holds the node before it starts, until the user approves.
           if ((afterFails.stepMode || afterFails.breakpoints.includes(node.id)) && !afterFails.startGatesPassed.includes(node.id)) {
-            let held = false;
+            const heldItems: Array<{ id: string; text: string }> = [];
             await runtime.commit(async (tx) => {
               const d = await runDoc(tx, name);
               if (d.status !== "running" || d.nodes[node.id]?.status !== "waiting") return;
-              holdAtStart(d, node.id);
-              held = true;
+              const item = holdAtStart(d, node.id);
+              if (item) heldItems.push(item);
             }, context);
-            if (held) liveStatus.set(node.id, "held");
+            const heldItem = heldItems[0];
+            if (heldItem) {
+              liveStatus.set(node.id, "held");
+              fireHeld(name, node.id, heldItem.id, heldItem.text);
+            }
             continue;
           }
           // Legacy test worktrees are prepared lazily by the scheduler.

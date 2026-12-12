@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { validateGraph } from "./validate.ts";
+import { checkShape, validateGraph } from "./validate.ts";
+import { RUN_SETTINGS_KEYS } from "./settings.ts";
 
 // Guards docs/schemas/{graph,hooks}.schema.json against rotting away from
 // validate.ts / hooks.ts. No new dependency: a tiny structural checker for the
@@ -56,6 +57,7 @@ function check(s: Schema, v: unknown, root: any, at = "$"): string[] {
   if (v && typeof v === "object" && !Array.isArray(v)) {
     const o = v as Record<string, unknown>;
     for (const k of s.required ?? []) if (!(k in o)) bad(`missing required "${k}"`);
+    if (s.propertyNames !== undefined) for (const k of Object.keys(o)) errs.push(...check(s.propertyNames as Schema, k, root, `${at}.${k}`));
     const props = (s.properties ?? {}) as Record<string, Schema>;
     for (const [k, sub] of Object.entries(props)) if (k in o) errs.push(...check(sub, o[k], root, `${at}.${k}`));
     if (s.additionalProperties === false)
@@ -146,6 +148,19 @@ describe("JSON schemas vs code", () => {
     expect(validateGraph(g).ok).toBe(true);
   });
 
+  it("documents graph services like validate.ts", () => {
+    const g = {
+      name: "t", goal: "g", version: 1,
+      services: [{ kind: "postgres", seed: "db/seed.sql" }, { kind: "redis" }],
+      nodes: [node({})], edges: [],
+    };
+    expect(schemaErrs(graphSchema, g)).toEqual([]);
+    expect(validateGraph(g).ok).toBe(true);
+    expect(schemaErrs(graphSchema, { ...g, services: [{ kind: "mysql" }] }).length).toBeGreaterThan(0);
+    expect(schemaErrs(graphSchema, { ...g, services: [{ kind: "redis", image: "x" }] }).length).toBeGreaterThan(0);
+    expect(schemaErrs(graphSchema, { ...g, services: [{ kind: "redis" }, { kind: "postgres" }, { kind: "postgres" }] }).length).toBeGreaterThan(0);
+  });
+
   it("accepts validator-optional forms: a join without join, and a condition with check: null", () => {
     // join optional in validate.ts (runtime defaults to merge-all); check:null allowed (only check != null is forbidden on conditions).
     const joinNoSpec = {
@@ -196,6 +211,27 @@ describe("JSON schemas vs code", () => {
     expect(validateGraph(allKindsGraph).ok).toBe(false); // left/right are not fork branches feeding a join
   });
 
+  it("agrees with the validator on which node kinds allow egress", () => {
+    const child = { name: "child", goal: "g", version: 1, nodes: [node({ id: "leaf" })], edges: [] };
+    const perKind: Record<string, Record<string, unknown>> = {
+      agent: {},
+      condition: { kind: "condition", prompt: "", output: { files: [], summary: true },
+        condition: { routes: [{ name: "yes-route", description: "yes" }, { name: "no-route", description: "no" }], default: "yes-route" } },
+      join: { kind: "join", prompt: "", output: { files: [], summary: true } },
+      milestone: { kind: "milestone", prompt: "", output: { files: [], summary: true } },
+      subgraph: { kind: "subgraph", prompt: "", output: { files: [], summary: true },
+        subgraph: { graph: child, exits: [{ node: "leaf" }] } },
+    };
+    for (const [kind, over] of Object.entries(perKind)) {
+      const g = { name: "t", goal: "g", version: 1, nodes: [node({ id: "n", ...over, egress: { mode: "open" } })], edges: [] };
+      const allowed = kind === "agent" || kind === "join";
+      const errs: string[] = [];
+      const valOk = checkShape(g, errs);
+      expect({ kind, schemaOk: schemaErrs(graphSchema, g).length === 0, valOk }).toEqual({ kind, schemaOk: allowed, valOk: allowed });
+      if (!allowed) expect(errs.join("\n")).toMatch(/egress is only allowed on agent and join nodes/);
+    }
+  });
+
   it("rejects shape errors the validator also rejects", () => {
     const bad = structuredClone(allKindsGraph);
     bad.nodes[0].output.files = []; // agent with no outputs
@@ -203,6 +239,16 @@ describe("JSON schemas vs code", () => {
     ((bad.nodes[1] as any).condition.routes[0] as any).exitCodes = [0]; // removed route field
     expect(schemaErrs(graphSchema, bad).join("\n")).toMatch(/minItems|forbidden|unknown field/);
     expect(validateGraph(bad).ok).toBe(false);
+  });
+
+  it("rejects global Run-setting fields on a graph and a node (propertyNames)", () => {
+    expect(graphSchema.$defs.globalOnlyField.enum).toEqual([...RUN_SETTINGS_KEYS, "resumeDelays"]);
+    for (const k of [...RUN_SETTINGS_KEYS, "resumeDelays"]) {
+      const onGraph = { name: "t", goal: "g", version: 1, nodes: [node({})], edges: [], [k]: 1 };
+      expect(schemaErrs(graphSchema, onGraph).join("\n"), `graph.${k}`).toContain("forbidden");
+      const onNode = { name: "t", goal: "g", version: 1, nodes: [node({ [k]: 1 })], edges: [] };
+      expect(schemaErrs(graphSchema, onNode).join("\n"), `node.${k}`).toContain("forbidden");
+    }
   });
 
   it("accepts a valid hooks.json sample and rejects a handler with neither command nor url", () => {

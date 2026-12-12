@@ -19,7 +19,7 @@ import { createPr, findGraphPr, mergePr, pushBranch, waitForMergeability, type G
 import { branchRoots, groupForJoin, mergeBranch, type JoinState } from "./join.ts";
 import { routeNames } from "./condition.ts";
 import { nodeKind, pathProblem } from "../../shared/validate.ts";
-import { graphPrBody } from "./milestone.ts";
+import { citedClauses, graphPrBody } from "./milestone.ts";
 import type { RaiseKind } from "./raise.ts";
 import { removeWorktree, unlinkDeps } from "./worktree.ts";
 import type {
@@ -535,6 +535,8 @@ export class NodeToolService {
       }
       if ((verdict !== "approve" && verdict !== "changes") || !reviewed)
         return text("Submit files: [], a summary and a verdict of approve or changes.", true);
+      if (verdict === "changes" && !citedClauses(String(args.summary)).length)
+        return text("A changes verdict must cite a review contract clause in its summary, e.g. \"C3: the retry path has no test\".", true);
       if (checks.length) {
         const held = await lockFor(name).acquire(Number(api.taskId), "lock.submit", context);
         if (!held.granted) return park([Grant.key(held.key)]);

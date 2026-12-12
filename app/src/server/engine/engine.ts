@@ -17,6 +17,7 @@ import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
 import type { GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
+import type { GlobalScheduler } from "./scheduler.ts";
 import { capReport, formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
 import { checkSkillInput, findSkillMentions, SKILL_NAME_RE, type SkillScope } from "../../shared/skills.ts";
 import type { SkillStore } from "../skills.ts";
@@ -68,6 +69,8 @@ export interface EngineOptions {
   podmanRunner?: CliRunner;
   /** Hook-dedup entries kept per graph; tests lower it to exercise eviction. */
   hookFiredPerGraph?: number;
+  /** Optional server-wide admission broker shared by all project engines. */
+  globalScheduler?: GlobalScheduler;
 }
 
 export interface Engine {
@@ -530,6 +533,7 @@ Do not write a chat reply for the user unless you need to say something that not
     ...(opts.gitRunner ? { gitRunner: opts.gitRunner } : {}),
     ...(opts.podmanRunner ? { podmanRunner: opts.podmanRunner } : {}),
     ...(opts.hookFiredPerGraph ? { hookFiredPerGraph: opts.hookFiredPerGraph } : {}),
+    ...(opts.globalScheduler ? { globalScheduler: opts.globalScheduler } : {}),
     ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel() } : {}),
     // A raise becomes a hidden background turn of the graph's Architect (no Architect: the user handles it).
     ...(opts.conversationOfGraph ? {

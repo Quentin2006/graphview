@@ -67,6 +67,7 @@ import {
   getNodeFileRoots, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, setNodeFileRoots,
 } from "./confined.ts";
 import { projectId } from "./paths.ts";
+import type { GlobalScheduler } from "./scheduler.ts";
 import { raise, type RaiseKind } from "./raise.ts";
 import { fireHooks, hookDenyReason, hookOutputText, type HookEvent } from "./hooks.ts";
 import { analyzeLanes } from "../../shared/lanes.ts";
@@ -1180,6 +1181,7 @@ export interface RunEngineOptions {
   notifier?: ServerNotifier;
   /** Hook-dedup entries kept per graph; tests lower it to exercise eviction. Defaults to 1000. */
   hookFiredPerGraph?: number;
+  globalScheduler?: GlobalScheduler;
 }
 
 /** What the Architect is told about a raise. */
@@ -1690,6 +1692,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** Wake (or recreate) the durable scheduler after an outside change to node statuses. */
   async function wakeRun(name: string): Promise<void> {
+    opts.globalScheduler?.register(projectId(opts.projectDir), name, () => { void wakeRun(name).catch(() => {}); });
     await dispatchRaises(name).catch(() => {}); // a raise goes to the Architect before anything else happens
     const doc = await readRun(name);
     if (!doc || doc.status === "paused" || doc.status === "finished") return;
@@ -4964,6 +4967,12 @@ Do the work now.`;
           return;
         }
         const cap = runSettings().parallelCap;
+        const brokerEnabled = !!opts.globalScheduler && runSettings().globalSchedulerEnabled;
+        const brokerProject = projectId(opts.projectDir);
+        if (brokerEnabled) opts.globalScheduler!.prime(brokerProject, name, Object.entries(afterFails.nodes)
+          .filter(([, r]) => r.status === "running").map(([nodeId, r]) => ({ nodeId, seq: r.seq })));
+        const globalCap = runSettings().globalParallelCap;
+        let brokerGraphRunning = Object.values(afterFails.nodes).filter((r) => r.status === "running").length;
         // Parked nodes (quota cooldown or transient resume, resumeAt in the future) hold no
         // parallel slot: healthy providers must not starve behind a cooling-down node.
         const parkCutoff = Date.now();
@@ -4974,6 +4983,7 @@ Do the work now.`;
         // Live statuses for this pass: seeded once and updated after every commit/start, so the
         // per-node loop never re-reads the whole RunDoc.
         const liveStatus = new Map<string, NodeStatus>(graph.nodes.map((n) => [n.id, statusOf(n.id)]));
+        const admittedStarts: Array<{ nodeId: string; kind: NodeKind; lane: string }> = [];
         const liveStatusOf = (id: string): NodeStatus => liveStatus.get(id) ?? "waiting";
         for (const id of routing.skip) if (liveStatus.get(id) === "waiting") liveStatus.set(id, "skipped");
         for (const node of graph.nodes) {
@@ -5015,8 +5025,14 @@ Do the work now.`;
           // Pause/Retry/transient resumes already advanced the seq and notify key for their continuation.
           const seq = previous.resumeNote || previous.loopNote ? previous.seq : previous.seq + 1;
           const kind = nodeKind(node);
+          const lease = { projectId: brokerProject, graph: name, nodeId: node.id, seq };
+          if (brokerEnabled) {
+            if (!opts.globalScheduler!.tryAcquire(lease, brokerGraphRunning, cap, globalCap)) continue;
+            brokerGraphRunning += 1;
+          }
           const workspaceDir = previous?.lane ? previous.workspaceDir
             : kind === "milestone" ? projectDir : spaces.dirOf[node.id] ?? projectDir;
+          let committed = false;
           await runtime.commit(async (tx) => {
             const d = await runDoc(tx, name);
             const prev = d.nodes[node.id];
@@ -5031,19 +5047,39 @@ Do the work now.`;
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
             openSegmentFor(d.nodes[node.id]);
+            committed = true;
           }, context);
-          await startSafely(name, node.id, kind, Number(task.id), context);
-          // A start can leave the node running, held, failed or (a join) done: refresh the map from
-          // that one read instead of re-reading the doc for every waiting candidate.
-          const afterStart = await readRun(name, context);
-          for (const [id, r] of Object.entries(afterStart?.nodes ?? {})) liveStatus.set(id, r.status);
-          if (liveStatusOf(node.id) === "running") slots -= 1;
+          if (brokerEnabled && !committed) { opts.globalScheduler!.release(lease); brokerGraphRunning -= 1; }
+          if (!committed) continue;
+          admittedStarts.push({ nodeId: node.id, kind, lane: previous.lane ?? workspace });
+          liveStatus.set(node.id, "running");
+          slots -= 1;
         }
+
+        // Start after all individually guarded status commits. Grouping by lane keeps clone
+        // attachment serialized while independent lanes can prepare concurrently.
+        const startsByLane = new Map<string, typeof admittedStarts>();
+        for (const start of admittedStarts) {
+          const group = startsByLane.get(start.lane);
+          if (group) group.push(start); else startsByLane.set(start.lane, [start]);
+        }
+        const startGroups = [...startsByLane.values()];
+        let nextStartGroup = 0;
+        await Promise.all(Array.from({ length: Math.min(8, startGroups.length) }, async () => {
+          while (nextStartGroup < startGroups.length) {
+            const group = startGroups[nextStartGroup++]!;
+            for (const start of group) await startSafely(name, start.nodeId, start.kind, Number(task.id), context);
+          }
+        }));
+        const afterStarts = await readRun(name, context);
+        for (const [id, r] of Object.entries(afterStarts?.nodes ?? {})) liveStatus.set(id, r.status);
 
         // A node may have finished inside this same scheduler invocation: clean up before it terminates.
         await cleanupDoneJoins(name, graph, context);
         await dispatchRaises(name).catch(() => {});
         const now = await readRun(name, context);
+        if (brokerEnabled) opts.globalScheduler!.prime(brokerProject, name, Object.entries(now?.nodes ?? {})
+          .filter(([, r]) => r.status === "running").map(([nodeId, r]) => ({ nodeId, seq: r.seq })));
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED-END", JSON.stringify({ statuses: Object.fromEntries(Object.entries(now?.nodes ?? {}).map(([k, v]) => [k, v.status])), pendingJoins: now?.pendingJoins }));
         const allRunning = Object.entries(now?.nodes ?? {}).filter(([, r]) => r.status === "running" && r.notifyKey);
         const running = allRunning.filter(([, r]) => !r.resumeAt);
@@ -6254,6 +6290,7 @@ Do the work now.`;
     },
 
     async forgetGraph(name) {
+      opts.globalScheduler?.forgetGraph(projectId(opts.projectDir), name);
       let doc = await readRun(name);
       if (doc) {
         // Scheduler first, so it cannot start another node while the sessions are stopped.

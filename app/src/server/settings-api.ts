@@ -18,6 +18,7 @@ import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
 import { readNotifyWebhookUrl, writeNotifyWebhookUrl } from "./engine/credentials.ts";
+import type { GlobalScheduler } from "./engine/scheduler.ts";
 
 /** Loopback, private, link-local and unspecified/this-network IPv4 ranges. */
 function isPrivateIpv4(a: number, b: number): boolean {
@@ -79,6 +80,7 @@ export interface SettingsApiDeps {
   models: MutableModels;
   store: CredentialStore;
   settings: SettingsService;
+  globalScheduler?: GlobalScheduler;
   modelsStore?: ModelsStore;
   /** For probe/test requests; tests inject a stub. Default: global fetch. */
   fetch?: typeof fetch;
@@ -140,6 +142,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
   const ttl = deps.loginTtlMs ?? 10 * 60_000;
   const probeTimeout = deps.probeTimeoutMs ?? 8000;
   const api = new Hono() as SettingsApi;
+  api.get("/scheduler", (c) => c.json(deps.globalScheduler?.counts() ?? { running: 0, byProject: {} }));
   const sessions = new Map<string, Session>();
   const modelsStore = deps.modelsStore ?? new InMemoryModelsStore();
   const refreshDeps = { models, store, settings, modelsStore, fetch: doFetch };
@@ -264,6 +267,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     }
     if (errors.length) return bad(c, errors);
     await settings.update(patch as any);
+    if (patch.run) deps.globalScheduler?.wakeAll();
     return c.json(await settingsView());
   });
 
@@ -314,6 +318,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const checked = checkRunPatch(b);
     if (!checked.ok) return bad(c, checked.errors);
     await settings.update({ run: b as never });
+    deps.globalScheduler?.wakeAll();
     return c.json(settings.run());
   });
 

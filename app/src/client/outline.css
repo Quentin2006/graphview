@@ -1,0 +1,19 @@
+/* Accessible text outline: the keyboard alternative to the canvas. */
+.graph-outline {
+  flex: 1; min-width: 0; height: 100%; overflow-y: auto;
+  background: var(--bg); color: var(--text); padding: 16px 20px 32px;
+}
+.go-head h2 { margin: 0 0 4px; font-size: 15px; }
+.go-head p { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+.go-tree, .go-tree ul { list-style: none; margin: 0; padding: 0; }
+.go-item { border-radius: 6px; }
+.go-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.go-row {
+  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  padding-top: 5px; padding-bottom: 5px; padding-right: 8px; cursor: pointer;
+}
+.go-row:hover { background: var(--bg-hover); }
+.go-item.go-sel > .go-row { background: var(--bg-active); }
+.go-title { font-weight: 500; font-size: 13px; }
+.go-meta { color: var(--muted); font-size: 12px; font-family: var(--font-mono); }
+.go-empty { color: var(--muted); }

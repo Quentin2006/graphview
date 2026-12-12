@@ -6,6 +6,9 @@ import type { DigestEvent } from "../shared/digest.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import type { PartEntry, TemplateEntry } from "../shared/library.ts";
+import type { FleetItem } from "../shared/fleetInbox.ts";
+
+export type { FleetItem };
 import { projectSkills } from "./skillsApi.ts";
 import { projectLibrary } from "./libraryApi.ts";
 
@@ -140,6 +143,8 @@ export const api = {
   },
   removeProject: (id: string) =>
     fetch(projectPath(id), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
+  /** Fleet "needs you" inbox across all projects (F1). */
+  inbox: () => fetch("/api/inbox").then((r) => json<{ items: FleetItem[]; total: number }>(r)),
 };
 
 function makeProjectApi(projectId: string) {
@@ -226,6 +231,9 @@ function makeProjectApi(projectId: string) {
       return `${graphPath(graphName)}/files/${rel}${nodeId ? `?node=${encodeURIComponent(nodeId)}` : ""}`;
     },
     architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
+    /** Past proposals for this graph, newest first (the pending one included when present). */
+    proposalHistory: (name: string) =>
+      fetch(`${graphPath(name)}/proposal/history`).then((r) => json<{ history: Proposal[] }>(r)).then((b) => b.history),
     approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
     discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
     run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),
@@ -239,6 +247,12 @@ function makeProjectApi(projectId: string) {
     /** Retry a failed node. By default the existing conversation resumes; `fresh` starts a new one. */
     retryNode: (name: string, node: string, opts?: { fresh?: boolean }) =>
       post(`${nodePath(name, node)}/retry`, opts?.fresh ? { fresh: true } : undefined).then((r) => json<{ ok: true }>(r)),
+    /** Stop ONE running node; it waits until Retry/Resume. 404 unknown, 409 when not running. */
+    stopNode: (name: string, node: string) =>
+      post(`${nodePath(name, node)}/stop`, {}).then((r) => json<{ ok: true; live: LiveRunState | null }>(r)),
+    /** Skip a waiting/held node (dead downstream settles skipped too). 404 unknown, 409 when running/done. */
+    skipNode: (name: string, node: string) =>
+      post(`${nodePath(name, node)}/skip`, {}).then((r) => json<{ ok: true; skipped: string[]; live: LiveRunState | null }>(r)),
     /** Re-run this node and everything downstream of it (upstream results kept), starting the run. 404 unknown graph/node, 409 while running. */
     runFromHere: (name: string, node: string) =>
       post(`${nodePath(name, node)}/run-from-here`, {}).then((r) => json<{ ok: true; reset: string[] }>(r)),

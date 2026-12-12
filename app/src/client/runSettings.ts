@@ -34,6 +34,8 @@ export const RUN_ADVANCED_GROUPS: ReadonlyArray<{ title: string; help: string; k
     keys: ["stewardMaxScansPerDay", "stewardTimeoutSec"] },
   { title: "Workers", help: "Remote worker machines: how often a lost worker may re-queue its lane.",
     keys: ["workerLossMaxRequeues"] },
+  { title: "Browser verify", help: "Bound how long a browser verification may capture and how much evidence it keeps per node.",
+    keys: ["verifyTimeoutSec", "verifyKeepPerNode"] },
 ];
 
 /** Deliberately not rendered: kept in RUN_NUMBER_SPECS/server defaults, never PUT by the UI. */
@@ -46,6 +48,7 @@ export const RUN_HIDDEN_KEYS: readonly Key[] = [
 const DROP_LABEL_PREFIX = new Set<Key>([
   "readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles",
   "overviewMaxFiles", "detailMaxFiles", "diffSourceChars", "automationMaxRunsPerDay", "stewardMaxScansPerDay", "stewardTimeoutSec", "workerLossMaxRequeues",
+  "verifyTimeoutSec", "verifyKeepPerNode",
 ]);
 
 export function runFieldInfo(key: Key): { label: string; help: string } {

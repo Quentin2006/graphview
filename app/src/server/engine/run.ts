@@ -52,21 +52,22 @@ import { escalationText, graphPrBody, graphPrInstructions, graphPrMessage, revie
 import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
-  attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
-  ensureGraphBranchAt, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
+  deleteGraphBranches,
+  ensureGraphBranchAt, mergeIntoTarget, preserveRef, pruneRunRefs, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
+import { LocalLaneBackend } from "./lanebackend.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
 import {
   createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
 } from "./github.ts";
 import {
-  attachLaneContainer, cachedPodman, canonicalMountPath, containerFingerprint, detectPodman, ensureImage, laneContainerName, laneContainerStatus,
-  listGraphviewContainers, reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner,
+  cachedPodman, canonicalMountPath, containerFingerprint, detectPodman, ensureImage, laneContainerName, laneContainerStatus,
+  listGraphviewContainers, reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, systemPodmanRunner,
   type BuildRunArgsInput, type CliRunner, type LaneHandle, type LaneInspection,
 } from "./podman.ts";
 import {
-  getNodeFileRoots, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, setNodeFileRoots,
+  getNodeFileRoots, setNodeFileRoots,
 } from "./confined.ts";
 import { projectId } from "./paths.ts";
 import { raise, type RaiseKind } from "./raise.ts";
@@ -1832,6 +1833,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     : testMode() && process.env.GV_TEST_FAKE_PODMAN === "missing"
       ? fakePodmanFactory({ unavailable: true }).runner : undefined;
   const podmanRunner = opts.podmanRunner ?? fakePodmanRunner ?? systemPodmanRunner;
+  const laneBackend = new LocalLaneBackend(gitRunner, podmanRunner);
   const shortHash = projectId(projectDir).slice(0, 8);
   const bundledDockerfile = opts.bundledDockerfile ?? new URL("../../../docker/Dockerfile", import.meta.url).pathname;
   /** (graph, lane id) → live container handle. Survives node boundaries; reattached by label after a restart.
@@ -2870,7 +2872,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const containerName = laneContainerName(shortHash, name, lane);
       const status = await laneContainerStatus(containerName, podmanRunner);
       let restartError: string | undefined;
-      let handle = status === null ? null : laneHandles.get(laneKey(name, lane)) ?? await attachLaneContainer(containerName, podmanRunner);
+      let handle = status === null ? null : laneHandles.get(laneKey(name, lane)) ?? await laneBackend.attachContainer(containerName);
       // Image/env/fingerprint resolve on every call: a changed Dockerfile (committed text when
       // threaded, else the lane clone's file), env file, mounts or ports recreate the container.
       let dockerfileText = laneOpts?.dockerfileText;
@@ -2893,18 +2895,18 @@ export function createRunEngine(opts: RunEngineOptions): {
         const stored = (await readRun(name))?.lanes?.[lane]?.fingerprint;
         if (stored !== fingerprint) {
           configNote = `Recreated ${containerName}: its configuration changed (image, mounts, env file or ports); running processes were stopped`;
-          await handle.remove().catch(() => {});
+          await laneBackend.remove(handle).catch(() => {});
           laneHandles.delete(laneKey(name, lane));
           handle = null;
         }
       }
       if (handle && status !== "running") {
-        try { await handle.start(); }
-        catch (err) { restartError = (err as Error).message; await handle.remove(); handle = null; }
+        try { await laneBackend.start(handle); }
+        catch (err) { restartError = (err as Error).message; await laneBackend.remove(handle); handle = null; }
       }
       if (!handle) {
         await ensureEnvFileIgnored();
-        const started = await startLaneContainer({ ...runInput, runner: podmanRunner });
+        const started = await laneBackend.startContainer(runInput);
         if (!started.ok) throw new Error(started.error);
         handle = started.handle;
         await harness.commit(async (tx) => {
@@ -2945,10 +2947,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!rec || !checkpointable(rec)) return null;
     if (kind === "start" && rec.checkpointStartSha) return rec.checkpointStartSha;
     const attempt = Math.max(1, rec.attempt);
-    const committed = await createCheckpointCommit({
+    const committed = await laneBackend.checkpoint({
       laneDir: rec.workspaceDir,
       message: `graphview checkpoint: ${nodeId} attempt ${attempt} ${kind}`,
-      runner: gitRunner,
     }).catch(() => null);
     if (!committed?.ok) {
       console.warn(`[graphview] graph "${name}": ${kind} checkpoint for node "${nodeId}" failed: ${committed && !committed.ok ? committed.error : "git runner error"}`);
@@ -2978,7 +2979,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const base = (parentHeads[0] ? await tip(parentHeads[0]) : null) ?? doc.graphStart ?? headRef(graphBranchOf(name));
     const previousOwner = priorLaneOwner(doc, lane);
     const branch = rec.branch ?? previousOwner?.branch ?? (graph.edges.some((e) => e.fork && e.to === nodeId) ? `gv/${name}/f/${nodeId}` : `gv/${name}/l/${lane}`);
-    const attached = await attachLaneClone({ hostRepo: projectDir, laneDir: dir, branch, from: base, runner: gitRunner, reattach: Boolean(rec.branch || previousOwner?.branch) });
+    const attached = await laneBackend.attachClone({ hostRepo: projectDir, laneDir: dir, branch, from: base, reattach: Boolean(rec.branch || previousOwner?.branch) });
     if (!attached.ok) return attached;
 
     const prior = doc.lanes[lane];
@@ -3017,7 +3018,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       for (const ref of parentHeads) {
         const sha = await tip(ref);
         if (!sha || await contains(sha, "HEAD", dir)) continue;
-        const merged = await mergeInLane(dir, ref, gitRunner);
+        const merged = await laneBackend.merge(dir, ref);
         if (!merged.ok) {
           if (!merged.conflicted.length) return { ok: false, error: merged.error };
           // Defer into this node's own conversation, like a join resolver, instead of holding it
@@ -3070,8 +3071,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       (!opts.serverId || !x.labels["graphview.server"] || x.labels["graphview.server"] === opts.serverId))) {
       const lane = c.labels["graphview.lane"];
       const cached = lane ? laneHandles.get(laneKey(name, lane)) : undefined;
-      const handle = (cached?.name === c.name ? cached : undefined) ?? await attachLaneContainer(c.name, podmanRunner).catch(() => null);
-      if (handle) { await handle.stop().catch(() => {}); await handle.remove().catch(() => {}); }
+      const handle = (cached?.name === c.name ? cached : undefined) ?? await laneBackend.attachContainer(c.name).catch(() => null);
+      if (handle) { await laneBackend.stop(handle).catch(() => {}); await laneBackend.remove(handle).catch(() => {}); }
       else await podmanRunner(["rm", "-f", c.name], { timeoutMs: 60_000 }).catch(() => undefined);
       removed.add(c.name);
       if (lane) laneHandles.delete(laneKey(name, lane));
@@ -3104,7 +3105,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
     signal?.throwIfAborted();
     const argv = ["bash", "-lc", command];
-    const execute = (container: LaneHandle) => container.exec(argv, { cmd: argv, timeoutMs, signal, onOutput, cwd: rec.workspaceDir });
+    const execute = (container: LaneHandle) => laneBackend.exec(container, argv, { cmd: argv, timeoutMs, signal, onOutput, cwd: rec.workspaceDir });
     let result = await execute(handle);
     if (result.code === 125 && !result.killed && /container state improper|no (?:such )?container|container .*not running/i.test(result.out)) {
       // Podman never started this command: the container stopped between the probe and exec.
@@ -3225,7 +3226,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const current = await gitRunner(["symbolic-ref", "--quiet", "HEAD"], rec.workspaceDir, undefined, { lane: true });
     if (!current.ok || current.stdout.trim() !== headRef(rec.branch))
       return { ok: false as const, error: `Return to your lane branch ${rec.branch} before submitting.` };
-    const committed = await commitAll({ laneDir: rec.workspaceDir, message: `Graphview: ${name}/${nodeId}\n\n${summary}`, runner: gitRunner });
+    const committed = await laneBackend.commit({ laneDir: rec.workspaceDir, message: `Graphview: ${name}/${nodeId}\n\n${summary}` });
     if (!committed.ok) return committed;
     // The accepted tree is a checkpoint boundary (clean here, so this records HEAD as last).
     await checkpointLane(name, nodeId, "submit");
@@ -3237,7 +3238,7 @@ export function createRunEngine(opts: RunEngineOptions): {
    *  no live edge never hands its lane to a child, so the lane is terminal and must reach the graph branch. */
   async function publishLaneHead(name: string, nodeId: string, rec: NodeRunRec, force = false) {
     if (!rec.lane || !rec.branch) return { ok: true as const };
-    const fetched = await fetchToHost({ hostRepo: projectDir, laneDir: rec.workspaceDir, branch: rec.branch, runner: gitRunner });
+    const fetched = await laneBackend.publish({ hostRepo: projectDir, laneDir: rec.workspaceDir, branch: rec.branch });
     if (!fetched.ok) return fetched;
     await captureAccepted(name, nodeId, fetched.sha);
     const graph = await readGraph(name);
@@ -3572,7 +3573,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const child = subagentChildren.get(id);
       if (child) {
         try {
-          return text(await nodeReadFile(id, String(a.path), a.offset, a.limit, child.cwd));
+          return text(await laneBackend.readFile(id, String(a.path), a.offset, a.limit, child.cwd));
         } catch (e) { return text(`error: ${(e as Error).message}`, true); }
       }
       // Host reviewer: confined to the reviewed node's workspace (roots set by defaultHostReview),
@@ -3580,7 +3581,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const hostReview = hostReviews.get(id);
       if (hostReview) {
         try {
-          return text(await nodeReadFile(id, String(a.path), a.offset, a.limit, hostReview.cwd));
+          return text(await laneBackend.readFile(id, String(a.path), a.offset, a.limit, hostReview.cwd));
         } catch (e) { return text(`error: ${(e as Error).message}`, true); }
       }
       const where = await lookupNode(id);
@@ -3594,7 +3595,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         const ref = (await api.agent(context ?? ctx)).model as ModelRef | undefined;
         const model = ref && opts.models ? opts.models.getModel(ref.provider, ref.modelId) : undefined;
         const canSee = !!model?.input.includes("image");
-        const r = await nodeReadFileOrImage(id, String(a.path), a.offset, a.limit,
+        const r = await laneBackend.readFileOrImage(id, String(a.path), a.offset, a.limit,
           canSee ? { canSee: true } : { canSee: false, model: ref ? formatModel(ref) : "(unknown)" }, rec?.workspaceDir);
         if (r.type === "text") return text(r.text);
         // The same shape pi-durable's own read tool returns for an image.
@@ -3613,7 +3614,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       try {
         const w = await lookupNode(Number(api.conversationId));
         const cwd = w ? (await readRun(w.graph))?.nodes[w.node]?.workspaceDir ?? undefined : undefined;
-        return text(await nodeWriteFile(Number(api.conversationId), String(a.path), String(a.content), cwd));
+        return text(await laneBackend.writeFile(Number(api.conversationId), String(a.path), String(a.content), cwd));
       } catch (e) { return text(`error: ${(e as Error).message}`, true); }
     },
   });
@@ -3630,7 +3631,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         const w = await lookupNode(Number(api.conversationId));
         const cwd = w ? (await readRun(w.graph))?.nodes[w.node]?.workspaceDir ?? undefined : undefined;
         for (const e of (a.edits ?? []) as Array<{ oldText: string; newText: string }>)
-          out += `${await nodeEditFile(Number(api.conversationId), String(a.path), e.oldText, e.newText, cwd)}\n`;
+          out += `${await laneBackend.editFile(Number(api.conversationId), String(a.path), e.oldText, e.newText, cwd)}\n`;
         return text(out);
       } catch (e) { return text(`error: ${(e as Error).message}`, true); }
     },
@@ -4460,7 +4461,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       for (const head of heads[root] ?? []) {
         const sha = await tip(head);
         if (sha && await contains(sha, "HEAD", rec.workspaceDir)) continue;
-        const result = await mergeInLane(rec.workspaceDir, head, gitRunner);
+        const result = await laneBackend.merge(rec.workspaceDir, head);
         if (!result.ok) {
           state = { ...state, conflicts: [...new Set([...state.conflicts, ...result.conflicted])] };
           await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
@@ -6082,7 +6083,7 @@ Do the work now.`;
       const pruned = await pruneRunRefs({ hostRepo: projectDir, graph: name, runner: gitRunner }).catch(() => null);
       if (pruned && !pruned.ok) console.warn(`[graphview] graph "${name}": could not prune preserved run refs: ${pruned.error}`);
       for (const [key, handle] of [...laneHandles]) {
-        if (laneKeyGraph(key) === name) { await handle.remove().catch(() => {}); laneHandles.delete(key); }
+        if (laneKeyGraph(key) === name) { await laneBackend.remove(handle).catch(() => {}); laneHandles.delete(key); }
       }
       locks.delete(name);
     }
@@ -6268,7 +6269,7 @@ Do the work now.`;
             if (c.labels["graphview.graph"] !== name || !ownProject(c) || c.labels["graphview.server"] !== (opts.serverId ?? "graphview")) continue;
             const lane = c.labels["graphview.lane"];
             if (lane && !laneHandles.has(laneKey(name, lane))) {
-              const handle = await attachLaneContainer(c.name, podmanRunner).catch(() => null);
+              const handle = await laneBackend.attachContainer(c.name).catch(() => null);
               if (handle) laneHandles.set(laneKey(name, lane), handle);
             }
           }
@@ -6555,7 +6556,7 @@ Do the work now.`;
       await abortConversation(rec, { notice: "This attempt was superseded by a Retry; Graphview restarts this node. Stop working and wait for the new attempt." });
       let freshNote: string | null = null;
       if (opts?.fresh && rec.lane && rec.branch && existsSync(join(rec.workspaceDir, ".git"))) {
-        const saved = await stashLane(rec.workspaceDir, `graphview Start fresh ${name}/${node} ${randomUUID()}`, gitRunner);
+        const saved = await laneBackend.stash(rec.workspaceDir, `graphview Start fresh ${name}/${node} ${randomUUID()}`);
         if (!saved.ok) freshNote = saved.error;
         else if (saved.sha) freshNote = `Start fresh saved uncommitted work in a recoverable stash ${saved.sha} in ${rec.workspaceDir}.`;
       }
@@ -6915,7 +6916,7 @@ Do the work now.`;
         }, ctx).catch(() => {});
       };
       try {
-        const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
+        const rewound = await laneBackend.rewind({ laneDir: rec.workspaceDir, sha: startSha });
         if (!rewound.ok) {
           // Nothing was touched in the lane: roll the claim back so the node resumes as it was.
           await endClaim();
@@ -6968,7 +6969,7 @@ Do the work now.`;
           // back when a later checkpoint holds it, clear the (now dead) claim and say what happened.
           let restore: "restored" | "failed" | "unavailable" = "unavailable";
           if (rec.checkpointLastSha && rec.checkpointLastSha !== startSha) {
-            const back = await rewindLane({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha, runner: gitRunner }).catch(() => ({ ok: false as const }));
+            const back = await laneBackend.rewind({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha }).catch(() => ({ ok: false as const }));
             restore = back.ok ? "restored" : "failed";
           }
           await endClaim();
@@ -6989,7 +6990,7 @@ Do the work now.`;
         // its next start begins a fresh conversation from the lane's current tree.
         let restored = false;
         if (rec.checkpointLastSha && rec.checkpointLastSha !== startSha) {
-          const back = await rewindLane({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha, runner: gitRunner }).catch(() => ({ ok: false as const }));
+          const back = await laneBackend.rewind({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha }).catch(() => ({ ok: false as const }));
           restored = back.ok;
         }
         if (!restored) {
@@ -7360,9 +7361,9 @@ Do the work now.`;
       const out: LaneInspection[] = [];
       for (const [lane, info] of Object.entries(doc.lanes ?? {})) {
         if (!info?.container) continue;
-        const handle = laneHandles.get(laneKey(name, lane)) ?? await attachLaneContainer(info.container, podmanRunner).catch(() => null);
+        const handle = laneHandles.get(laneKey(name, lane)) ?? await laneBackend.attachContainer(info.container).catch(() => null);
         if (!handle) continue;
-        const inspection = await handle.inspect().catch(() => null);
+        const inspection = await laneBackend.inspect(handle).catch(() => null);
         if (inspection) out.push({ ...inspection, node: info.node ?? undefined });
       }
       return out;
@@ -7429,7 +7430,7 @@ Do the work now.`;
           const lane = c.labels["graphview.lane"];
           const graphLabel = c.labels["graphview.graph"];
           if (lane && graphLabel && !laneHandles.has(laneKey(graphLabel, lane))) {
-            const handle = await attachLaneContainer(c.name, podmanRunner).catch(() => null);
+            const handle = await laneBackend.attachContainer(c.name).catch(() => null);
             if (handle) laneHandles.set(laneKey(graphLabel, lane), handle);
           }
         }

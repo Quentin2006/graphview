@@ -29,8 +29,8 @@ describe("container-isolation spec vs the code", () => {
     // The gated integration test really does assert host ownership of a file created in the mount.
     expect(podman).toContain("created-inside");
     expect(podman).toMatch(/expect\(st\.uid\)\.toBe\(uid\)/);
-    expect(doc).not.toMatch(/file-ownership[^.]*not automated/i);
-    expect(doc).toMatch(/file ownership/i);
+    expect(doc).not.toMatch(/file[-\s]ownership[^.]*not\s+automated/i);
+    expect(doc).toMatch(/file[-\s]ownership[^.]*automated/i);
     // Finish/Reopen remains the manual case.
     expect(doc).toMatch(/Finish\/Reopen[^.]*not\s+automated/i);
   });

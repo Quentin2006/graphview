@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseCliArgs, parseDuration, parseGoal } from "./args.ts";
@@ -7,8 +8,9 @@ import {
   ApiClient, buildEnvelope, CliError, EXIT, exitCodeFor, exitReasonFor, loadConfig, resolveProjectId, settled, waitForProposal, waitForRun,
   type GraphResponse,
 } from "./client.ts";
-import { parseTaskId } from "./main.ts";
+import { createDemoEnvironment, parseTaskId, waitForDemoChild, withDemoTempDir } from "./main.ts";
 import { projectId } from "../server/engine/paths.ts";
+import { registerDirectiveModels } from "../server/engine/directive-model.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
 
 const live = (over: Partial<LiveRunState> = {}): LiveRunState => ({ status: "running", nodes: {}, inbox: [], ...over });
@@ -53,6 +55,72 @@ describe("args", () => {
 
   it("refuses a goal over the server's 1 MB limit", () => {
     expect(() => parseGoal("x".repeat(1024 * 1024 + 1))).toThrow(/1 MB|1048576/);
+  });
+});
+
+describe("demo mode", () => {
+  it("isolates project, data, config, home, ports, and inherited credentials", () => {
+    const { env, configDir, dataDir } = createDemoEnvironment("/tmp/graphview-demo-test", {
+      HOME: "/home/real-user", XDG_CONFIG_HOME: "/home/real-user/.config", GRAPHVIEW_CONFIG_DIR: "/home/real-user/.config/graphview",
+      ANTHROPIC_API_KEY: "secret", OPENAI_API_KEY: "secret", GRAPHVIEW_TOKEN: "secret", PATH: "/usr/bin",
+    });
+    expect(env).toMatchObject({
+      PROJECT_DIR: "/tmp/graphview-demo-test", GRAPHVIEW_DATA_DIR: dataDir, GRAPHVIEW_CONFIG_DIR: configDir,
+      GRAPHVIEW_DEMO: "1", GRAPHVIEW_TAILSCALE: "0", PORT: "0", HOME: "/tmp/graphview-demo-test",
+      XDG_CONFIG_HOME: configDir, XDG_DATA_HOME: dataDir, PATH: "/usr/bin",
+    });
+    expect(env).not.toHaveProperty("ANTHROPIC_API_KEY");
+    expect(env).not.toHaveProperty("OPENAI_API_KEY");
+    expect(env).not.toHaveProperty("GRAPHVIEW_TOKEN");
+    expect(env.GRAPHVIEW_CONFIG_DIR).not.toContain("/home/real-user");
+  });
+
+  it("removes its temporary project after the child finishes", async () => {
+    let isolated = "";
+    await expect(withDemoTempDir(async (dir) => {
+      isolated = dir;
+      return 17;
+    })).resolves.toBe(17);
+    expect(existsSync(isolated)).toBe(false);
+  });
+
+  it("forwards SIGINT to the child and removes the temporary project after it exits", async () => {
+    const child = new EventEmitter() as EventEmitter & { kill: ReturnType<typeof vi.fn> };
+    child.kill = vi.fn();
+    const signals = new EventEmitter();
+    let isolated = "";
+    await withDemoTempDir(async (dir) => {
+      isolated = dir;
+      const exit = waitForDemoChild(child as any, signals as any, vi.fn() as any);
+      signals.emit("SIGINT");
+      expect(child.kill).toHaveBeenCalledWith("SIGINT");
+      child.emit("exit", 0);
+      await expect(exit).resolves.toBe(130);
+    });
+    expect(existsSync(isolated)).toBe(false);
+    expect(signals.listenerCount("SIGINT")).toBe(0);
+    expect(signals.listenerCount("SIGTERM")).toBe(0);
+  });
+
+  it("force exits if a second termination signal arrives before shutdown", () => {
+    const child = new EventEmitter() as EventEmitter & { kill: ReturnType<typeof vi.fn> };
+    child.kill = vi.fn();
+    const signals = new EventEmitter();
+    const forceExit = vi.fn(() => { throw new Error("forced"); });
+    waitForDemoChild(child as any, signals as any, forceExit as any);
+    signals.emit("SIGTERM");
+    expect(() => signals.emit("SIGTERM")).toThrow("forced");
+    expect(forceExit).toHaveBeenCalledWith(143);
+    child.emit("exit", null);
+  });
+
+  it("registers the scripted faux provider only when demo mode is enabled", () => {
+    const setProvider = vi.fn();
+    registerDirectiveModels({ setProvider }, false);
+    expect(setProvider).not.toHaveBeenCalled();
+    registerDirectiveModels({ setProvider }, true);
+    expect(setProvider).toHaveBeenCalledTimes(1);
+    expect(setProvider.mock.calls[0]?.[0].id).toBe("faux");
   });
 });
 

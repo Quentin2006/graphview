@@ -3,6 +3,13 @@ import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 
+/** Register the scripted faux provider only in an explicit demo process. */
+export function registerDirectiveModels(models: { setProvider: (provider: any) => unknown }, enabled: boolean,
+  architect?: (ctx: { messages: Message[] }) => ReturnType<typeof fauxAssistantMessage> | Promise<ReturnType<typeof fauxAssistantMessage>>): void {
+  if (!enabled) return;
+  for (const provider of directiveModels(architect).models.getProviders()) models.setProvider(provider);
+}
+
 /** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PICK branch|reason; VERDICT approve|summary; SUBMIT. */
 export function directiveModels(architect?: (ctx: { messages: Message[] }) => ReturnType<typeof fauxAssistantMessage> | Promise<ReturnType<typeof fauxAssistantMessage>>) {
   const faux = fauxProvider();

@@ -45,6 +45,7 @@ import { buildExportBundle } from "./export.ts";
 import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
 import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
+import { runtimeStatuses } from "./engine/runtimes.ts";
 import { runDoctor, type DoctorSeams } from "./doctor.ts";
 import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
@@ -54,6 +55,7 @@ import { analyzeLanes } from "../shared/lanes.ts";
 import { fetchGraphFromUrl } from "./url-import.ts";
 import { collectFleetInbox } from "./fleet-inbox.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
+import { removeSecret, secretNames, setSecret } from "./engine/secrets.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
@@ -1298,7 +1300,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       }
       let body: unknown;
       try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
-      const result = validateGraph(body);
+      const result = validateGraph(body, { defaultRuntime: settings?.get().defaultNodeRuntime });
       if (!result.ok) return c.json({ errors: result.errors }, 400);
       const graph = result.graph;
       if (graph.name !== name) return c.json({ errors: [`graph.name must be "${name}"`] }, 400);
@@ -1800,6 +1802,22 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return openStream(c, async (emit) => engine.watch(conversationId, (e) => emit(e.type, e)));
     });
 
+    // Project secrets: names only on read; values are write-only (never echoed back).
+    api.get("/secrets", async (c) => c.json({ names: secretNames(projectDir) }));
+    api.put("/secrets/:name", async (c) => {
+      const name = c.req.param("name");
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const value = (body as { value?: unknown } | null)?.value;
+      const problem = setSecret(projectDir, name, typeof value === "string" ? value : "");
+      if (problem) return c.json({ errors: [problem] }, 400);
+      return c.json({ name });
+    });
+    api.delete("/secrets/:name", async (c) => {
+      if (!removeSecret(projectDir, c.req.param("name"))) return c.json({ errors: ["no such secret"] }, 404);
+      return c.json({ ok: true });
+    });
+
   return api;
 }
 
@@ -1926,6 +1944,8 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     });
   });
 
+  app.get("/api/runtimes", async (c) => c.json({ runtimes: await runtimeStatuses(c.req.query("refresh") === "1") }));
+
   // Environment doctor: one report of the tools, paths, project repo and optional services.
   app.get("/api/doctor", async (c) => {
     const requested = c.req.query("project");
@@ -1940,7 +1960,10 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     }));
   });
 
-  if (settings) setIsolationSettingsProvider(() => settings.settings.isolation());
+  if (settings) setIsolationSettingsProvider(() => {
+    const runtime = settings.settings.nodeRuntime();
+    return { ...settings.settings.isolation(), ...(runtime ? { defaultNodeRuntime: runtime } : {}) };
+  });
 
   app.get("/api/projects", async (c) => c.json(await registry.list()));
 

@@ -262,6 +262,8 @@ export async function lockOrigin(targetOrigin: string, opts: OriginLockOptions =
       up.pipe(res);
     });
     upstream.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    // A client that resets mid-request must not leave the upstream request open.
+    res.on("close", () => upstream.destroy());
     req.pipe(upstream);
   };
 
@@ -269,6 +271,10 @@ export async function lockOrigin(targetOrigin: string, opts: OriginLockOptions =
   // WebSockets are tunnelled with CONNECT: only the target origin may be reached. A refused CONNECT is recorded
   // like any other block (an https redirect hop only appears here, never at the route layer).
   server.on("connect", (req: IncomingMessage, socket: Socket, head: Buffer) => {
+    let upstream: Socket | undefined;
+    // The client (Chromium) can reset the connection at any moment, including right after a refused CONNECT:
+    // an unhandled 'error' here would take down the whole server.
+    socket.on("error", () => { upstream?.destroy(); socket.destroy(); });
     const authority = splitAuthority(req.url);
     const url = authority ? `https://${authority.host}:${authority.port}/` : undefined;
     // In a browser, Chromium's own background services also CONNECT through the proxy; only a hop it was
@@ -279,14 +285,19 @@ export async function lockOrigin(targetOrigin: string, opts: OriginLockOptions =
       socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       return;
     }
-    const upstream = netConnect(authority.port, authority.host, () => {
+    upstream = netConnect(authority.port, authority.host, () => {
       socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head.length) upstream.write(head);
-      upstream.pipe(socket);
-      socket.pipe(upstream);
+      if (head.length) upstream!.write(head);
+      upstream!.pipe(socket);
+      socket.pipe(upstream!);
     });
     upstream.on("error", () => socket.destroy());
-    socket.on("error", () => upstream.destroy());
+  });
+  // A client that sends garbage or resets mid-request must not surface as an unhandled socket error.
+  server.on("clientError", (_error, socket) => {
+    socket.on("error", () => {});
+    if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    else socket.destroy();
   });
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const port = (server.address() as AddressInfo).port;

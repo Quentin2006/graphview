@@ -5,13 +5,14 @@ import type {
   CustomEndpoint, EndpointApi, EndpointModel, HostReview, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
 } from "./settingsApi.ts";
 import {
-  answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getDoctor, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
-  endpointProbeInput, listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
+  answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, deleteSecret, getDoctor, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
+  endpointProbeInput, listAutomationTemplates, listAutomations, listSecrets, probeEndpoint, putProviderKey, putRunSettings, putSecret, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
 } from "./settingsApi.ts";
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import type { DoctorReport } from "../shared/doctor.ts";
 import { checkAutomation } from "../shared/automations.ts";
 import { HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
+import { RUNTIME_IDS, RUNTIME_LABELS, type RuntimeId } from "../shared/runtime.ts";
 import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { useEscapeClose } from "./modalEscape.ts";
@@ -25,7 +26,7 @@ import { globalSkills, projectSkills, skillsErrText, type ProjectSkillsApi } fro
 import { projectKnowledge, knowledgeErrText, type KnowledgeEntry, type KnowledgeInput } from "./knowledgeApi.ts";
 import "./settings.css";
 
-type Tab = "models" | "run" | "containers" | "doctor" | "skills" | "knowledge" | "automations" | "appearance";
+type Tab = "models" | "run" | "containers" | "doctor" | "secrets" | "skills" | "knowledge" | "automations" | "appearance";
 /** Legacy "accounts"/"endpoints" deep links stay accepted (untouched callers still pass them)
  *  and normalize to the Models tab below; they are not rail tabs any more. */
 export type SettingsTab = Tab | "accounts" | "endpoints";
@@ -168,6 +169,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
     { id: "run", label: "Run limits", keywords: "limits attempts host gate tokens budget token timeout parallel check resume" },
     { id: "containers", label: "Runtime & Git", keywords: "runtime git pr backend github podman containers pr pull request" },
     { id: "doctor", label: "Doctor", keywords: "doctor environment diagnostics node git podman port dirs project repo tailscale health check" },
+    { id: "secrets", label: "Secrets", keywords: "secrets env environment variables project store" },
     { id: "skills", label: "Skills", keywords: "skills instructions global project markdown" },
     { id: "knowledge", label: "Knowledge", keywords: "knowledge constitution rules facts context agents.md claude.md import" },
     // Automations belong to one project: only offered when the dialog has a project context.
@@ -232,6 +234,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
           </div> : activeTab === "run" && <div className="set-note">{settings ? "Run settings are unavailable." : "Loading settings…"}</div>}
           {activeTab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
           {activeTab === "doctor" && <DoctorTab projectId={projectId} />}
+          <div hidden={activeTab !== "secrets"}><SecretsTab projectId={projectId ?? null} /></div>
           <div hidden={activeTab !== "skills"}><SkillsTab currentProject={projectId ?? null} /></div>
           <div hidden={activeTab !== "knowledge"}><KnowledgeTab currentProject={projectId ?? null} /></div>
           {projectId && <div hidden={activeTab !== "automations"}><AutomationsTab projectId={projectId} projectName={projectName} /></div>}
@@ -1151,6 +1154,13 @@ function ContainersTab({ settings, onSettings }: {
       <PodmanCard />
       {!settings && <div className="set-note">Loading settings…</div>}
       {settings && <>
+        <div className="set-row" id="settings-default-runtime">
+          <div className="set-row-label"><div className="set-row-name">Default agent runtime</div><div className="set-help">New and unconfigured agent nodes use Pi by default.</div></div>
+          <div className="set-row-ctl"><select aria-label="Default agent runtime" value={settings.defaultNodeRuntime ?? "pi"} disabled={!!saving}
+            onChange={(e) => void save({ defaultNodeRuntime: e.target.value as RuntimeId })}>
+            {RUNTIME_IDS.map((id) => <option key={id} value={id}>{RUNTIME_LABELS[id]}</option>)}
+          </select></div>
+        </div>
         <div className="set-row" id="settings-pr-backend" style={{ scrollMarginTop: 12 }}>
           <div className="set-row-label">
             <div className="set-row-name">PR backend</div>
@@ -1462,6 +1472,64 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
  * Skills are folders of markdown instructions. Globals apply everywhere; project skills replace a global
  * skill of the same name. Both lists are loaded here and refreshed after every change.
  */
+/** Project secrets: values are write-only, so the list only ever shows names. */
+function SecretsTab({ projectId }: { projectId: string | null }) {
+  const [names, setNames] = useState<string[] | null>(null);
+  const [name, setName] = useState("");
+  const [value, setValue] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const reload = useCallback(async () => {
+    try {
+      const listed = await listSecrets(projectId);
+      setNames(Array.isArray(listed?.names) ? listed.names : []);
+      setError("");
+    }
+    catch (e) { setError(settingsErrText(e)); }
+  }, [projectId]);
+  useEffect(() => { void reload(); }, [reload]);
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || !name.trim() || !value) return;
+    setBusy(true);
+    try {
+      await putSecret(projectId, name.trim(), value);
+      setName(""); setValue("");
+      await reload();
+    } catch (err) { setError(settingsErrText(err)); }
+    finally { setBusy(false); }
+  };
+  const remove = async (n: string) => {
+    try { await deleteSecret(projectId, n); await reload(); }
+    catch (e) { setError(settingsErrText(e)); }
+  };
+  return <>
+    <h3>Secrets</h3>
+    <ScopeCaption text="Stored outside the repo, in this project's data folder (mode 0600). A node only gets the secret names it declares." />
+    {error && <div className="errors">{error}</div>}
+    <form className="f" onSubmit={save}>
+      <span>Add or replace a secret</span>
+      <div className="mount-row">
+        <input className="txt" aria-label="Secret name" placeholder="NAME" value={name} onChange={(e) => setName(e.target.value)} />
+        <input className="txt" type="password" aria-label="Secret value" placeholder="value (write-only)" value={value} onChange={(e) => setValue(e.target.value)} />
+        <button type="submit" className="sm" disabled={busy || !name.trim() || !value}>Save</button>
+      </div>
+      <span className="hint">Values are never shown again after saving, and never returned by the API.</span>
+    </form>
+    {names === null ? <div className="set-note">Loading…</div>
+      : names.length === 0 ? <div className="set-note">No secrets stored yet.</div>
+        : <div className="f"><span>Stored names</span>
+            {names.map((n) => (
+              <div className="mount-row" key={n}>
+                <span className="pill">{n}</span>
+                <span className="hint">value hidden</span>
+                <button type="button" className="sm" onClick={() => void remove(n)}>Remove</button>
+              </div>
+            ))}
+          </div>}
+  </>;
+}
+
 export function SkillsTab({ currentProject }: { currentProject: string | null }) {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [project, setProject] = useState(currentProject ?? "");

@@ -131,6 +131,22 @@ describe("v1 auth", () => {
     expect((await exp(run)).status).toBe(200);
   });
 
+  it("requires admin scope to write project secrets, like every other settings write", async () => {
+    const read = (await store.create({ name: "read", scopes: ["read"] })).token;
+    const run = (await store.create({ name: "run", scopes: ["run"] })).token;
+    const admin = (await store.create({ name: "admin", scopes: ["admin"] })).token;
+    const put = (token: string, name = "DEPLOY_TOKEN") => mount().request(`/api/v1/projects/${pid()}/secrets/${name}`, {
+      method: "PUT", headers: { ...bearer(token), "content-type": "application/json" }, body: JSON.stringify({ value: "sk-test-EXAMPLE-1234567890" }),
+    });
+    expect((await put(run)).status).toBe(403);
+    expect((await put(read)).status).toBe(403);
+    expect((await put(admin)).status).toBe(200);
+    // Reads (names only) stay available to read scope.
+    const list = await mount().request(`/api/v1/projects/${pid()}/secrets`, { headers: bearer(read) });
+    expect(list.status).toBe(200);
+    expect(JSON.stringify(await list.json())).not.toContain("sk-test");
+  });
+
   it("confines a project-limited token to its project allowlist", async () => {
     const { token } = await store.create({ name: "ci", scopes: ["read"], projects: ["0000000000000000"] });
     expect((await mount().request(`/api/v1/projects/${pid()}/graphs`, { headers: bearer(token) })).status).toBe(403);

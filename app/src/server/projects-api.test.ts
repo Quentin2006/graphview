@@ -212,6 +212,21 @@ describe("projects API", () => {
     expect((await app.request("/api/fs/info?path=relative")).status).toBe(400);
   });
 
+  it("stores project secrets write-only: names are listed, values never returned", async () => {
+    const base = `/api/projects/${otherId}`;
+    const put = (name: string, value: unknown) => app.request(`${base}/secrets/${name}`, json("PUT", { value }));
+    expect((await put("DEPLOY_TOKEN", "sk-test-EXAMPLE-1234567890")).status).toBe(200);
+    const listed = await (await app.request(`${base}/secrets`)).json();
+    expect(listed).toEqual({ names: ["DEPLOY_TOKEN"] });
+    expect(JSON.stringify(listed)).not.toContain("sk-test");
+    // Per project: the same name elsewhere is not shared.
+    expect(await (await app.request(`/api/projects/${defaultId}/secrets`)).json()).toEqual({ names: [] });
+    expect((await put("bad-name", "x")).status).toBe(400);
+    expect((await put("X", "")).status).toBe(400);
+    expect((await app.request(`${base}/secrets/DEPLOY_TOKEN`, { method: "DELETE" })).status).toBe(200);
+    expect((await app.request(`${base}/secrets/DEPLOY_TOKEN`, { method: "DELETE" })).status).toBe(404);
+  });
+
   it("serves a single project when no registry is passed", async () => {
     const solo = createApp({ projectDir: defaultDir, engine: defaultFake.engine, defaultModel: model });
     const list = (await (await solo.request("/api/projects")).json()) as ProjectSummary[];

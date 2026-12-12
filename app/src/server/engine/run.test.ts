@@ -698,9 +698,72 @@ setTimeout(() => process.exit(0), 500);
       "git pull origin main", "git pull --rebase", "git cherry-pick HEAD~1", "git revert HEAD",
       "git tag -d v1", "git gc --prune=now", "git am x.patch", "git apply x.patch", "git stash",
       "git prune", "git reflog expire --expire=now --all",
+      // These write objects / commit-graph files, so block them deliberately, not by commit* accident.
+      "git commit-tree HEAD^{tree} -m x", "git commit-graph write",
     ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
     // fetch only moves remote-tracking refs; status/log/diff are read-only.
     for (const cmd of ["git fetch origin", "git status", "git log --oneline", "git diff"])
+      expect(classify(cmd).block, cmd).toBeUndefined();
+  });
+
+  it("blocks git history behind any global git options (Q-151)", () => {
+    for (const cmd of [
+      "git commit -m x",
+      "git --no-pager commit -m x",
+      "git -p commit -m x",
+      "git -P commit -m x",
+      "git --paginate commit -m x",
+      "git --no-optional-locks commit -m x",
+      "git --no-replace-objects --no-lazy-fetch commit -m x",
+      "git --no-advice push",
+      "git -C . commit -m x",
+      "git -C. commit -m x",
+      'git -C "my dir" commit -m x',
+      "git -c core.pager=cat commit -m x",
+      "git -ccore.pager=cat commit -m x",
+      "git --git-dir=.git commit -m x",
+      "git --git-dir .git commit -m x",
+      "git --work-tree=. commit -m x",
+      "git --work-tree . commit -m x",
+      "git --namespace=ns commit -m x",
+      "git --namespace ns commit -m x",
+      "git --super-prefix=pfx/ commit -m x",
+      "git --config-env=core.pager=GIT_PAGER commit -m x",
+      "git --config-env core.pager=GIT_PAGER commit -m x",
+      "git --exec-path=/usr/lib/git commit -m x",
+      "git --no-pager -C . -c core.pager=cat --git-dir=.git commit -m x",
+      "git -C . --no-pager reset --hard",
+      'bash -c "git --no-pager commit -m x"',
+      // Full shell quoting: attached values, backslash escapes and single quotes.
+      'git --git-dir="my dir" commit -m x',
+      "git --git-dir='my dir' commit -m x",
+      "git --work-tree=my\\ dir commit -m x",
+      "git -C my\\ dir commit -m x",
+      "git -c core.pager='my cat' commit -m x",
+    ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
+    // Read-only subcommands stay allowed even with global options / blocked words after them.
+    for (const cmd of [
+      "git status", "git --no-pager status", "git --no-pager log --oneline",
+      "git --no-pager log -1 commit", "git -C . diff", "git --git-dir=.git log commit",
+      "git -p fetch origin", "git --no-optional-locks fetch origin",
+      // --version/--help print and exit; the trailing word is never a subcommand.
+      "git --version commit", "git --help commit", "git -v commit", "git -h commit",
+    ]) expect(classify(cmd).block, cmd).toBeUndefined();
+  });
+
+  it("stays fast on long global-option runs and blocks every value-taking option (Q-151 review)", () => {
+    // Overlapping unbounded alternatives used to backtrack exponentially here (~4 s at 26 tokens).
+    const start = Date.now();
+    expect(classify(`git ${"--git-dir=a ".repeat(26)}status`).block).toBeUndefined();
+    expect(Date.now() - start).toBeLessThan(1000);
+    // --attr-source and --shallow-file take a separate value too; skipping it let the next word hide the subcommand.
+    for (const cmd of [
+      "git --attr-source=HEAD commit -m x",
+      "git --attr-source HEAD commit -m x",
+      "git --shallow-file=.git/shallow commit -m x",
+      "git --shallow-file .git/shallow commit -m x",
+    ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
+    for (const cmd of ["git --attr-source=HEAD status", "git --shallow-file=.git/shallow log --oneline"])
       expect(classify(cmd).block, cmd).toBeUndefined();
   });
 

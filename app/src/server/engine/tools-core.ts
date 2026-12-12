@@ -27,6 +27,7 @@ import { runSettings } from "./settings.ts";
 import type { Materialization } from "./fingerprint.ts";
 import { MAX_CHECKS, outputEvidence, outputTail } from "./evidence.ts";
 import { redactSecrets } from "../export.ts";
+import { redactKnownSecretValues } from "./secrets.ts";
 
 /** What a core returns: the text to hand back to the model, or the signal keys to park on. */
 export type ToolResult = { text: string; isError?: boolean } | { park: unknown[] };
@@ -88,7 +89,7 @@ export interface NodeToolHost {
   serialize<T>(key: string, work: () => Promise<T>): Promise<T>;
   checkTimeoutMs(): number;
   classify(command: string): Classified;
-  nodeIsolation(node: GraphNode): "container" | "host";
+  nodeIsolation(node: GraphNode, graph?: Graph | null): "container" | "host";
   legacyHostTests(): boolean;
   testMode(): boolean;
   nap(ms: number): Promise<unknown>;
@@ -243,7 +244,9 @@ export class NodeToolService {
         return text("This submission is no longer active.", true);
       if (r.route !== null) return text(`Already recorded route ${r.route}. Stop here.`);
       r.route = route;
-      r.routeReason = args.reason;
+      // Stored verbatim this outlives every redacted read and flows into handoffs: scrub at the
+      // write, like submit summaries in markDone.
+      r.routeReason = redactKnownSecretValues(String(args.reason));
       return text(`Accepted route ${route}. Stop here.`);
     }, context);
   }
@@ -307,12 +310,12 @@ export class NodeToolService {
         const r = d.nodes[where.node];
         if (!r || r.seq !== rec.seq) return;
         r.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
-        r.evidence.checks.push({ command, exitCode: result.code, durationMs: Math.max(0, Date.now() - started), outputTail: outputTail(String(redactSecrets(result.out))) });
+        r.evidence.checks.push({ command: String(redactSecrets(command)), exitCode: result.code, durationMs: Math.max(0, Date.now() - started), outputTail: outputTail(String(redactSecrets(result.out))) });
         if (r.evidence.checks.length > MAX_CHECKS) r.evidence.checks.splice(0, r.evidence.checks.length - MAX_CHECKS);
       }, context);
     };
 
-    const isolation = rec.isolation ?? nodeIsolation(node);
+    const isolation = rec.isolation ?? nodeIsolation(node, graph);
     // Container nodes have no command gate and no graph lock; checks run inside the lane container.
     // Milestone checks run in an ephemeral container, but fall back to the host only through this
     // same gate (below), so they always take it.
@@ -724,7 +727,9 @@ export class NodeToolService {
         const current = d.nodes[where.node];
         if (current?.status !== "running" || current.seq !== rec.seq) return;
         const checks = current.evidence?.checks ?? [];
-        current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && checks.at(-1)?.command === node.output.check && checks.at(-1)?.exitCode === 0)) };
+        // The stored check is redacted, so compare it to the redacted form of the raw check.
+        const storedCheck = node.output.check ? String(redactSecrets(node.output.check)) : null;
+        current.evidence = { checks, ...captured, verified: captured.verified && (!storedCheck || (checks.length > 0 && checks.at(-1)?.command === storedCheck && checks.at(-1)?.exitCode === 0)) };
         markDone(d, where.node, args.summary, files, materialization ?? null);
       }, context);
       await fireLifecycleHook("node_done", name, where.node);

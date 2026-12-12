@@ -12,7 +12,7 @@ const fpOf = (r: { ok: true; fp: string } | { ok: false; reason: string }): stri
 
 const spec = (over: Partial<SpecFpInput> = {}): SpecFpInput => ({
   kind: "agent", title: "build", prompt: "do it", inputFiles: [], outputFiles: ["out.txt"], check: null,
-  join: null, condition: null, isolation: "container", mounts: [], model: "prov/m",
+  join: null, condition: null, isolation: "container", mounts: [], secrets: [], model: "prov/m",
   skills: [], unknownSkills: [], architectSkills: [], container: { image: "img", dockerfile: "df", envFile: "env" },
   ...over,
 });
@@ -50,6 +50,7 @@ describe("specFingerprint", () => {
       ["condition", { condition: { routes: [{ name: "yes", description: "go" }], default: "yes" } }],
       ["isolation", { isolation: "host" }],
       ["mounts", { mounts: [{ path: "/tmp/x", mode: "ro" }] }],
+      ["secrets", { secrets: ["DEPLOY_TOKEN"] }],
       ["model", { model: "prov/other" }],
       ["skills", { skills: [{ name: "review", sha256: "abc" }] }],
       ["architectSkills", { architectSkills: ["design"] }],
@@ -57,9 +58,9 @@ describe("specFingerprint", () => {
     ];
     for (const [what, change] of changes) expect(fpOf(specFingerprint(spec(change))), what).not.toBe(base);
   });
-  it("is insensitive to mount and skill order", () => {
-    const a = spec({ mounts: [{ path: "/a", mode: "ro" }, { path: "/b", mode: "rw" }], skills: [{ name: "x", sha256: "1" }, { name: "y", sha256: "2" }] });
-    const b = spec({ mounts: [{ path: "/b", mode: "rw" }, { path: "/a", mode: "ro" }], skills: [{ name: "y", sha256: "2" }, { name: "x", sha256: "1" }] });
+  it("is insensitive to mount, skill and secret order", () => {
+    const a = spec({ mounts: [{ path: "/a", mode: "ro" }, { path: "/b", mode: "rw" }], skills: [{ name: "x", sha256: "1" }, { name: "y", sha256: "2" }], secrets: ["A", "B"] });
+    const b = spec({ mounts: [{ path: "/b", mode: "rw" }, { path: "/a", mode: "ro" }], skills: [{ name: "y", sha256: "2" }, { name: "x", sha256: "1" }], secrets: ["B", "A"] });
     expect(fpOf(specFingerprint(a))).toBe(fpOf(specFingerprint(b)));
   });
   it("includes Architect-only skill names, order-independently", () => {

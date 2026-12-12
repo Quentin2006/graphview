@@ -1,20 +1,38 @@
 import picomatch from "picomatch";
 import type { Egress, Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount, SubgraphExit } from "./types.ts";
 import { SKILL_NAME_RE } from "./skills.ts";
+import { RUNTIME_ID_LIST, isRuntimeId, type RuntimeId } from "./runtime.ts";
 import { RUN_SETTINGS_KEYS } from "./settings.ts";
 import { EXTENSION_CONFIG_MAX_CHARS, EXTENSION_ID_RE, isExtKind, parseExtKind, validateConfigValue, type KindRegistry } from "./extensions.ts";
 
 export type { ConditionRoute, ConditionSpec, NodeKind } from "./types.ts";
 export type ValidationResult = { ok: true; graph: Graph } | { ok: false; errors: string[] };
 
-/** Optional extension registry: without one, only builtin kinds exist (every current caller). */
+/** Optional extension registry and runtime defaults: without one, only builtin kinds exist and no default runtime is known. */
 export interface ValidateOptions {
   kinds?: KindRegistry;
+  /** The settings' default runtime, used when neither the node nor the graph names one. */
+  defaultRuntime?: RuntimeId;
 }
 
 /** The effective isolation of a node: omitted means container. */
 export function effectiveIsolation(node: GraphNode): Isolation {
   return node.isolation ?? "container";
+}
+
+/** The runtime a node runs with: node -> graph -> settings default -> pi. */
+export function effectiveRuntime(node: Pick<GraphNode, "runtime">, graph?: Pick<Graph, "defaultRuntime"> | null, settingsDefault?: RuntimeId): RuntimeId {
+  return node.runtime ?? graph?.defaultRuntime ?? settingsDefault ?? "pi";
+}
+
+/** The first agent node that would run an external runtime with host isolation, if any (external runtimes are container-only). */
+export function hostExternalRuntime(graph: Pick<Graph, "nodes" | "defaultRuntime">, settingsDefault?: RuntimeId): string | undefined {
+  for (const n of graph.nodes) {
+    if (nodeKind(n) !== "agent") continue;
+    if (effectiveRuntime(n, graph, settingsDefault) === "pi") continue;
+    if (effectiveIsolation(n) === "host") return n.id;
+  }
+  return undefined;
 }
 
 /** The effective network egress of a node: omitted means open. */
@@ -40,6 +58,8 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
 
 /** Simple, safe node ids: no dots, slashes, tildes, carets or spaces. */
 export const NODE_ID_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+/** Secrets are env names: the store keys and the names a node declares. */
+export const SECRET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**
  * The node's kind id as written: an absent `kind` means "agent", and an extension kind keeps its
@@ -504,6 +524,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
   if (typeof g.goal !== "string") errors.push("goal must be a string");
   if (!Number.isInteger(g.version) || (g.version as number) < 1) errors.push("version must be a positive integer");
   if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
+  if (g.defaultRuntime !== undefined && !isRuntimeId(g.defaultRuntime)) errors.push(`defaultRuntime must be one of ${RUNTIME_ID_LIST}`);
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
   if (g.services !== undefined) checkServices(g.services, errors);
   checkNoRunSettings(g, "graph", errors, ["parallelCap"]);
@@ -530,6 +551,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
       if (typeof n.title !== "string" || !n.title.trim()) errors.push(`${w}: title must be a non-empty string`);
       if (typeof n.prompt !== "string" || (((n.kind ?? "agent") === "agent") && !n.prompt.trim())) errors.push(`${w}: prompt must be a string`);
       if (n.model !== undefined && typeof n.model !== "string") errors.push(`${w}: model must be a string`);
+      if (n.runtime !== undefined && !isRuntimeId(n.runtime)) errors.push(`${w}: runtime must be one of ${RUNTIME_ID_LIST}`);
 
       for (const f of REMOVED_NODE_FIELDS)
         if (n[f] !== undefined)
@@ -582,6 +604,9 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
       if (n.model !== undefined && kind === "subgraph") errors.push(`${w}: model is not allowed on subgraph nodes`);
       if (n.isolation !== undefined && kind !== "agent")
         errors.push(`${w}: isolation is only allowed on agent nodes (kind is "${kindId}")`);
+      if (n.runtime !== undefined && kind !== "agent") errors.push(`${w}: runtime is only allowed on agent nodes (kind is "${kind}")`);
+      const runtime = isRuntimeId(n.runtime) ? n.runtime : isRuntimeId(g.defaultRuntime) ? g.defaultRuntime : opts.defaultRuntime;
+      if (runtime !== undefined && runtime !== "pi" && (n.isolation ?? "container") === "host") errors.push(`${w}: external runtimes require container isolation`);
       if (n.mounts !== undefined && kind !== "agent" && kind !== "join")
         errors.push(`${w}: mounts are only allowed on agent and join nodes (kind is "${kindId}")`);
       if (n.egress !== undefined && kind !== "agent" && kind !== "join")
@@ -594,6 +619,15 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
           errors.push(`${w}: skills must be an array of at most 20 skill names matching ^[a-z0-9][a-z0-9-]{0,63}$`);
         } else if (new Set(n.skills).size !== n.skills.length) {
           errors.push(`${w}: skills must not contain duplicates`);
+        }
+      }
+
+      if (n.secrets !== undefined) {
+        if (kind !== "agent" && kind !== "join") errors.push(`${w}: secrets are only allowed on agent and join nodes (kind is "${kindId}")`);
+        if (!Array.isArray(n.secrets) || n.secrets.length > 32 || n.secrets.some((s: unknown) => typeof s !== "string" || !SECRET_NAME_RE.test(s))) {
+          errors.push(`${w}: secrets must be an array of at most 32 environment variable names matching ^[A-Za-z_][A-Za-z0-9_]*$`);
+        } else if (new Set(n.secrets).size !== n.secrets.length) {
+          errors.push(`${w}: secrets must not contain duplicates`);
         }
       }
 
@@ -1200,7 +1234,7 @@ function bridgeErrors(n: GraphNode, child: Graph, entries: string[], exits: Subg
 }
 
 /** Recursively validate every child graph (shape, part structure, contract bridge, depth/size caps). */
-function validateSubgraphs(g: Graph, depth: number, path: string[], designIds = new Map<string, string>()): string[] {
+function validateSubgraphs(g: Graph, depth: number, path: string[], opts: ValidateOptions = {}, designIds = new Map<string, string>()): string[] {
   const errors: string[] = [];
   for (const n of g.nodes) {
     if (nodeKind(n) !== "subgraph") continue;
@@ -1218,7 +1252,7 @@ function validateSubgraphs(g: Graph, depth: number, path: string[], designIds = 
     }
     const child = spec.graph;
     const shape: string[] = [];
-    checkShape(child, shape);
+    checkShape(child, shape, opts);
     if (shape.length) { errors.push(...shape.map((e) => `${label}: ${e}`)); continue; }
     if (byteLength(JSON.stringify(child)) > SUBGRAPH_MAX_BYTES)
       errors.push(`${label}: the child graph must be at most ${SUBGRAPH_MAX_BYTES / 1024} KB serialized`);
@@ -1228,7 +1262,7 @@ function validateSubgraphs(g: Graph, depth: number, path: string[], designIds = 
     const part = validatePart(child.nodes, child.edges, entries, spec.exits);
     if (!part.ok) errors.push(...part.errors.map((e) => `${label}: ${e}`));
     errors.push(...bridgeErrors(n, child, entries, spec.exits).map((e) => `${label}: ${e}`));
-    errors.push(...validateSubgraphs(child, depth + 1, here, designIds));
+    errors.push(...validateSubgraphs(child, depth + 1, here, opts, designIds));
   }
   return errors;
 }
@@ -1260,7 +1294,7 @@ export function validateGraph(input: unknown, opts: ValidateOptions = {}): Valid
   if (!base.ok) return base;
   const g = base.graph;
   if (!g.nodes.some((n) => nodeKind(n) === "subgraph")) return base;
-  const errors = validateSubgraphs(g, 0, []);
+  const errors = validateSubgraphs(g, 0, [], opts);
   if (errors.length) return { ok: false, errors };
   const flat = flattenGraph(g);
   const caps = [...flat.problems, ...flattenedProblems(flat)];

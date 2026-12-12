@@ -2,6 +2,8 @@
 // A node without `kind` is an "agent". Limits (attempts, parallelism, timeouts...) are never graph
 // fields: they live in the global run settings (see settings.ts, RunSettings).
 
+import type { RuntimeId } from "./runtime.ts";
+
 export interface InputContract {
   /** File paths / globs this node reads. Each must be produced by an upstream node. */
   files: string[];
@@ -99,6 +101,8 @@ export interface GraphNode {
   output: OutputContract;
   /** Allowed on agent, join and condition nodes; forbidden on milestone. */
   model?: string;
+  /** Optional external runtime; omitted means Pi. Agent nodes only. */
+  runtime?: RuntimeId;
   /** Missing means "agent". An "ext:<extId>:<kindName>" kind is declared by an extension manifest. */
   kind?: NodeKindId;
   /** Extension-kind options, validated against the kind's configSchema (at most 8 KB serialized). */
@@ -111,6 +115,11 @@ export interface GraphNode {
   subgraph?: SubgraphSpec;
   /** Extra skills for this node, on top of the default skills. Agent, condition and join nodes; at most 20 distinct names. */
   skills?: string[];
+  /**
+   * Project secret names this node needs. Only these are injected into its process (agent and join
+   * nodes; at most 32). Values live outside the repo in the per-project data dir.
+   */
+  secrets?: string[];
   /** Default "container". Agent nodes only. */
   isolation?: Isolation;
   /**
@@ -158,6 +167,8 @@ export interface Graph {
   goal: string;
   version: number;
   defaultModel?: string;
+  /** Runtime inherited by nodes that do not specify one. */
+  defaultRuntime?: RuntimeId;
   nodes: GraphNode[];
   edges: GraphEdge[];
   /** At most one per kind, at most 2 total. Absent means no services (old graphs stay valid). */

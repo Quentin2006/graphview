@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveEgress, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizeEgressHost, overlaps, routeEdges, SUBGRAPH_MAX_BYTES, validateGraph } from "./validate.ts";
+import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveEgress, effectiveIsolation, effectiveRuntime, hostExternalRuntime, loadGraph, loopBody, mountProblem, nodeKind, normalizeEgressHost, overlaps, routeEdges, SUBGRAPH_MAX_BYTES, validateGraph } from "./validate.ts";
 import type { Egress, Graph, GraphEdge, GraphNode, NodeMount } from "./types.ts";
 import { RUN_SETTINGS_KEYS } from "./settings.ts";
 
@@ -11,8 +11,8 @@ const base = (nodes: GraphNode[], edges: [string, string][]): Graph => ({
   name: "t", goal: "g", version: 1,  nodes,
   edges: edges.map(([from, to]) => ({ from, to, label: "x" })),
 });
-const errs = (g: unknown) => {
-  const r = validateGraph(g);
+const errs = (g: unknown, context?: { defaultRuntime?: import("./runtime.ts").RuntimeId }) => {
+  const r = validateGraph(g, context);
   return r.ok ? [] : r.errors;
 };
 
@@ -963,6 +963,48 @@ describe("isolation and mounts", () => {
     expect(effectiveIsolation({ ...node("a", [], ["a.md"]), isolation: "host" })).toBe("host");
   });
 
+  it("validates runtime fields as agent-only and container-only for external runtimes", () => {
+    expect(errs(withField({ runtime: "codex" }))).toEqual([]);
+    expect(errs(withField({ runtime: "not-a-runtime" } as any)).join()).toMatch(/runtime must be one of/);
+    expect(errs(withField({ runtime: "codex", isolation: "host" })).join()).toMatch(/external runtimes require container isolation/);
+    expect(errs(withField({ kind: "join", join: { mode: "merge-all" }, runtime: "codex" })).join()).toMatch(/runtime is only allowed on agent nodes/);
+    const g = base([node("a", [], ["a.md"])], []); g.defaultRuntime = "claude-code";
+    expect(errs(g)).toEqual([]);
+    g.defaultRuntime = "broken" as any;
+    expect(errs(g).join()).toMatch(/defaultRuntime must be one of/);
+  });
+
+  it("applies the container-only rule to the runtime a node inherits from the graph", () => {
+    const inherited = base([{ ...node("a", [], ["a.md"]), isolation: "host" }], []);
+    inherited.defaultRuntime = "codex";
+    expect(errs(inherited).join()).toMatch(/external runtimes require container isolation/);
+    // A node's own runtime wins over the graph default.
+    const overridden = base([{ ...node("a", [], ["a.md"]), isolation: "host", runtime: "pi" }], []);
+    overridden.defaultRuntime = "codex";
+    expect(errs(overridden)).toEqual([]);
+  });
+
+  it("applies the container-only rule to the settings default runtime passed by the server", () => {
+    const host = base([{ ...node("a", [], ["a.md"]), isolation: "host" }], []);
+    // The settings default is the last level of node -> graph -> settings -> pi.
+    expect(validateGraph(host, { defaultRuntime: "codex" }).ok).toBe(false);
+    expect(errs(host, { defaultRuntime: "codex" }).join()).toMatch(/external runtimes require container isolation/);
+    // A node-level Pi overrides it.
+    const pi = base([{ ...node("a", [], ["a.md"]), isolation: "host", runtime: "pi" }], []);
+    expect(errs(pi, { defaultRuntime: "codex" })).toEqual([]);
+    // A graph-level Pi overrides the settings default too.
+    const graphPi = base([{ ...node("a", [], ["a.md"]), isolation: "host" }], []);
+    graphPi.defaultRuntime = "pi";
+    expect(errs(graphPi, { defaultRuntime: "codex" })).toEqual([]);
+    // effectiveRuntime is the one resolution every surface uses.
+    expect(effectiveRuntime(node("a", [], ["a.md"]), { defaultRuntime: "codex" }, "opencode")).toBe("codex");
+    expect(effectiveRuntime({ ...node("a", [], ["a.md"]), runtime: "pi" }, { defaultRuntime: "codex" }, "opencode")).toBe("pi");
+    expect(effectiveRuntime(node("a", [], ["a.md"]), null, "opencode")).toBe("opencode");
+    expect(effectiveRuntime(node("a", [], ["a.md"]))).toBe("pi");
+    expect(hostExternalRuntime(host, "codex")).toBe("a");
+    expect(hostExternalRuntime(pi, "codex")).toBeUndefined();
+  });
+
   it("rejects invalid isolation values and wrong kinds", () => {
     expect(errs(withField({ isolation: "docker" } as any)).join()).toMatch(/isolation must be "container" or "host"/);
     for (const kind of ["join", "milestone", "condition"] as const) {
@@ -1077,6 +1119,19 @@ describe("isolation and mounts", () => {
     ] as Array<[Partial<GraphNode>, RegExp]>) {
       const n = withKind(node("n", [], []), patch);
       expect(errs(base([n], [])).join()).toMatch(re);
+    }
+  });
+
+  it("validates node secrets: env names, count, duplicates and kinds", () => {
+    expect(errs(withField({ secrets: ["DEPLOY_TOKEN", "_X1"] }))).toEqual([]);
+    expect(errs(withField({ secrets: ["1BAD"] })).join()).toMatch(/environment variable names/);
+    expect(errs(withField({ secrets: ["A-B"] })).join()).toMatch(/environment variable names/);
+    expect(errs(withField({ secrets: ["A", "A"] })).join()).toMatch(/duplicates/);
+    expect(errs(withField({ secrets: Array.from({ length: 33 }, (_, i) => `S${i}`) })).join()).toMatch(/at most 32/);
+    expect(errs(withField({ secrets: "A" as any })).join()).toMatch(/secrets must be an array/);
+    for (const patch of [{ kind: "milestone" as const }, { kind: "condition" as const, condition: { routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }] } }]) {
+      const n = withKind(node("n", [], []), { ...patch, secrets: ["A"] });
+      expect(errs(base([n], [])).join()).toMatch(/secrets are only allowed on agent and join nodes/);
     }
   });
 });

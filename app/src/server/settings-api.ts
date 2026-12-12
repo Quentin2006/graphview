@@ -9,6 +9,7 @@ import {
   type ProviderStatus, type SettingsView, type TestResult,
 } from "../shared/settings.ts";
 import { HOST_REVIEWS, PR_BACKENDS, checkRunPatch, checkWorkers, WORKER_DEST_RE } from "../shared/settings.ts";
+import { isRuntimeId, type RuntimeId } from "../shared/runtime.ts";
 import type { WorkerProbeResult } from "../shared/worker-protocol.ts";
 import { endpointListHeaders, parseEndpointModelList } from "./engine/live-models-others.ts";
 import { detectPodman } from "./engine/podman.ts";
@@ -233,6 +234,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       defaultNodeModel: s.defaultNodeModel ?? null,
       titleModel: s.titleModel ?? null,
       subagentModel: s.subagentModel ?? null,
+      defaultNodeRuntime: s.defaultNodeRuntime ?? "pi",
       verifyModel: s.verifyModel ?? null,
       ...settings.isolation(),
       run: settings.run(),
@@ -259,6 +261,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     if (!b) return bad(c, "body must be a JSON object");
     const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> & {
       prBackend?: string; hostReview?: string; workers?: unknown; run?: Record<string, unknown>;
+      defaultNodeRuntime?: RuntimeId | null;
     } = {};
     const errors: string[] = [];
     for (const role of MODEL_ROLES) {
@@ -276,6 +279,10 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       if (typeof b.hostReview !== "string" || !(HOST_REVIEWS as readonly string[]).includes(b.hostReview))
         errors.push("hostReview must be ask or auto");
       else patch.hostReview = b.hostReview as import("../shared/settings.ts").HostReview;
+    }
+    if (b.defaultNodeRuntime !== undefined) {
+      if (b.defaultNodeRuntime !== null && !isRuntimeId(b.defaultNodeRuntime)) errors.push("defaultNodeRuntime is not a supported runtime");
+      else patch.defaultNodeRuntime = b.defaultNodeRuntime;
     }
     if (b.run !== undefined) {
       const checked = checkRunPatch(b.run);

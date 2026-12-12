@@ -15,6 +15,7 @@ import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntrie
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir, projectId } from "./paths.ts";
 import type { GlobalScheduler } from "./scheduler.ts";
+import { readSecretStore, rememberEnvLayerValues, rememberSecretValues, sweepNodeEnvFiles } from "./secrets.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
 import type { GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
@@ -155,6 +156,7 @@ const nodeFields = {
       criteria: opt(str({ description: "Required only for pickBy: agent." })),
     }, { description: "Required on joins only." })),
     model: opt(str({ description: "User-selected provider/modelId for an agent, condition, or join." })),
+    runtime: opt(str({ description: "Agent runtime: pi, claude-code, codex, opencode, or pi-cli." })),
     skills: opt(arr(str(), { description: "Extra non-default, non-Architect skills for agents and joins." })),
     isolation: opt(oneOf(["container", "host"], { description: "Agent only; defaults to container." })),
     mounts: opt(arr(obj({ path: str(), mode: oneOf(["ro", "rw"]), why: str() }), {
@@ -192,6 +194,7 @@ const nodeSchema = obj({
 const graphSchema = obj({
   name: str({ description: "The current graph's exact name." }),
   goal: str(),
+  defaultRuntime: opt(str({ description: "Default agent runtime; omitted means pi." })),
   version: int({ description: "Start at 1; the app assigns the stored version." }),
   services: opt(arr(obj({
     kind: oneOf(["postgres", "redis"], { description: "Preset database/cache sidecar." }),
@@ -206,6 +209,9 @@ const text = (t: string, isError = false) => ({ output: [{ type: "text" as const
 export async function createEngine(opts: EngineOptions): Promise<Engine> {
   const dataDir = opts.dataDir ?? projectDataDir(opts.projectDir);
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  // Redaction must cover stored secrets from the first read after a restart, before any node runs.
+  rememberSecretValues(Object.values(readSecretStore(opts.projectDir)));
+  rememberEnvLayerValues(opts.projectDir);
   // One process per database (Pi Durable has no cross-process locking).
   let release: () => Promise<void>;
   try {
@@ -214,6 +220,9 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     if (e instanceof LockHeldError) throw new Error(`Graphview is already running for this project (${e.message})`);
     throw e;
   }
+  // A crash mid-exec can leave a 0600 env file (with secret values) behind: we hold the lock now,
+  // so nothing live owns one.
+  sweepNodeEnvFiles(dataDir);
 
   const guarded = (fn: (a: any) => Promise<string>) => async (args: any) => {
     try {

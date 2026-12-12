@@ -1,5 +1,14 @@
 # Quickstart
 
+## Try the demo first
+
+Run `graphview --demo` to start Graphview without an API key. The server labels itself as demo mode
+and uses a deterministic faux model to propose a small welcome-page graph and complete its node.
+Open the local URL printed by the server, send any goal in the Architect chat, review and apply the
+proposal, then start the run. Demo project files, settings and run data live in a temporary directory
+and are deleted when the server exits. Press Ctrl+C to stop it.
+
+
 From install to a first finished graph in about ten minutes. For everything
 that can go wrong along the way, see [troubleshooting.md](troubleshooting.md);
 for the exact graph contract, see [node-kinds.md](node-kinds.md).

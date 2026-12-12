@@ -1,5 +1,8 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { realpathSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -14,6 +17,87 @@ import {
 const out = (text: string): void => { process.stdout.write(text.endsWith("\n") ? text : `${text}\n`); };
 const err = (text: string): void => { process.stderr.write(text.endsWith("\n") ? text : `${text}\n`); };
 const usage = (message: string): CliError => new CliError("validation", message, EXIT.usage);
+
+export interface DemoEnvironmentPaths {
+  env: NodeJS.ProcessEnv;
+  configDir: string;
+  dataDir: string;
+}
+
+/** Build an environment that cannot discover the caller's Graphview config or home credentials. */
+export function createDemoEnvironment(isolatedDir: string, parentEnv: NodeJS.ProcessEnv = process.env, port?: string): DemoEnvironmentPaths {
+  const configDir = join(isolatedDir, "config");
+  const dataDir = join(isolatedDir, "data");
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(parentEnv)) {
+    if (/(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i.test(key)) continue;
+    if (value !== undefined) env[key] = value;
+  }
+  Object.assign(env, {
+    HOME: isolatedDir,
+    USERPROFILE: isolatedDir,
+    XDG_CONFIG_HOME: configDir,
+    XDG_DATA_HOME: dataDir,
+    PROJECT_DIR: isolatedDir,
+    GRAPHVIEW_DATA_DIR: dataDir,
+    GRAPHVIEW_CONFIG_DIR: configDir,
+    GRAPHVIEW_DEMO: "1",
+    GRAPHVIEW_TAILSCALE: "0",
+    PORT: port ?? "0",
+  });
+  return { env, configDir, dataDir };
+}
+
+/** Init the demo repo with a persisted local identity, so lane commits work with no global git config. */
+export function initializeDemoRepo(isolatedDir: string, env: NodeJS.ProcessEnv = process.env): void {
+  const git = (args: string[]) => spawnSync("git", args, { env, stdio: "ignore" });
+  if (git(["init", "--quiet", isolatedDir]).status !== 0) throw new Error("could not initialize the temporary demo project");
+  for (const argv of [
+    ["-C", isolatedDir, "config", "user.name", "Graphview Demo"],
+    ["-C", isolatedDir, "config", "user.email", "demo@example.invalid"],
+    ["-C", isolatedDir, "commit", "--allow-empty", "-m", "Initialize demo project"],
+  ]) if (git(argv).status !== 0) throw new Error("could not prepare the temporary demo project");
+}
+
+/** Keep the temporary demo project alive for the child and always remove it when the child exits. */
+export async function withDemoTempDir<T>(run: (isolatedDir: string) => Promise<T>): Promise<T> {
+  const isolatedDir = await mkdtemp(join(tmpdir(), "graphview-demo-"));
+  try { return await run(isolatedDir); }
+  finally { await rm(isolatedDir, { recursive: true, force: true }); }
+}
+
+/** Forward Ctrl+C/termination to the demo server; a second signal force-exits if shutdown hangs. */
+export function waitForDemoChild(child: ChildProcess, signals: NodeJS.Process = process, forceExit: (code: number) => never = (code) => process.exit(code)): Promise<number> {
+  return new Promise((resolveExit) => {
+    let receivedSignal: NodeJS.Signals | undefined;
+    let signalCount = 0;
+    let settled = false;
+    const handlers = new Map<NodeJS.Signals, () => void>();
+    const finish = (code: number) => {
+      if (settled) return;
+      settled = true;
+      for (const [signal, handler] of handlers) signals.removeListener(signal, handler);
+      child.removeListener("exit", onExit);
+      child.removeListener("error", onError);
+      resolveExit(code);
+    };
+    const onExit = (code: number | null) => finish(receivedSignal ? (receivedSignal === "SIGINT" ? 130 : 143) : code ?? 1);
+    const onError = (error: Error) => { err(`graphview: could not start the server: ${error.message}`); finish(1); };
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      const handler = () => {
+        signalCount += 1;
+        if (signalCount === 1) {
+          receivedSignal = signal;
+          child.kill(signal);
+        } else forceExit(signal === "SIGINT" ? 130 : 143);
+      };
+      handlers.set(signal, handler);
+      signals.on(signal, handler);
+    }
+    child.once("exit", onExit);
+    child.once("error", onError);
+  });
+}
 
 const jsonFlag = (args: CliArgs): boolean => args.values.json === true;
 
@@ -354,15 +438,29 @@ async function commandToken(args: CliArgs): Promise<number> {
 async function commandServe(args: CliArgs): Promise<number> {
   const entry = fileURLToPath(new URL("../server/index.ts", import.meta.url));
   const port = typeof args.values.port === "string" ? args.values.port : undefined;
-  const child = spawn(process.execPath, [entry], { stdio: "inherit", env: { ...process.env, ...(port ? { PORT: port } : {}) } });
-  return await new Promise<number>((resolveExit) => {
-    child.on("exit", (code) => resolveExit(code ?? 1));
-    child.on("error", (e) => { err(`graphview: could not start the server: ${e.message}`); resolveExit(1); });
+  const demo = args.values.demo === true;
+  if (!demo) {
+    const child = spawn(process.execPath, [entry], { stdio: "inherit", env: { ...process.env, ...(port ? { PORT: port } : {}) } });
+    return await new Promise<number>((resolveExit) => {
+      child.on("exit", (code) => resolveExit(code ?? 1));
+      child.on("error", (e) => { err(`graphview: could not start the server: ${e.message}`); resolveExit(1); });
+    });
+  }
+  return withDemoTempDir(async (isolated) => {
+    const { env, configDir } = createDemoEnvironment(isolated, process.env, port);
+    await mkdir(configDir, { recursive: true });
+    await writeFile(join(configDir, "settings.json"), JSON.stringify({ architectModel: "faux/faux-1", defaultNodeModel: "faux/faux-1", customEndpoints: [] }, null, 2) + "\n");
+    initializeDemoRepo(isolated, env);
+    out("Graphview DEMO mode: faux model, no API key; all project and run data is temporary.");
+    const child = spawn(process.execPath, [entry], { stdio: "inherit", env });
+    return waitForDemoChild(child);
   });
 }
 
 async function dispatch(args: CliArgs): Promise<number> {
   if (args.values.help === true || args.command === "help") { out(HELP); return EXIT.ok; }
+  if (args.values.demo === true && (args.command === "" || args.command === "serve")) return commandServe(args);
+  if (args.command === "") { out(HELP); return EXIT.ok; }
   switch (args.command) {
     case "run": return commandRun(args);
     case "wait": return commandWait(args);

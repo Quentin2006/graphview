@@ -63,6 +63,10 @@ it("re-run from b runs c again when b writes a different byte", async () => {
   const again = await fixture.done();
   expect(again.nodes.c.cached).toBeUndefined();
   expect(again.nodes.c.conversationId).not.toBe(first.nodes.c.conversationId);
+  // A fresh attempt must not reuse the discarded attempt's checkpoint: a later failure would rewind
+  // to the old attempt's start and discard this attempt's work.
+  expect(first.nodes.c.checkpointStartSha).toBeTruthy();
+  expect(again.nodes.c.checkpointStartSha).not.toBe(first.nodes.c.checkpointStartSha);
 }, 60_000);
 
 it("with the setting off, run-from-here behaves exactly as before", async () => {
@@ -112,6 +116,57 @@ it("syncGraph marks a changed spec stale without restarting it, and Run invalida
   const again = await fixture.done();
   expect(again.nodes.b.conversationId).not.toBe(first.nodes.b.conversationId);
   expect(again.nodes.c.conversationId).not.toBe(first.nodes.c.conversationId);
+}, 60_000);
+
+it("re-run from b re-merges the join instead of reusing its discarded merge state", async () => {
+  setRunSettings({ incrementalRerun: true, parallelCap: 6, maxAttempts: 5 });
+  const forkJoin = graphOf([
+    container("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
+    container("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
+    container("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
+    agent("join", "", [], { kind: "join", join: { mode: "merge-all" }, output: { files: [], summary: true } }),
+  ], [
+    { from: "up", to: "left", label: "base", fork: true },
+    { from: "up", to: "right", label: "base", fork: true },
+    edge("left", "join"), edge("right", "join"),
+  ]);
+  fixture = deliveryFixture(forkJoin, directiveModels() as never);
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.done();
+  expect(first.nodes.join).toMatchObject({ status: "done" });
+  expect(first.nodes.join.mergedBranches).toEqual(["left", "right"]);
+
+  editPrompt("left", "DIRECTIVE: WRITE left2.txt|L2; SUBMIT");
+  expect((await fixture.post("/nodes/left/run-from-here", {})).status).toBe(200);
+  await until("re-run to start", async () => (await fixture.view()).status === "running" ? true : undefined);
+  const again = await fixture.done();
+  // The join is not restorable: it starts fresh, so its previous merged/branchFiles state must be gone
+  // or the new left head is never merged and the summary stays stale.
+  expect(again.nodes.join.status).toBe("done");
+  expect(again.nodes.join.summary).toContain("left2.txt");
+}, 60_000);
+
+it("an unfingerprintable spec does not invalidate a done node", async () => {
+  setRunSettings({ incrementalRerun: true, parallelCap: 2, maxAttempts: 5 });
+  fixture = deliveryFixture(chain());
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.done();
+
+  // The node's model no longer resolves: its spec cannot be fingerprinted, which is "unknown", not "changed".
+  const path = join(fixture.repo, ".graph", "delivery", "graph.json");
+  const graph = JSON.parse(readFileSync(path, "utf8"));
+  const edited = { ...graph, nodes: graph.nodes.map((n: { id: string }) => n.id === "b" ? { ...n, model: "nope/does-not-exist" } : n) };
+  writeFileSync(path, JSON.stringify(edited, null, 2));
+  const synced = await fixture.engine.run.syncGraph("delivery");
+  expect(synced.stale).not.toContain("b");
+  expect((await fixture.view()).nodes.b.status).toBe("done");
+
+  expect((await fixture.engine.run.startRun("delivery")).ok).toBe(true);
+  const again = await fixture.done();
+  expect(again.nodes.b).toMatchObject({ status: "done" });
+  expect(again.nodes.b.conversationId).toBe(first.nodes.b.conversationId);
 }, 60_000);
 
 it("Reset removes the cache pins", async () => {

@@ -3730,6 +3730,12 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.outputFiles = null;
         r.route = null;
         r.routeReason = null;
+        // The kept attempt is discarded: its checkpoints and check budget must not describe the fresh one.
+        r.checkpointStartSha = null;
+        r.checkpointLastSha = null;
+        r.lastCheckFailSha = null;
+        r.noProgressChecks = 0;
+        r.checkFailures = 0;
       }
       committed = true;
     }, ctx);
@@ -5214,6 +5220,19 @@ Do the work now.`;
               lastModelError: null,
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
+            // A kept/invalidated record is a new attempt now: the discarded attempt's checkpoints,
+            // check budget and join merge state never describe it.
+            if (prev.invalidated) {
+              const r = d.nodes[node.id];
+              r.invalidated = false;
+              r.staleReasons = [];
+              r.checkpointStartSha = null;
+              r.checkpointLastSha = null;
+              r.lastCheckFailSha = null;
+              r.noProgressChecks = 0;
+              r.checkFailures = 0;
+              delete d.joins[node.id];
+            }
             openSegmentFor(d.nodes[node.id]);
           }, context);
           await startSafely(name, node.id, kind, Number(task.id), context);

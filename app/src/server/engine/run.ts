@@ -2009,10 +2009,11 @@ export function createRunEngine(opts: RunEngineOptions): {
    * Null when dir is not a git worktree or any git command fails — an unknown digest
    * must never look like "no progress", so callers stay on the conservative path.
    * shortcut: untracked contents are capped at 64MB per file and 64MB in total;
-   * ignored entries contribute path+size+mtime for the first 20000 only. A content
-   * edit that keeps both size and mtime, an edit under an assume-unchanged flag, or
-   * a changed global excludes file is still invisible. Raise the caps if a node
-   * legitimately changes ignored artifacts between failed checks.
+   * ignored entries contribute path+size+mtime for every entry (no sampling cap:
+   * truncating past a cap would hide edits to later-sorting paths, and ls-files
+   * already lists them all — one lstat per entry is the cost). A content edit
+   * that keeps both size and mtime, an edit under an assume-unchanged flag, or
+   * a changed global excludes file is still invisible.
    */
   async function workspaceMarker(dir: string): Promise<string | null> {
     try {
@@ -2069,13 +2070,11 @@ export function createRunEngine(opts: RunEngineOptions): {
       // Ignored files are invisible to status and diff above: a node could edit .env or a
       // generated artifact and still claim noChange. ls-files lists them individually (status
       // collapses an ignored directory to the directory itself), and metadata keeps this
-      // bounded on node_modules-sized trees.
+      // cheap on node_modules-sized trees. Every entry is statted: sampling the first N
+      // would miss edits to paths sorting after them (ls-files output is sorted).
       const ignored = await gitRunner(["ls-files", "-o", "-i", "--exclude-standard", "-z"], dir, undefined, opts);
       if (!ignored.ok) return null;
-      const ignoredPaths = ignored.stdout.split("\0").filter(Boolean);
-      const MAX_IGNORED = 20_000;
-      for (const [n, path] of ignoredPaths.entries()) {
-        if (n >= MAX_IGNORED) { h.update(`ignored-truncated:${ignoredPaths.length}`); break; }
+      for (const path of ignored.stdout.split("\0").filter(Boolean)) {
         try {
           const st = await lstat(join(dir, path));
           h.update(`ignored:${path}:${st.size}:${st.mtimeMs}`);

@@ -84,6 +84,37 @@ it("rejects a no-change claim after an ignored file changed", async () => {
   expect(run.nodes.a.noChange ?? false).toBe(false);
 });
 
+// Finding: past a 20,000-entry sampling cap only the count was hashed, so an edit to an
+// ignored path sorting after the first 20,000 entries (ls-files output is sorted) was
+// invisible to a noChange claim. Every ignored entry is statted now. Node a (same lane
+// as b) seeds 20,001 ignored files in aaa-ignored/ plus zzz-ignored/out.txt ("one");
+// b's start marker captures that tree, then b rewrites only the late-sorting file
+// (same size, new mtime) and claims no change.
+it("rejects a no-change claim edited past 20,000 ignored entries in an earlier-sorting dir", async () => {
+  fixture = deliveryFixture(graphOf([
+    agent("a", "BASH bash seed.sh; SUBMIT", ["tracked.txt"]),
+    agent("b", "BASH printf 'two\\n' > zzz-ignored/out.txt; NOCHANGE Edited a late-sorting ignored file; SUBMIT", ["tracked.txt"], {
+      output: { files: ["tracked.txt"], summary: true, check: "grep -qx two zzz-ignored/out.txt" },
+    }),
+  ], [{ from: "a", to: "b", label: "work" }]));
+  writeFileSync(join(fixture.repo, ".gitignore"), "aaa-ignored/\nzzz-ignored/\n");
+  writeFileSync(join(fixture.repo, "seed.sh"), [
+    "mkdir -p aaa-ignored zzz-ignored",
+    "for i in $(seq 0 20000); do : > \"aaa-ignored/f$i.txt\"; done",
+    "printf 'one\\n' > zzz-ignored/out.txt",
+    "",
+  ].join("\n"));
+  fixture.git(["add", ".gitignore", "seed.sh"]);
+  fixture.git(["commit", "-qm", "seed ignored tree"]);
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.status).toBe("done");
+  expect(run.nodes.a.status).toBe("done");
+  expect(run.nodes.a.noChange ?? false).toBe(false);
+  expect(run.nodes.b.noChange ?? false).toBe(false);
+}, 60_000);
+
 // Finding: a check with side effects must not make a genuine abstention impossible.
 it("accepts a no-change claim when the check itself writes a file", async () => {
   fixture = deliveryFixture(graphOf([noChangeAgent("NOCHANGE Verified: the check only writes its own artifact; SUBMIT", {

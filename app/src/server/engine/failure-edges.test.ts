@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { flattenGraph, validateGraph, validatePart } from "../../shared/validate.ts";
 import type { ValidationResult } from "../../shared/validate.ts";
 import { diffGraph, diffSummaryLines } from "../../shared/graphdiff.ts";
-import { nodeFirstMessage } from "./run.ts";
+import { failedLaneDir, nodeFirstMessage } from "./run.ts";
 import { edgeStates, parentReady, reopenConsumed, routingPass } from "./condition.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 
@@ -173,6 +173,37 @@ describe("reopenConsumed", () => {
     const g = graph([node("a"), node("c")], [{ from: "a", to: "c", label: "" }]);
     expect(reopenConsumed(g, "a", { a: "done", c: "done" })).toEqual([]);
   });
+
+  it("cascades from a reopened failure handler through plain descendants into their collector", () => {
+    const g = graph(
+      [node("a"), node("b"), node("c"), node("collect", { when: "settled" })],
+      [
+        { from: "a", to: "b", label: "", on: "failure" },
+        { from: "b", to: "c", label: "" },
+        { from: "c", to: "collect", label: "" },
+      ],
+    );
+    expect(reopenConsumed(g, "a", { a: "failed", b: "done", c: "done", collect: "done" })).toEqual(["b", "c", "collect"]);
+  });
+
+  it("cascades from a reopened collector through its plain descendants", () => {
+    const g = graph(
+      [node("a"), node("collect", { when: "settled" }), node("c")],
+      [
+        { from: "a", to: "collect", label: "" },
+        { from: "collect", to: "c", label: "" },
+      ],
+    );
+    expect(reopenConsumed(g, "a", { a: "failed", collect: "done", c: "done" })).toEqual(["collect", "c"]);
+  });
+});
+
+describe("failedLaneDir", () => {
+  it("never publishes from the host checkout", () => {
+    expect(failedLaneDir(undefined, "/repo")).toBeNull();
+    expect(failedLaneDir("/repo", "/repo")).toBeNull();
+    expect(failedLaneDir("/lanes/a", "/repo")).toBe("/lanes/a");
+  });
 });
 
 describe("collector prompt", () => {
@@ -215,10 +246,19 @@ describe("part validation", () => {
     expect(r.ok).toBe(true);
   });
 
-  it("rejects a collector with no incoming edge", () => {
-    const r = validatePart([node("a", { when: "settled" })], [], ["a"], [{ node: "a" }]);
+  it("rejects a non-entry collector with no incoming edge", () => {
+    const r = validatePart([node("a"), node("c", { when: "settled" })], [], ["a"], [{ node: "a" }]);
     expect(r.ok).toBe(false);
     expect(r.errors.join("\n")).toContain("settled collector needs at least one incoming edge");
+  });
+
+  it("accepts an entry collector: it gets its parent when the part is spliced in", () => {
+    const r = validatePart(
+      [node("collect", { when: "settled" }), node("b")],
+      [{ from: "collect", to: "b", label: "" }],
+      ["collect"], [{ node: "b" }],
+    );
+    expect(r.ok).toBe(true);
   });
 
   it("rejects a failure edge carrying a route or a fork", () => {

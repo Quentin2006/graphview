@@ -1341,6 +1341,7 @@ export function validatePart(
   // validate here and then fail once spliced in.
   const canFail = new Set<NodeKind>(["agent", "condition", "join", "milestone"]);
   const hasParent = new Set(es.map((e) => e.to));
+  const entrySet = new Set(Array.isArray(entries) ? entries : []);
   for (const e of es) {
     if (e.on !== undefined && e.on !== "failure") errors.push(`edge ${e.from} → ${e.to}: on must be "failure"`);
     if (e.on !== "failure") continue;
@@ -1353,7 +1354,8 @@ export function validatePart(
       errors.push(`edge ${e.from} → ${e.to}: kind "${nodeKind(source)}" cannot fail, so it needs no failure edge`);
   }
   for (const n of nodes)
-    if (n.when === "settled" && !hasParent.has(n.id))
+    // An entry gets its parent when the part is spliced in, so it is allowed to be a parentless collector.
+    if (n.when === "settled" && !hasParent.has(n.id) && !entrySet.has(n.id))
       errors.push(`node "${n.id}": a settled collector needs at least one incoming edge`);
 
   // entries / exits must name real nodes (and exit routes must be routes the node declares)

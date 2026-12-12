@@ -247,4 +247,42 @@ describe("failure edges and settled collectors", () => {
       await fx.dispose();
     }
   }, 120_000);
+
+  it("reopens a failure handler's plain descendants and their collector when a failed source is retried", async () => {
+    oneAttempt();
+    const nodes = [
+      agent("a", "WRITE a.txt|A", ["a.txt"]), // never submits: needs-user
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+      agent("c", "WRITE c.txt|C; SUBMIT", ["c.txt"]),
+      agent("collect", "WRITE collect.txt|collected; SUBMIT", ["collect.txt"], { when: "settled" }),
+    ];
+    const edges: Graph["edges"] = [
+      { from: "a", to: "b", label: "failed", on: "failure" },
+      { from: "b", to: "c", label: "next" },
+      { from: "c", to: "collect", label: "done" },
+    ];
+    const fx = deliveryFixture(graphOf(nodes, edges));
+    try {
+      await fx.open();
+      await fx.start();
+      const first = await fx.done();
+      expect(first.nodes.a.status).toBe("needs-user");
+      expect(first.nodes.b.status).toBe("done");
+      expect(first.nodes.c.status).toBe("done");
+      expect(first.nodes.collect.status).toBe("done");
+      const finished = { b: first.nodes.b.finishedAt, c: first.nodes.c.finishedAt, collect: first.nodes.collect.finishedAt };
+      expect((await fx.post("/nodes/a/retry")).status).toBe(200);
+      const second = await fx.done();
+      // The handler, its plain child and the collector all reran on the new outcome instead of
+      // keeping results that describe the first failure.
+      expect(second.nodes.b.status).toBe("done");
+      expect(second.nodes.b.finishedAt).not.toBe(finished.b);
+      expect(second.nodes.c.status).toBe("done");
+      expect(second.nodes.c.finishedAt).not.toBe(finished.c);
+      expect(second.nodes.collect.status).toBe("done");
+      expect(second.nodes.collect.finishedAt).not.toBe(finished.collect);
+    } finally {
+      await fx.dispose();
+    }
+  }, 120_000);
 });

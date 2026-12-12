@@ -484,7 +484,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
           {kind === "agent" && <label className="f check-row">
             <input type="checkbox" checked={draft.when === "settled"}
               onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.checked) nd.when = "settled"; else delete nd.when; return nd; })} />
-            Collector: run when every parent settles (done, skipped or failed)
+            Collector: run when every parent settles (done, skipped, failed or needs-user)
           </label>}
         {(kind === "agent" || kind === "join") && (offeredSkills.length > 0 || orphanSkills.length > 0) && <div className="f"><span>Skills</span>
           {offeredSkills.map((s) => (

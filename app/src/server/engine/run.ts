@@ -197,6 +197,11 @@ export function resumeWaitMs(resumes: number, retryAfterMs: number | null = null
   return Math.max(MIN_RETRY_AFTER_MS, retryAfterMs ?? jitteredDelayMs(resumeDelay(resumes), rand));
 }
 
+/** The worktree a failed node's lane may be committed from; the host checkout is never a lane. */
+export function failedLaneDir(workspaceDir: string | undefined, projectDir: string): string | null {
+  return workspaceDir && resolve(workspaceDir) !== resolve(projectDir) ? workspaceDir : null;
+}
+
 // ---- durable shapes -----------------------------------------------------------------
 
 export const AskAnswer = defineSignal({ name: "gv.answer", version: 1, schema: obj({ text: str() }) });
@@ -3188,8 +3193,9 @@ export function createRunEngine(opts: RunEngineOptions): {
    * Best-effort: a handler still runs (with only the failure text) when this cannot be done.
    */
   async function publishFailedLane(name: string, nodeId: string, rec: NodeRunRec): Promise<void> {
-    if (!rec.lane || !rec.branch) return;
-    await commitAll({ laneDir: rec.workspaceDir ?? projectDir, message: `Graphview: ${name}/${nodeId} (failed)\n\n${rec.failure ?? ""}`, runner: gitRunner }).catch(() => undefined);
+    const dir = failedLaneDir(rec.workspaceDir, projectDir);
+    if (!rec.lane || !rec.branch || !dir) return;
+    await commitAll({ laneDir: dir, message: `Graphview: ${name}/${nodeId} (failed)\n\n${rec.failure ?? ""}`, runner: gitRunner }).catch(() => undefined);
     await publishLaneHead(name, nodeId, rec).catch(() => undefined);
   }
 

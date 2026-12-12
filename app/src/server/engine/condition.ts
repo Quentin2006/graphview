@@ -120,7 +120,8 @@ export function reopenSkipped(graph: Graph, roots: Iterable<string>, statuses: S
 /**
  * Done descendants that consumed a retried node's outcome: the failure branch it took and settled
  * collectors that gathered it (directly or through another collector). Their results describe the
- * old outcome, so a retry must rerun them instead of keeping them done.
+ * old outcome, so a retry must rerun them instead of keeping them done. Once one of them reopens,
+ * every done descendant below it consumed a changed input too, so the reset cascades.
  */
 export function reopenConsumed(graph: Graph, root: string, statuses: Statuses): string[] {
   const forward = withoutBackEdges(graph);
@@ -131,7 +132,8 @@ export function reopenConsumed(graph: Graph, root: string, statuses: Statuses): 
   for (const id of queue) {
     for (const e of forward.edges) {
       if (e.from !== id || seen.has(e.to) || statuses[e.to] !== "done") continue;
-      if (e.on !== "failure" && byId.get(e.to)?.when !== "settled") continue;
+      // The root's ordinary success descendants keep their result; below a reopened node nothing does.
+      if (id === root && e.on !== "failure" && byId.get(e.to)?.when !== "settled") continue;
       seen.add(e.to);
       reset.push(e.to);
       queue.push(e.to);

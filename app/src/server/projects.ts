@@ -44,9 +44,9 @@ export function validGitSource(value: string): boolean {
   if (/^(?:ext|file|git|http|ftp)::/i.test(value)) return false;
   try {
     const parsed = new URL(value);
-    return (parsed.protocol === "https:" || parsed.protocol === "ssh:") && !!parsed.hostname && (parsed.protocol === "ssh:" || !parsed.username) && !parsed.password;
+    return (parsed.protocol === "https:" || parsed.protocol === "ssh:") && !!parsed.hostname && !parsed.hostname.startsWith("-") && (parsed.protocol === "ssh:" || !parsed.username) && !parsed.password;
   } catch {
-    return /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9_./~][^\s:\r\n]*$/.test(value);
+    return /^[A-Za-z0-9._-]+@[A-Za-z0-9][A-Za-z0-9.-]*:[A-Za-z0-9_./~][^\s:\r\n]*$/.test(value);
   }
 }
 
@@ -157,7 +157,7 @@ export function createProjects(opts: ProjectsOptions): Projects {
     return { summary, projectDir: found.path, engine: await pending };
   };
 
-  const add = (path: string): Promise<AddResult> => serial(async () => {
+  const addNow = async (path: string): Promise<AddResult> => {
     if (typeof path !== "string" || !isAbsolute(path)) return { ok: false, status: 400, error: "path must be absolute" };
     let real: string;
     try {
@@ -173,7 +173,8 @@ export function createProjects(opts: ProjectsOptions): Projects {
     await save(next);
     extras = next;
     return { ok: true, project: await summarize(real, false) };
-  });
+  };
+  const add = (path: string): Promise<AddResult> => serial(() => addNow(path));
 
   const targetFor = async (parent: string, name: string): Promise<string | null> => {
     if (typeof parent !== "string" || !isAbsolute(parent) || typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._ -]{0,79}$/.test(name) || name === "." || name === "..") return null;
@@ -183,42 +184,50 @@ export function createProjects(opts: ProjectsOptions): Projects {
 
   const targetExists = async (path: string) => await lstat(path).then(() => true, () => false);
 
-  const create = async (parent: string, name: string, starter = true): Promise<BootstrapResult> => {
+  // create/clone run one at a time: their mkdir-then-check section races otherwise, and a failure must never
+  // remove a directory another request made.
+  const create = (parent: string, name: string, starter = true): Promise<BootstrapResult> => serial(async () => {
     const target = await targetFor(parent, name);
     if (!target) return { ok: false, status: 400, error: "choose an existing parent folder and a valid project name" };
-    if (await targetExists(target)) return { ok: false, status: 409, error: "the project folder already exists" };
     try {
-      await mkdir(target);
+      await mkdir(target); // non-recursive: EEXIST means the folder is not ours
+    } catch {
+      return { ok: false, status: 409, error: "the project folder already exists" };
+    }
+    try {
       await execFile("git", ["init", "--", target], { timeout: 30_000 });
       if (starter) {
         await writeFile(join(target, "README.md"), `# ${name}\n`, { flag: "wx" });
         await writeFile(join(target, ".gitignore"), "\n", { flag: "wx" });
       }
-      const added = await add(target);
+      const added = await addNow(target);
       if (!added.ok) throw new Error(added.error);
       return { ok: true, project: added.project };
     } catch (e) {
-      await rm(target, { recursive: true, force: true }).catch(() => {});
+      await rm(target, { recursive: true, force: true }).catch(() => {}); // only ever the folder mkdir made above
       return { ok: false, status: 400, error: `could not create project: ${e instanceof Error ? e.message : String(e)}` };
     }
-  };
+  });
 
-  const clone = async (source: string, parent: string, name: string): Promise<BootstrapResult> => {
+  const clone = (source: string, parent: string, name: string): Promise<BootstrapResult> => serial(async () => {
     if (typeof source !== "string" || !validGitSource(source)) return { ok: false, status: 400, error: "use an HTTPS or SSH Git URL" };
     const target = await targetFor(parent, name);
     if (!target) return { ok: false, status: 400, error: "choose an existing parent folder and a valid project name" };
-    if (await targetExists(target)) return { ok: false, status: 409, error: "the project folder already exists" };
     try {
-      await mkdir(target);
+      await mkdir(target); // non-recursive: EEXIST means the folder is not ours
+    } catch {
+      return { ok: false, status: 409, error: "the project folder already exists" };
+    }
+    try {
       await execFile("git", ["-c", "protocol.ext.allow=never", "clone", "--", source, target], { timeout: 120_000, maxBuffer: 2 * 1024 * 1024 });
-      const added = await add(target);
+      const added = await addNow(target);
       if (!added.ok) throw new Error(added.error);
       return { ok: true, project: added.project };
     } catch (e) {
-      await rm(target, { recursive: true, force: true }).catch(() => {});
+      await rm(target, { recursive: true, force: true }).catch(() => {}); // only ever the folder mkdir made above
       return { ok: false, status: 400, error: `could not clone repository: ${e instanceof Error ? e.message : String(e)}` };
     }
-  };
+  });
 
   const setDefault = (id: string) => serial(async () => {
     const map = await load();

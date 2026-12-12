@@ -152,6 +152,8 @@ describe("projects API", () => {
     expect(validGitSource("https://example.com/org/repo.git")).toBe(true);
     expect(validGitSource("ssh://git@example.com/org/repo.git")).toBe(true);
     expect(validGitSource("git@example.com:org/repo.git")).toBe(true);
+    expect(validGitSource("ssh://-oProxyCommand=x/y")).toBe(false);
+    expect(validGitSource("git@-evil:repo")).toBe(false);
   });
 
   it("persists the selected default project", async () => {
@@ -164,6 +166,32 @@ describe("projects API", () => {
     const restarted = createProjects({ defaultProjectDir: defaultDir, models: {} as never, makeEngine: async () => fakeEngine().engine });
     expect((await restarted.list()).find((p) => p.id === otherId)?.isDefault).toBe(true);
     await restarted.close();
+  });
+
+  it("404s setDefault for an unknown project, and switching back to the built-in default drops defaultProject from the registry", async () => {
+    expect((await app.request("/api/projects/default", json("POST", { id: "nope" }))).status).toBe(404);
+    expect((await app.request("/api/projects/default", json("POST", { id: otherId }))).status).toBe(200);
+    expect(readFileSync(join(configDir, "projects.json"), "utf8")).toContain("defaultProject");
+    expect((await app.request("/api/projects/default", json("POST", { id: defaultId }))).status).toBe(200);
+    expect(readFileSync(join(configDir, "projects.json"), "utf8")).not.toContain("defaultProject");
+    const list = await (await app.request("/api/projects")).json() as ProjectSummary[];
+    expect(list.find((p) => p.id === defaultId)?.isDefault).toBe(true);
+    expect(list.find((p) => p.id === otherId)?.isDefault).toBe(false);
+  });
+
+  it("refuses to clone into an existing folder (409) and keeps it", async () => {
+    const target = join(thirdDir, "taken");
+    mkdirSync(target);
+    writeFileSync(join(target, "mine.txt"), "x");
+    const res = await app.request("/api/projects/clone", json("POST", { source: "https://example.com/org/repo.git", parent: thirdDir, name: "taken" }));
+    expect(res.status).toBe(409);
+    expect(readFileSync(join(target, "mine.txt"), "utf8")).toBe("x");
+  });
+
+  it("rolls back the folder it created when the clone fails", async () => {
+    const res = await app.request("/api/projects/clone", json("POST", { source: join(thirdDir, "no-such-repo.git"), parent: thirdDir, name: "half-cloned" }));
+    expect(res.status).toBe(400);
+    expect(existsSync(join(thirdDir, "half-cloned"))).toBe(false);
   });
 
   it("removes a project without touching its files; refuses the default; 404 when unknown", async () => {

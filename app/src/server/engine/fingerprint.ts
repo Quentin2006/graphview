@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 
 /** Bump when the fingerprint definition changes: old records then simply never match. */
-export const FP_VERSION = 1;
+export const FP_VERSION = 2;
 const FP_DOMAIN = "gv-node-fp-v1";
 /** Encoded inputs larger than this are uncacheable instead of a slow, memory-hungry hash. */
 export const FP_MAX_BYTES = 4 * 1024 * 1024;
@@ -54,6 +54,8 @@ export interface SpecFpInput {
   check: string | null;
   join: { mode: string; pickBy: string | null; criteria: string | null } | null;
   condition: { routes: { name: string; description: string }[]; default: string | null } | null;
+  /** Collector mode: changes when the node starts and what its first message contains. */
+  when: string | null;
   isolation: string;
   mounts: { path: string; mode: string }[];
   /** Resolved "provider/model", or null when it did not resolve (uncacheable). */
@@ -72,7 +74,7 @@ export function specFingerprint(spec: SpecFpInput): FpResult {
   return hashValue({
     fp: "spec", v: FP_VERSION, kind: spec.kind, title: spec.title, prompt: spec.prompt,
     inputFiles: spec.inputFiles, outputFiles: spec.outputFiles, check: spec.check,
-    join: spec.join, condition: spec.condition, isolation: spec.isolation,
+    join: spec.join, condition: spec.condition, when: spec.when, isolation: spec.isolation,
     mounts: [...spec.mounts].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : a.mode < b.mode ? -1 : a.mode > b.mode ? 1 : 0),
     model: spec.model, skills: [...spec.skills].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
     unknownSkills: [...spec.unknownSkills].sort(), architectSkills: [...spec.architectSkills].sort(),

@@ -12,15 +12,35 @@ export interface EdgeState {
   live: boolean;
 }
 
-/** A parent's outcome is settled once it can never change without a retry. */
-export function edgeSettled(status: NodeStatus | undefined): boolean {
-  return status === "done" || status === "skipped" || status === "failed";
+/**
+ * A failure outcome: the node cannot continue on its own. `needs-user` is an exhausted attempt
+ * budget, as terminal as `failed` until a person retries it. `held` is not one: a release continues
+ * the same node, so its outcome is still unknown.
+ */
+export function failureOutcome(status: NodeStatus | undefined): boolean {
+  return status === "failed" || status === "needs-user";
 }
 
-/** Whether an edge carries a run: a success edge from a done source (route matching), or a failure edge from a failed source. */
+/** A parent's outcome is settled once it can never change without a retry. */
+export function edgeSettled(status: NodeStatus | undefined): boolean {
+  return status === "done" || status === "skipped" || failureOutcome(status);
+}
+
+/** Whether an edge carries a run: a success edge from a done source (route matching), or a failure edge from a failure outcome. */
 export function edgeTaken(edge: GraphEdge, status: NodeStatus | undefined, route: string | undefined): boolean {
-  if (status === "failed") return edge.on === "failure";
+  if (failureOutcome(status)) return edge.on === "failure";
   return status === "done" && edge.on !== "failure" && (edge.route === undefined || route === edge.route);
+}
+
+/**
+ * Whether this parent lets the child start. A collector only waits for settlement; every other node
+ * also needs the parent's outcome to be a usable one: a failure outcome only through a failure edge,
+ * so an old graph with a plain converging node still waits for the failed parent (as it did before
+ * failure edges existed) instead of running with its output missing.
+ */
+export function parentReady(edge: GraphEdge, status: NodeStatus | undefined, route: string | undefined, collector: boolean): boolean {
+  if (!edgeSettled(status)) return false;
+  return collector || !failureOutcome(status) || edge.on === "failure";
 }
 
 /**
@@ -92,6 +112,29 @@ export function reopenSkipped(graph: Graph, roots: Iterable<string>, statuses: S
       if (statuses[to] === "skipped") reset.push(to);
       seen.add(to);
       queue.push(to);
+    }
+  }
+  return reset;
+}
+
+/**
+ * Done descendants that consumed a retried node's outcome: the failure branch it took and settled
+ * collectors that gathered it (directly or through another collector). Their results describe the
+ * old outcome, so a retry must rerun them instead of keeping them done.
+ */
+export function reopenConsumed(graph: Graph, root: string, statuses: Statuses): string[] {
+  const forward = withoutBackEdges(graph);
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const seen = new Set([root]);
+  const queue = [root];
+  const reset: string[] = [];
+  for (const id of queue) {
+    for (const e of forward.edges) {
+      if (e.from !== id || seen.has(e.to) || statuses[e.to] !== "done") continue;
+      if (e.on !== "failure" && byId.get(e.to)?.when !== "settled") continue;
+      seen.add(e.to);
+      reset.push(e.to);
+      queue.push(e.to);
     }
   }
   return reset;

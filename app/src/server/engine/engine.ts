@@ -154,7 +154,7 @@ const nodeFields = {
     mounts: opt(arr(obj({ path: str(), mode: oneOf(["ro", "rw"]), why: str() }), {
       description: "Least-privilege host binds for container agents and joins.",
     })),
-    when: opt(oneOf(["settled"], { description: "Collector mode (agent only): run once every parent settled (done, skipped or failed); each parent's outcome is in the prompt." })),
+    when: opt(oneOf(["settled"], { description: "Collector mode (agent only): run once every parent settled (done, skipped, failed or needs-user); each parent's outcome is in the prompt." })),
 };
 const edgeSchema = obj({
   from: str(),
@@ -162,7 +162,7 @@ const edgeSchema = obj({
   label: str(),
   fork: opt(bool({ description: "True on edges that start separate branches of a fork group." })),
   route: opt(str({ description: "A declared route name; required on every edge leaving a condition, forbidden elsewhere." })),
-  on: opt(oneOf(["failure"], { description: "Failure edge: live only when the source failed. Cannot carry a route or be a fork edge." })),
+  on: opt(oneOf(["failure"], { description: "Failure edge: live only when the source had a failure outcome (failed or needs-user). Cannot carry a route, be a fork edge, or leave a subgraph node." })),
 });
 // A child graph is a full Graph, but the Architect can author only one subgraph level (deeper nesting is
 // legal on disk and validated; the tool schema stays non-recursive).

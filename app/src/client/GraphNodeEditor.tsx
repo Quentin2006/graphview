@@ -10,6 +10,7 @@ import { AccessList, EdgeChanges, FieldList } from "./ProposalDiff.tsx";
 import { kindLabel } from "./kinds.ts";
 import { accessFlags, diffCountsText } from "./proposalDiff.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
+import { edgeForGraph, shapeIncident } from "./editorDraft.ts";
 import "./proposal-diff.css";
 
 const lines = (xs: string[]): string[] => xs.map((s) => s.trim()).filter(Boolean);
@@ -37,16 +38,7 @@ function readEditorDraft(key: string, node: GraphNode, origIncident: GraphEdge[]
   if (d.condition !== undefined && !isPlainObj(d.condition)) delete d.condition;
   if (isPlainObj(d.condition) && !Array.isArray((d.condition as Record<string, unknown>).routes)) delete d.condition;
   if (d.join !== undefined && !isPlainObj(d.join)) delete d.join;
-  const incident = Array.isArray(parsed.incident)
-    ? parsed.incident.filter(
-        (e): e is Record<string, unknown> => isPlainObj(e) && typeof e.from === "string" && typeof e.to === "string")
-      .map((e) => ({
-        from: e.from as string, to: e.to as string,
-        label: typeof e.label === "string" ? e.label : "",
-        ...(e.fork === true ? { fork: true } : {}),
-        ...(typeof e.route === "string" && e.route ? { route: e.route } : {}),
-      }))
-    : origIncident;
+  const incident = shapeIncident(parsed.incident, origIncident);
   return { draft, incident };
 }
 
@@ -85,6 +77,7 @@ function cleanDraft(draft: GraphNode, orig?: GraphNode): GraphNode {
     if (check) d.output.check = check; else delete d.output.check;
   }
   if (kind !== "agent") delete d.isolation;
+  if (kind !== "agent") delete d.when;
   // Skills/mounts are agent+join only (validate.ts); dedupe skills, trim mounts, drop empty rows/fields.
   if (kind !== "agent" && kind !== "join") { delete d.skills; delete d.mounts; }
   else {
@@ -239,7 +232,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   const incomingCount = incident.filter((e) => e.to === node.id && e.from !== node.id).length;
   /** Advanced disclosure starts open iff a runtime field is already non-default at mount. */
   const [advOpen, setAdvOpen] = useState(() =>
-    draft.isolation === "host" || !!draft.model?.trim()
+    draft.isolation === "host" || !!draft.model?.trim() || draft.when === "settled"
     || (Array.isArray(draft.skills) && draft.skills.length > 0)
     || (Array.isArray(draft.mounts) && draft.mounts.length > 0));
   const usedIn = new Set(incident.filter((e) => e.to === node.id).map((e) => e.from));
@@ -297,14 +290,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
     const cleaned = cleanDraft(draft, node);
     const nodes = new Map(graph.nodes.map((n) => [n.id, n]));
     nodes.set(cleaned.id, cleaned);
-    const toEdge = (e: GraphEdge): GraphEdge => {
-      const src = nodes.get(e.from);
-      const isCond = !!src && nodeKind(src) === "condition";
-      const out: GraphEdge = { from: e.from, to: e.to, label: e.label };
-      if (e.fork && !isCond) out.fork = true;
-      if (isCond && e.route) out.route = e.route;
-      return out;
-    };
+    const toEdge = (e: GraphEdge): GraphEdge => edgeForGraph(e, nodes.get(e.from));
     return {
       ...graph,
       nodes: graph.nodes.map((n) => (n.id === cleaned.id ? cleaned : n)),
@@ -494,6 +480,11 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
               <option value="container">Container</option><option value="host">Host</option>
             </select>
             {draft.isolation === "host" && <span className="warn host-warn">Runs on the real machine with the host command gate instead of a container.</span>}
+          </label>}
+          {kind === "agent" && <label className="f check-row">
+            <input type="checkbox" checked={draft.when === "settled"}
+              onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.checked) nd.when = "settled"; else delete nd.when; return nd; })} />
+            Collector: run when every parent settles (done, skipped or failed)
           </label>}
         {(kind === "agent" || kind === "join") && (offeredSkills.length > 0 || orphanSkills.length > 0) && <div className="f"><span>Skills</span>
           {offeredSkills.map((s) => (

@@ -745,7 +745,7 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
   }
 
   // dangling edges and failure-edge shape
-  const CAN_FAIL = new Set<NodeKind>(["agent", "condition", "join", "milestone", "subgraph"]);
+  const CAN_FAIL = new Set<NodeKind>(["agent", "condition", "join", "milestone"]);
   for (const e of g.edges) {
     if (!ids.has(e.from)) errors.push(`edge ${e.from} → ${e.to}: unknown node "${e.from}"`);
     if (!ids.has(e.to)) errors.push(`edge ${e.from} → ${e.to}: unknown node "${e.to}"`);
@@ -754,7 +754,9 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
       if (e.route !== undefined) errors.push(`edge ${e.from} → ${e.to}: a failure edge cannot carry a route`);
       if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: a failure edge cannot be a fork edge`);
       const source = g.nodes.find((n) => n.id === e.from);
-      if (source && !CAN_FAIL.has(baseKind(source, kinds)))
+      if (source && baseKind(source, kinds) === "subgraph")
+        errors.push(`edge ${e.from} → ${e.to}: a failure edge may not leave a subgraph node; its exits are separate nodes`);
+      else if (source && !CAN_FAIL.has(baseKind(source, kinds)))
         errors.push(`edge ${e.from} → ${e.to}: kind "${nodeKind(source)}" cannot fail, so it needs no failure edge`);
     }
   }
@@ -1334,6 +1336,25 @@ export function validatePart(
 
   const byId = new Map(nodes.map((n) => [n.id, n]));
   for (const n of nodes) if (nodeKind(n) === "milestone") errors.push(`node "${n.id}": milestone nodes are not allowed in a part`);
+
+  // Failure edges and collectors: the same structural rules as a full graph, so a part cannot
+  // validate here and then fail once spliced in.
+  const canFail = new Set<NodeKind>(["agent", "condition", "join", "milestone"]);
+  const hasParent = new Set(es.map((e) => e.to));
+  for (const e of es) {
+    if (e.on !== undefined && e.on !== "failure") errors.push(`edge ${e.from} → ${e.to}: on must be "failure"`);
+    if (e.on !== "failure") continue;
+    if (e.route !== undefined) errors.push(`edge ${e.from} → ${e.to}: a failure edge cannot carry a route`);
+    if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: a failure edge cannot be a fork edge`);
+    const source = byId.get(e.from);
+    if (source && nodeKind(source) === "subgraph")
+      errors.push(`edge ${e.from} → ${e.to}: a failure edge may not leave a subgraph node; its exits are separate nodes`);
+    else if (source && !canFail.has(nodeKind(source)))
+      errors.push(`edge ${e.from} → ${e.to}: kind "${nodeKind(source)}" cannot fail, so it needs no failure edge`);
+  }
+  for (const n of nodes)
+    if (n.when === "settled" && !hasParent.has(n.id))
+      errors.push(`node "${n.id}": a settled collector needs at least one incoming edge`);
 
   // entries / exits must name real nodes (and exit routes must be routes the node declares)
   const entryList = Array.isArray(entries) ? entries : [];

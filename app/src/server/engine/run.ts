@@ -49,7 +49,7 @@ import {
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
 import { escalationText, graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, REVIEW_ESCALATE_AFTER, type ReviewHistoryEntry, type ReviewSnapshot } from "./milestone.ts";
 import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
-import { edgeSettled, edgeTaken, reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
+import { edgeTaken, failureOutcome, parentReady, reopenConsumed, reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
   ensureGraphBranchAt, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
@@ -2784,8 +2784,11 @@ export function createRunEngine(opts: RunEngineOptions): {
   function incomingHeads(graph: Graph, id: string, doc: RunDocState): string[] {
     return [...new Set(withoutBackEdges(graph).edges.filter((e) => e.to === id).flatMap((e) => {
       const parent = doc.nodes[e.from];
-      return parent?.status === "done" && (e.route === undefined || e.route === parent.route) && parent.branch
-        ? [headRef(parent.branch)] : [];
+      if (!parent?.branch) return [];
+      if (parent.status === "done" && (e.route === undefined || e.route === parent.route)) return [headRef(parent.branch)];
+      // A failure handler receives the failed parent's committed work, like a done parent's.
+      if (e.on === "failure" && failureOutcome(parent.status)) return [headRef(parent.branch)];
+      return [];
     }))];
   }
 
@@ -2899,6 +2902,12 @@ export function createRunEngine(opts: RunEngineOptions): {
     const lane = rec.lane ?? analyzeLanesCache(graph).laneOf[nodeId] ?? nodeId;
     const dir = doc.lanes[lane]?.dir ?? laneDir(dataDir, projectDir, name, lane);
     const group = nodeKind(node) === "join" ? groupForJoin(spacesFor(graph, name), nodeId) : undefined;
+    // A failure handler gets the failed parent's work: commit and publish that lane before merging inputs.
+    if (!group) for (const e of withoutBackEdges(graph).edges) {
+      if (e.to !== nodeId || e.on !== "failure") continue;
+      const parent = doc.nodes[e.from];
+      if (parent && failureOutcome(parent.status)) await publishFailedLane(name, e.from, parent);
+    }
     const parentHeads = group ? (doc.nodes[group.source]?.branch ? [headRef(doc.nodes[group.source]!.branch!)] : []) : incomingHeads(graph, nodeId, doc);
     const base = (parentHeads[0] ? await tip(parentHeads[0]) : null) ?? doc.graphStart ?? headRef(graphBranchOf(name));
     const previousOwner = priorLaneOwner(doc, lane);
@@ -3171,6 +3180,17 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (!merged.ok) return { ...merged, error: [merged.error, ...merged.conflicted].join("\n"), conflict: true };
     }
     return { ok: true as const };
+  }
+
+  /**
+   * A failed node never submits, so its last work is uncommitted on the lane. Commit it and publish
+   * the head before its failure handler starts, so the handler can merge what the failed parent did.
+   * Best-effort: a handler still runs (with only the failure text) when this cannot be done.
+   */
+  async function publishFailedLane(name: string, nodeId: string, rec: NodeRunRec): Promise<void> {
+    if (!rec.lane || !rec.branch) return;
+    await commitAll({ laneDir: rec.workspaceDir ?? projectDir, message: `Graphview: ${name}/${nodeId} (failed)\n\n${rec.failure ?? ""}`, runner: gitRunner }).catch(() => undefined);
+    await publishLaneHead(name, nodeId, rec).catch(() => undefined);
   }
 
   /**
@@ -3968,8 +3988,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       } else if (status === "skipped") {
         skipped.push(`${u.id} (${u.title})`);
         if (collector) outcomes.push(`- Node "${u.id}" (${u.title}): skipped`);
-      } else if (status === "failed" && (collector || e.on === "failure")) {
-        outcomes.push(`- Node "${u.id}" (${u.title}): failed${r?.failure ? ` — ${r.failure}` : ""}`);
+      } else if (failureOutcome(status) && (collector || e.on === "failure")) {
+        const merged = e.on === "failure" ? "; its committed work is merged into your workspace" : "";
+        outcomes.push(`- Node "${u.id}" (${u.title}): ${status === "needs-user" ? "needs-user (attempt limit reached)" : "failed"}${r?.failure ? ` — ${r.failure}` : ""}${merged}`);
       }
     }
     return { handoffs, skipped, outcomes };
@@ -4037,6 +4058,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       inputFiles: node.input.files, outputFiles: node.output.files, check: node.output.check ?? null,
       join: node.join ? { mode: node.join.mode, pickBy: node.join.pickBy ?? null, criteria: node.join.criteria ?? null } : null,
       condition: node.condition ? { routes: node.condition.routes.map((r) => ({ name: r.name, description: r.description })), default: node.condition.default ?? null } : null,
+      when: node.when ?? null,
       isolation: nodeIsolation(node),
       mounts: (node.mounts ?? []).map((m) => ({ path: m.path, mode: m.mode })),
       model: await fingerprintModel(node, graph),
@@ -5390,12 +5412,20 @@ Do the work now.`;
   }
 
   function milestoneReady(graph: Graph, id: string, statusOf: (id: string) => NodeStatus, reach: Map<string, Set<string>>): boolean {
-    const settled = (n: string) => ["done", "skipped"].includes(statusOf(n));
+    const settled = (n: string) => ["done", "skipped"].includes(statusOf(n)) || failureHandled(graph, n, statusOf);
     const barriers = graph.nodes.filter((n) => nodeKind(n) === "milestone" && !settled(n.id));
     if (barriers.some((n) => n.id !== id && ["running", "held"].includes(statusOf(n.id)))) return false;
     const later = new Set<string>();
     for (const n of barriers) for (const reached of reach.get(n.id) ?? [n.id]) later.add(reached);
     return graph.nodes.every((n) => settled(n.id) || later.has(n.id));
+  }
+
+  /**
+   * A failure outcome with a failure edge: the handler took over, so the failure is handled and no
+   * longer blocks completion or milestones. The source keeps its failed/needs-user status for display.
+   */
+  function failureHandled(graph: Graph, id: string, statusOf: (id: string) => NodeStatus): boolean {
+    return failureOutcome(statusOf(id)) && graph.edges.some((e) => e.from === id && e.on === "failure");
   }
 
   const runTask: RunTaskDef = defineTask({
@@ -5507,6 +5537,14 @@ Do the work now.`;
             }
           }, context);
         }
+        // A handled failure is no longer the user's problem: its failure edge took over, so its raise is resolved.
+        const withRaises = graph.nodes.map((n) => n.id).filter((id) =>
+          failureOutcome(statusOf(id)) && graph.edges.some((e) => e.from === id && e.on === "failure")
+          && afterFails.inbox.some((i) => i.node === id && !i.resolved));
+        if (withRaises.length) await runtime.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          for (const id of withRaises) resolveFailItems(d, id);
+        }, context);
         // The quiet rule: while a group's snapshot waits for its source workspace, start nothing new there.
         const frozen = new Set([...pendingForks].map((source) => spaces.workspaceOf[source] ?? "main"));
         // Index pending joins by workspace once instead of scanning pendingJoins for every node.
@@ -5572,9 +5610,10 @@ Do the work now.`;
           }
           const incoming = forwardIncoming.get(node.id) ?? [];
           if (incoming.length) {
-            const allSettled = incoming.every((e) => edgeSettled(liveStatusOf(e.from)));
+            const collector = node.when === "settled";
+            const allReady = incoming.every((e) => parentReady(e, liveStatusOf(e.from), afterFails.nodes[e.from]?.route ?? undefined, collector));
             const anyTaken = incoming.some((e) => edgeTaken(e, liveStatusOf(e.from), afterFails.nodes[e.from]?.route ?? undefined));
-            if (!allSettled || (node.when !== "settled" && !anyTaken)) continue;
+            if (!allReady || (!collector && !anyTaken)) continue;
           }
           // Legacy test worktrees are prepared lazily by the scheduler.
           if (legacyHostTests()) {
@@ -5670,12 +5709,13 @@ Do the work now.`;
           if (nodeKind(n) === "milestone" && now && !milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) return false;
           const incoming = forwardIncoming.get(n.id) ?? [];
           if (!incoming.length) return true;
-          if (!incoming.every((e) => edgeSettled(nowStatus(e.from)))) return false;
-          return n.when === "settled" || incoming.some((e) => edgeTaken(e, nowStatus(e.from), now?.nodes[e.from]?.route ?? undefined));
+          const collector = n.when === "settled";
+          if (!incoming.every((e) => parentReady(e, nowStatus(e.from), now?.nodes[e.from]?.route ?? undefined, collector))) return false;
+          return collector || incoming.some((e) => edgeTaken(e, nowStatus(e.from), now?.nodes[e.from]?.route ?? undefined));
         };
         const hasRunnable = waiting.some(runnable);
         if (allRunning.length === 0 && !hasRunnable) {
-          const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
+          const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting") || failureHandled(graph, n.id, nowStatus));
           let completed = false;
           let terminalPoke: number | null = null;
           await runtime.commit(async (tx) => {
@@ -6588,6 +6628,28 @@ Do the work now.`;
           }
           const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, entry]) => [id, entry.status]));
           for (const id of reopenSkipped(graph, roots, statuses)) { const reopened = d.nodes[id]; if (reopened) { reopened.status = "waiting"; reopened.stopped = false; } }
+          // The failure branch and settled collectors consumed the old outcome: rerun them so their
+          // results and the collector's first message describe the retried run, not the stale one.
+          for (const id of reopenConsumed(graph, node, statuses)) {
+            const consumed = d.nodes[id];
+            if (!consumed || consumed.status !== "done" || consumed.loopPending) continue;
+            consumed.status = "waiting";
+            consumed.stopped = false;
+            consumed.route = null;
+            consumed.routeReason = null;
+            consumed.summary = null;
+            consumed.outputFiles = null;
+            consumed.finishedAt = null;
+            consumed.failure = null;
+            reuseConversation(consumed, null);
+            consumed.seq += 1;
+            consumed.notifyKey = `node.${id}.${consumed.seq}`;
+            consumed.submitted = false;
+            consumed.inputsMerged = false;
+            consumed.mergeConflict = null;
+            resolveFailItems(d, id);
+            clearProvenance(consumed);
+          }
         }
         r.status = "waiting";
         r.stopped = false;

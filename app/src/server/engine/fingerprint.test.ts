@@ -12,7 +12,7 @@ const fpOf = (r: { ok: true; fp: string } | { ok: false; reason: string }): stri
 
 const spec = (over: Partial<SpecFpInput> = {}): SpecFpInput => ({
   kind: "agent", title: "build", prompt: "do it", inputFiles: [], outputFiles: ["out.txt"], check: null,
-  join: null, condition: null, isolation: "container", mounts: [], model: "prov/m",
+  join: null, condition: null, when: null, isolation: "container", mounts: [], model: "prov/m",
   skills: [], unknownSkills: [], architectSkills: [], container: { image: "img", dockerfile: "df", envFile: "env" },
   ...over,
 });
@@ -48,6 +48,7 @@ describe("specFingerprint", () => {
       ["check", { check: "npm test" }],
       ["join", { join: { mode: "merge-all", pickBy: null, criteria: null } }],
       ["condition", { condition: { routes: [{ name: "yes", description: "go" }], default: "yes" } }],
+      ["when", { when: "settled" }],
       ["isolation", { isolation: "host" }],
       ["mounts", { mounts: [{ path: "/tmp/x", mode: "ro" }] }],
       ["model", { model: "prov/other" }],
@@ -125,7 +126,7 @@ describe("record migration", () => {
     expect(rec.materializedAt).toBeNull();
   });
   it("keeps the fingerprint version pinned: bumping it must be a deliberate migration", () => {
-    expect(FP_VERSION).toBe(1);
+    expect(FP_VERSION).toBe(2);
   });
   it("clearProvenance drops every recorded and pending field", () => {
     const rec = normalizeNodeRec({ status: "waiting" });

@@ -41,7 +41,7 @@ jobs:
         run: |
           for repetition in 1 2 3; do
             echo "E2E repetition ${repetition}/3"
-            npx playwright test --config=e2e/playwright.config.ts --project=chromium --grep-invert @visual
+            npx playwright test --config=e2e/playwright.config.ts --project=chromium
           done
       - name: Upload failure diagnostics
         if: failure()

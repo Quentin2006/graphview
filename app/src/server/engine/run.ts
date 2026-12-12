@@ -15,6 +15,7 @@ import { createEditTool, createReadTool, createWriteTool } from "@earendil-works
 import picomatch from "picomatch";
 import { OutputTail } from "./outputtail.ts";
 import { runSettings } from "./settings.ts";
+import { GlobalScheduler, type LeaseKey } from "./scheduler.ts";
 import {
   FP_MAX_OUTPUT_FILES, FP_VERSION, inputFingerprint, outputFingerprint, specFingerprint, textSha,
   type Materialization, type ParentFp,
@@ -24,10 +25,11 @@ import {
   type NodeToolContext, type NodeToolHost, type ToolResult,
 } from "./tools-core.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
+import { outputEvidence, outputTail } from "./evidence.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
-import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
+import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeEvidence, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
 import { selectSeedSet, seededOutputsCovered, type SeedNodeRecord } from "./lineage.ts";
@@ -46,7 +48,7 @@ import {
   type ForkDoc, type GraphSetup, type WorkspaceMap,
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
-import { graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
+import { escalationText, graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, REVIEW_ESCALATE_AFTER, type ReviewHistoryEntry, type ReviewSnapshot } from "./milestone.ts";
 import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
@@ -293,6 +295,7 @@ export type NodeRunRec = {
   finishedAt: string | null;
   summary: string | null;
   outputFiles: string[] | null;
+  evidence: NodeEvidence | null;
   failure: string | null;
   /** Increments per (re)start; the submission notify key `node.<id>.<seq>` derives from it. */
   seq: number;
@@ -341,6 +344,9 @@ export type NodeRunRec = {
   lastCheckFailSha: string | null;
   /** Consecutive check failures with no file changes since the previous failed check. */
   noProgressChecks: number;
+  /** Last bash command this node ran, and how many times in a row that same command failed (the loop hint). */
+  lastCommand: string | null;
+  sameCommandCount: number;
   /** Continuation message queued for the next submission into the same conversation. */
   resumeNote: string | null;
   /** Start the next submission in a brand-new conversation (context overflow, missing/changed model, fresh Retry). */
@@ -364,6 +370,8 @@ export type NodeRunRec = {
   reviewSnapshot: ReviewSnapshot | null;
   /** Feedback from a raise, keyed by patch; not a pending verdict or signal. */
   rejectedReview: { diffKey: string; details: string } | null;
+  /** Every changes verdict on this milestone, oldest first: passed into the next review round. */
+  reviewHistory: ReviewHistoryEntry[];
   /** Parked milestone-parent merge conflict: the resolver worktree awaiting resolution; null when none. */
   milestoneResolver: { dir: string; parentDir: string; files: string[]; head: string; target: string } | null;
   /** Lane checkpoint at the start of the current attempt (container lanes only); the rewind target. */
@@ -372,6 +380,8 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  /** User stopped this one running node: it waits (scheduler must not restart it) until Retry/Resume clears it. */
+  stopped?: boolean;
   // --- incremental re-run provenance (additive; null/empty on legacy records, fpVersion 0) ---
   specFp?: string | null;
   inputFp?: string | null;
@@ -396,6 +406,8 @@ export type NodeRunRec = {
   startHookSeq?: number | null;
   /** Times a lost worker re-queued this node's lane (no attempt spent); capped by workerLossMaxRequeues. */
   workerRequeues: number;
+  /** A rewind claimed this node (seq bumped) and is running its git ops; the scheduler must not start it. */
+  rewinding?: boolean;
   /** ISO of the first start (kept across retries); null until the node first runs. */
   startedAt: string | null;
   /** Timing segments, oldest first, capped at MAX_NODE_SEGMENTS. */
@@ -687,6 +699,17 @@ export const tokenStopNote = (totalTokens: number, stopAt: number): string =>
  * through these helpers so an old run never crashes the sidebar, the scheduler or a retry.
  * `projectDir` is the default for a node's workspace folder (the "main" workspace).
  */
+function normalizeEvidence(raw: unknown): NodeEvidence | null {
+  if (!raw || typeof raw !== "object") return null;
+  const e = raw as Partial<NodeEvidence>;
+  if (!Array.isArray(e.checks) || !Array.isArray(e.outputs) || !Array.isArray(e.reports) || typeof e.verified !== "boolean") return null;
+  const checks = e.checks.filter((c) => c && typeof c.command === "string" && Number.isInteger(c.exitCode) && Number.isFinite(c.durationMs) && typeof c.outputTail === "string");
+  const outputs = e.outputs.filter((o) => o && typeof o.path === "string" && /^[a-f0-9]{64}$/.test(o.sha256));
+  const reports = e.reports.filter((r) => r && typeof r.path === "string" && (r.kind === "junit" || r.kind === "vitest") && Number.isInteger(r.tests) && Number.isInteger(r.passed) && Number.isInteger(r.failed));
+  if (checks.length !== e.checks.length || outputs.length !== e.outputs.length || reports.length !== e.reports.length) return null;
+  return { checks, outputs, reports, verified: e.verified };
+}
+
 export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, nodeId = "", projectDir = ""): NodeRunRec {
   const r = rec ?? {};
   const status = r.status ?? "waiting";
@@ -698,6 +721,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     finishedAt: r.finishedAt ?? null,
     summary: r.summary ?? null,
     outputFiles: r.outputFiles ?? null,
+    evidence: normalizeEvidence(r.evidence),
     failure: r.failure ?? null,
     seq: r.seq ?? 0,
     notifyKey: r.notifyKey ?? null,
@@ -728,6 +752,8 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkFailures: r.checkFailures ?? 0,
     lastCheckFailSha: r.lastCheckFailSha ?? null,
     noProgressChecks: r.noProgressChecks ?? 0,
+    lastCommand: r.lastCommand ?? null,
+    sameCommandCount: r.sameCommandCount ?? 0,
     isolation: r.isolation ?? "host",
     lane: r.lane ?? null,
     branch: r.branch ?? null,
@@ -737,11 +763,13 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     usageArchived: normalizeNodeUsage(r.usageArchived),
     reviewSnapshot: r.reviewSnapshot ?? null,
     rejectedReview: r.rejectedReview ?? null,
+    reviewHistory: r.reviewHistory ?? [],
     milestoneResolver: r.milestoneResolver ?? null,
     checkpointStartSha: r.checkpointStartSha ?? null,
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    stopped: r.stopped ?? false,
     specFp: r.specFp ?? null,
     inputFp: r.inputFp ?? null,
     outputFp: r.outputFp ?? null,
@@ -756,6 +784,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     origin: r.origin && (r.origin.kind === "continued" || r.origin.kind === "grafted") && typeof r.origin.sha === "string" ? r.origin : null,
     startHookSeq: typeof r.startHookSeq === "number" ? r.startHookSeq : null,
     workerRequeues: r.workerRequeues ?? 0,
+    rewinding: r.rewinding ?? false,
     startedAt: typeof r.startedAt === "string" ? r.startedAt : null,
     segments: normalizeSegments(r.segments),
     segmentsTruncated: r.segmentsTruncated === true,
@@ -919,29 +948,46 @@ export class LockManager {
 }
 
 // ---- command classification ------------------------------------------------------------
-// Best effort, not an sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
+// Best effort, not a sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
-// shortcut: OUTSIDE_WRITE misses $VAR and ~/ outside paths, quoted attached flags
-// (e.g. -t"$DIR"/x), other writers (install/dd/rsync/…) and script indirection;
-// upgrade to shell parsing/a sandbox if those bypasses must be closed.
-// CD_OUTSIDE is best effort too: a cd through $VAR, a script or a subshell is not tracked.
+// shortcut: shell introspection stops at unknown variables ($DIR), aliases, functions,
+// `find -exec`, xargs arguments fed on stdin and script indirection. The cwd is tracked
+// conservatively: after a cd/pushd that may leave the project, every later relative write
+// counts as outside and it never returns (the project root is not known here).
+// `env -C /tmp rm x` is still not resolved; upgrade to a sandbox when those bypasses must
+// be closed.
 
 // fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
-// The attached -t alternative requires preceding whitespace so a path component
-// ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
-const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
-// A cd/pushd to an absolute, parent or home path moves the working directory outside the project
-// for the rest of the command, so a later relative write lands outside without any path separator.
-const CD_OUTSIDE = /(?:^|[;&|]\s*)(?:builtin\s+)?(?:cd|pushd)\s+(?:--\s+)?['"]?(?:~|\/|\.\.(?:\/|['"]?(?:\s|$|[;&|])))/;
-const WRITE_CMD = /(?:^|[;&|]\s*)(?:[A-Za-z_][\w]*=\S*\s+)*(?:sudo\s+)?(?:rm|mv|cp|mkdir|touch|tee|ln|rmdir)\b/;
-const cdThenWrite = (command: string): boolean => {
-  const m = CD_OUTSIDE.exec(command);
-  return !!m && WRITE_CMD.test(command.slice(m.index + m[0].length));
-};
 // A single pipe (not `||`) into a shell or scripting interpreter runs whatever the left side prints,
 // whatever fetched it, so every source is held. Publishing is irreversible, so all package managers are.
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|(?<!\|)\|(?!\|)\s*(?:sudo\s+)?(?:\S*\/)?(?:(?:ba|z|da|a|k)?sh|python[0-9.]*|node|deno|bun|perl|ruby|php)\b|\b(npm|pnpm|yarn|bun)\s+publish\b/;
+// Recursive-force rm is held however the flags are split, ordered or spelled: `rm -rf`, `rm -r -f`,
+// `rm -Rf`, `rm -rfx`, `rm --recursive --force`, `rm --rec --for`. Words after `--` are operands, not flags.
+function rmRecursiveForce(command: string): boolean {
+  // Wrappers are separators too, so `(rm …)`, `$(rm …)`, `{rm …}` and backticks are scanned inside;
+  // a redirection ends the flag token it is glued to, so `rm -rf>log` reads as `rm -rf` + redirect.
+  return command.replace(/[<>]+&?/g, " ").split(/[;&|\n(){}`]/).some((segment) => {
+    const words = segment.trim().split(/\s+/).filter(Boolean).map((w) => w.replace(/^\\/, ""));
+    const at = words.findIndex((w) => /^(?:.*\/)?rm$/.test(w));
+    if (at < 0) return false;
+    let recursive = false;
+    let force = false;
+    for (const w of words.slice(at + 1)) {
+      if (w === "--") break;
+      // GNU getopt_long accepts any unambiguous prefix, so `--r`/`--rec` mean --recursive and
+      // `--f`/`--for` mean --force. Both are unambiguous among rm's long options.
+      if (w.length > 2 && "--recursive".startsWith(w)) recursive = true;
+      else if (w.length > 2 && "--force".startsWith(w)) force = true;
+      else if (/^-[A-Za-z]+$/.test(w)) {
+        if (/[rR]/.test(w)) recursive = true;
+        if (w.includes("f")) force = true;
+      }
+    }
+    return recursive && force;
+  });
+}
+const held = (s: string): boolean => HOLD.test(s) || rmRecursiveForce(s);
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
 
@@ -955,17 +1001,416 @@ function unwrap(command: string): string {
   return s;
 }
 
+type Token = { kind: "word" | "op"; value: string };
+
+/** Shell words and operators, plus the bodies of `$(…)` and backtick substitutions.
+ * Quotes are removed, comments are dropped, redirections stay separate, and heredoc bodies
+ * fed to an interpreter come back in `scripts`. */
+function shellTokens(command: string): { tokens: Token[]; substitutions: string[]; scripts: string[] } {
+  const tokens: Token[] = [];
+  const substitutions: string[] = [];
+  const scripts: string[] = [];
+  let heredocs: Array<{ delim: string; stripTabs: boolean; expand: boolean }> = [];
+  let segmentStart = 0;
+  let word = "";
+  let hasWord = false;
+  const push = () => { if (hasWord) { tokens.push({ kind: "word", value: word }); word = ""; hasWord = false; } };
+  const appendSubstitution = (start: number): number => {
+    const sub = readSubstitution(command, start);
+    if (!sub) return start;
+    substitutions.push(sub.inner);
+    hasWord = true;
+    word += command.slice(start, sub.end + 1);
+    return sub.end;
+  };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    if (c === "#" && !hasWord) { // comment runs to the end of the line
+      while (i + 1 < command.length && command[i + 1] !== "\n") i++;
+      continue;
+    }
+    if (c === "'") {
+      hasWord = true;
+      // Single quotes are literal: keep $ and ~ from reading as expansions downstream.
+      for (i++; i < command.length && command[i] !== "'"; i++) word += command[i] === "$" || command[i] === "~" ? "\\" + command[i] : command[i]!;
+      continue;
+    }
+    if (c === '"') {
+      hasWord = true;
+      for (i++; i < command.length && command[i] !== '"'; i++) {
+        if (command[i] === "\\" && command[i + 1] === "\n") { i++; continue; } // line continuation
+        if (command[i] === "\\" && i + 1 < command.length) { word += command[i]! + command[i + 1]!; i++; continue; }
+        if (command[i] === "`" || (command[i] === "$" && command[i + 1] === "(")) i = appendSubstitution(i);
+        else word += command[i]!;
+      }
+      continue;
+    }
+    if (c === "`" || (c === "$" && command[i + 1] === "(")) { i = appendSubstitution(i); continue; }
+    if (c === "\\" && command[i + 1] === "\n") { i++; continue; } // line continuation joins the lines
+    if (c === "\\" && i + 1 < command.length) { hasWord = true; word += command[++i]!; continue; }
+    if (c === "\n") {
+      push();
+      const owner = tokens.slice(segmentStart).filter((t) => t.kind === "word").map((t) => t.value);
+      tokens.push({ kind: "op", value: ";" }); // newline ends a command
+      segmentStart = tokens.length;
+      if (heredocs.length > 0) {
+        const bodies: string[] = [];
+        i = skipHeredocBodies(command, i, heredocs, substitutions, bodies);
+        if (runsScript(owner)) scripts.push(...bodies); // a shell executes the body, a pager does not
+        heredocs = [];
+      }
+      continue;
+    }
+    if (/\s/.test(c)) { push(); continue; }
+    if (!";|&()<>".includes(c)) { hasWord = true; word += c; continue; }
+    // 2> / 2>> : the digits are a file descriptor, not an argument.
+    if (hasWord && /^\d+$/.test(word)) { word = ""; hasWord = false; } else push();
+    const next = command[i + 1];
+    let op = c;
+    if (c === "&" && next === ">") op = command[i + 2] === ">" ? "&>>" : "&>";
+    else if (c === "&" && next === "&") op = "&&";
+    else if (c === "&" && next === "|") op = "|&";
+    else if (c === "|" && next === "|") op = "||";
+    else if (c === "|" && next === "&") op = "|&";
+    else if (c === ">" && next === ">") op = ">>";
+    else if (c === ">" && next === "|") op = ">|";
+    else if (c === ">" && next === "&") op = ">&";
+    else if (c === "<" && next === "<") op = command[i + 2] === "-" ? "<<-" : command[i + 2] === "<" ? "<<<" : "<<";
+    else if (c === "<" && next === "&") op = "<&";
+    else if (c === "<" && next === ">") op = "<>";
+    i += op.length - 1;
+    tokens.push({ kind: "op", value: op });
+    if (SEPARATOR.has(op)) segmentStart = tokens.length;
+    if (op === "<<" || op === "<<-") { // the delimiter word names the body that follows
+      let j = i + 1;
+      while (j < command.length && (command[j] === " " || command[j] === "\t")) j++;
+      let delim = "";
+      let quoted = false;
+      while (j < command.length && !/[\s;|&()<>]/.test(command[j]!)) {
+        const d = command[j]!;
+        if (d === "'" || d === '"') {
+          quoted = true;
+          for (j++; j < command.length && command[j] !== d; j++) delim += command[j];
+          if (j < command.length) j++;
+        } else if (d === "\\" && j + 1 < command.length) { quoted = true; delim += command[j + 1]; j += 2; }
+        else { delim += d; j++; }
+      }
+      if (delim) heredocs.push({ delim, stripTabs: op === "<<-", expand: !quoted });
+      i = j - 1;
+    }
+  }
+  push();
+  return { tokens, substitutions, scripts };
+}
+
+/** End index of a `$(…)` or backtick substitution starting at `start`, honouring quotes. */
+function readSubstitution(s: string, start: number): { inner: string; end: number } | undefined {
+  if (s[start] === "`") {
+    let inner = "";
+    for (let i = start + 1; i < s.length; i++) {
+      if (s[i] === "\\" && i + 1 < s.length) { inner += s[i]! + s[i + 1]!; i++; continue; }
+      if (s[i] === "`") return { inner, end: i };
+      inner += s[i]!;
+    }
+    return undefined;
+  }
+  if (s[start] !== "$" || s[start + 1] !== "(") return undefined;
+  let depth = 1;
+  let inner = "";
+  for (let i = start + 2; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\" && i + 1 < s.length) { inner += c + s[i + 1]!; i++; continue; }
+    if (c === "'" || c === '"') {
+      inner += c; i++;
+      while (i < s.length && s[i] !== c) {
+        if (c === '"' && s[i] === "\\" && i + 1 < s.length) { inner += s[i]! + s[i + 1]!; i += 2; continue; }
+        inner += s[i]; i++;
+      }
+      if (i < s.length) inner += s[i];
+      continue;
+    }
+    if (c === "(") depth++;
+    else if (c === ")") { depth--; if (depth === 0) return { inner, end: i }; }
+    inner += c;
+  }
+  return undefined;
+}
+
+/** Index of the last line of the heredoc bodies that start after `newline`.
+ * An unquoted delimiter still expands command substitutions in the body, so those are collected. */
+function skipHeredocBodies(command: string, newline: number, heredocs: Array<{ delim: string; stripTabs: boolean; expand: boolean }>, substitutions: string[], bodies: string[]): number {
+  let pos = newline + 1;
+  for (const h of heredocs) {
+    let body = "";
+    while (pos <= command.length) {
+      const end = command.indexOf("\n", pos);
+      const lineEnd = end === -1 ? command.length : end;
+      const line = h.stripTabs ? command.slice(pos, lineEnd).replace(/^\t+/, "") : command.slice(pos, lineEnd);
+      if (line === h.delim) { pos = end === -1 ? command.length + 1 : end; break; }
+      body += command.slice(pos, lineEnd) + "\n";
+      if (end === -1) { pos = command.length + 1; break; }
+      pos = end + 1;
+    }
+    bodies.push(body);
+    if (!h.expand) continue;
+    for (let j = 0; j < body.length; j++) {
+      if (body[j] !== "`" && !(body[j] === "$" && body[j + 1] === "(")) continue;
+      const sub = readSubstitution(body, j);
+      if (sub) { substitutions.push(sub.inner); j = sub.end; }
+    }
+  }
+  return pos - 1;
+}
+
+const SEPARATOR = new Set([";", ";;", "&&", "||", "|", "|&", "&", "(", ")"]);
+// Reserved words and braces delimit compound-command bodies, which are just more commands.
+const RESERVED = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "select", "function", "{", "}", "!", "[[", "]]"]);
+const OUTPUT_REDIRECT = new Set([">", ">>", ">|", "&>", "&>>", ">&", "<>"]);
+
+/** A path that cannot be inside the project: absolute, escaping a relative path,
+ * home or $HOME, or any relative path when the cwd has already left the project. */
+function outsidePath(word: string, cwdOutside = false): boolean {
+  if (/^~(?:\/|$)/.test(word) || /^~[^/]/.test(word)) return true; // ~ and ~user are home directories
+  if (/^\$(?:HOME|\{HOME\})(?:\/|$)/.test(word)) return true;
+  if (word.startsWith("/")) return word !== "/dev/null" && word !== "/dev/stdout" && word !== "/dev/stderr";
+  let depth = 0; // lexical normalisation: a/../../b climbs above the starting point
+  for (const part of word.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") { if (--depth < 0) return true; } else depth++;
+  }
+  return cwdOutside;
+}
+
+/** Non-flag operands, skipping the separate values of flags listed in valueFlags. */
+function operands(args: string[], valueFlags: string[] = []): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") { out.push(...args.slice(i + 1)); break; }
+    if (!a.startsWith("-") || a === "-") { out.push(a); continue; }
+    const eq = a.indexOf("=");
+    if (valueFlags.includes(eq < 0 ? a : a.slice(0, eq)) && eq < 0) i++;
+  }
+  return out;
+}
+
+/** The value of a flag, attached (`-t/x`, `--dir=/x`) or separate (`-t /x`). */
+function flagValue(args: string[], long: string, short: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === `--${long}`) return args[i + 1];
+    if (a.startsWith(`--${long}=`)) return a.slice(long.length + 3);
+    if (a === `-${short}`) return args[i + 1];
+    if (a.startsWith("-") && !a.startsWith("--")) {
+      const j = a.indexOf(short);
+      if (j > 0) return a.slice(j + 1) || args[i + 1];
+    }
+  }
+  return undefined;
+}
+
+function hasFlag(args: string[], long: string, short: string): boolean {
+  return args.some((a) => a === `--${long}` || a.startsWith(`--${long}=`) ||
+    (a.startsWith("-") && !a.startsWith("--") && a.slice(1).includes(short)));
+}
+
+/** The value of a long flag only (`--dir=/x` or `--dir /x`). */
+function longFlagValue(args: string[], long: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === `--${long}`) return args[i + 1];
+    if (a.startsWith(`--${long}=`)) return a.slice(long.length + 3);
+  }
+  return undefined;
+}
+
+// Commands that run another command: descend into what they wrap. Options that take a
+// separate value are skipped so the wrapped command is not mistaken for an option value.
+const WRAPPERS = new Set(["sudo", "doas", "pkexec", "env", "time", "nice", "nohup", "xargs", "command", "builtin", "exec", "timeout", "setsid", "stdbuf", "busybox", "ionice", "chrt", "taskset", "flock", "strace"]);
+const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
+  sudo: new Set(["-a", "-C", "-c", "-D", "-g", "-h", "-p", "-R", "-r", "-T", "-t", "-u", "-U", "--chdir", "--close-from", "--command-timeout", "--group", "--host", "--login-class", "--prompt", "--role", "--type", "--other-user", "--user"]),
+  doas: new Set(["-u", "-C"]),
+  pkexec: new Set(["--user"]),
+  env: new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+  time: new Set(["-f", "-o", "--format", "--output"]),
+  nice: new Set(["-n", "--adjustment"]),
+  xargs: new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof", "--max-args", "--max-chars", "--max-lines", "--max-procs", "--process-slot-var", "--replace"]),
+  exec: new Set(["-a"]),
+  timeout: new Set(["-s", "-k", "--signal", "--kill-after"]),
+  stdbuf: new Set(["-i", "-o", "-e", "--input", "--output", "--error"]),
+  ionice: new Set(["-c", "-n", "-p", "--class", "--classdata", "--pid"]),
+  chrt: new Set(["-T", "-P", "-p"]),
+  taskset: new Set(["-p"]),
+  flock: new Set(["-w", "-E", "-c", "--timeout", "--conflict-exit-code", "--command"]),
+  strace: new Set(["-o", "-e", "-p", "-s", "-u", "-E", "-I", "-b", "-a", "-X", "--output", "--trace", "--attach", "--string-limit", "--user", "--inject", "--signal"]),
+};
+// Positional arguments a wrapper takes before the wrapped command: timeout DURATION,
+// taskset MASK, chrt PRIORITY, flock LOCKFILE.
+const WRAPPER_POSITIONALS: Record<string, number> = { timeout: 1, taskset: 1, chrt: 1, flock: 1 };
+
+// tar letters that consume the next argument; only f (archive) and C (directory) matter here.
+const TAR_VALUE = new Set(["b", "C", "f", "F", "g", "H", "I", "K", "L", "N", "T", "V", "X"]);
+
+/** tar's write targets, including the classic dashless option word (`tar czf …`). */
+function tarWritesOutside(args: string[], cwdOutside = false): boolean {
+  let create = false;
+  let extract = false;
+  let file: string | undefined;
+  let dir: string | undefined;
+  let classic = true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") continue;
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const opt = eq < 0 ? a : a.slice(0, eq);
+      const inline = eq < 0 ? undefined : a.slice(eq + 1);
+      if (opt === "--extract" || opt === "--get") extract = true;
+      if (opt === "--create") create = true;
+      if (opt === "--file") file = inline ?? args[++i];
+      if (opt === "--directory") dir = inline ?? args[++i];
+      continue;
+    }
+    const bundle = a.startsWith("-") ? a.slice(1) : classic && /^[a-zA-Z]+$/.test(a) ? a : undefined;
+    if (bundle === undefined) continue;
+    classic = false;
+    for (const letter of bundle) {
+      const value = TAR_VALUE.has(letter) ? args[++i] : undefined;
+      if (letter === "c") create = true;
+      if (letter === "x") extract = true;
+      if (letter === "f") file = value;
+      if (letter === "C") dir = value;
+    }
+  }
+  return (extract && dir !== undefined && outsidePath(dir, cwdOutside)) || (create && file !== undefined && outsidePath(file, cwdOutside));
+}
+
+/** The words after leading assignments and launcher wrappers: the command that actually runs. */
+function commandWords(words: string[]): string[] {
+  let i = 0;
+  while (i < words.length) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!)) { i++; continue; } // VAR=value prefix
+    const wrapper = words[i]!.split("/").pop()!;
+    if (!WRAPPERS.has(wrapper)) break;
+    i++;
+    const valueFlags = WRAPPER_VALUE_FLAGS[wrapper];
+    while (i < words.length && words[i]!.startsWith("-") && words[i] !== "-") {
+      const opt = words[i]!;
+      i++;
+      if (opt === "--") break;
+      if (!opt.includes("=") && valueFlags?.has(opt)) i++; // separate option value
+    }
+    i += WRAPPER_POSITIONALS[wrapper] ?? 0; // timeout's DURATION, taskset's MASK, ...
+  }
+  return words.slice(i);
+}
+
+/** Interpreters that execute a heredoc or here-string as a script. */
+const INTERPRETERS = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish", "python", "python3", "node", "deno", "bun", "perl", "ruby", "php"]);
+
+/** Whether these command words run an interpreter, so its stdin is a script rather than data. */
+function runsScript(words: string[]): boolean {
+  return INTERPRETERS.has((commandWords(words)[0] ?? "").split("/").pop()!);
+}
+
+/** Whether this simple command writes to a target outside the project. */
+function segmentWritesOutside(words: string[], cwdOutside = false): boolean {
+  const command = commandWords(words);
+  const name = (command[0] ?? "").split("/").pop()!;
+  const args = command.slice(1);
+  const out = (path: string) => outsidePath(path, cwdOutside);
+  const anyOutside = (paths: string[]) => paths.some(out);
+  switch (name) {
+    case "rm": case "rmdir": case "mkdir": case "touch": case "tee": case "shred": case "unlink":
+      return anyOutside(operands(args));
+    case "chmod": case "chown":
+      return anyOutside(operands(args).slice(1)); // mode/owner comes first
+    case "truncate":
+      return anyOutside(operands(args, ["-s", "--size"]));
+    case "cp": case "ln": case "install": {
+      const dir = flagValue(args, "target-directory", "t");
+      if (dir !== undefined) return out(dir);
+      const ops = operands(args);
+      return ops.length > 0 && out(ops[ops.length - 1]!); // destination is the last operand
+    }
+    case "mv": { // mv consumes its sources, so an outside source is deleted too
+      const dir = flagValue(args, "target-directory", "t");
+      return anyOutside(operands(args)) || (dir !== undefined && out(dir));
+    }
+    case "rsync": {
+      const dir = longFlagValue(args, "target-directory"); // rsync -t means times, not target-directory
+      if (dir !== undefined) return out(dir);
+      const ops = operands(args);
+      return ops.length > 0 && out(ops[ops.length - 1]!);
+    }
+    case "dd": {
+      const of = args.find((a) => a.startsWith("of="));
+      return of ? out(of.slice(3)) : false;
+    }
+    case "sed": {
+      if (!hasFlag(args, "in-place", "i")) return false;
+      return anyOutside(operands(args).slice(1)); // first operand is the script
+    }
+    case "tar":
+      return tarWritesOutside(args, cwdOutside);
+    default:
+      return false;
+  }
+}
+
+/** Whether any simple command, substitution or redirection in the line targets a path outside the project. */
+function outsideWrite(command: string): boolean {
+  const { tokens, substitutions, scripts } = shellTokens(command);
+  let words: string[] = [];
+  let redirects: string[] = [];
+  let cwdOutside = false; // a previous cd/pushd may have left the project; never returns
+  const flush = (): boolean => {
+    const outside = redirects.some((r) => outsidePath(r, cwdOutside)) || segmentWritesOutside(words, cwdOutside);
+    const cmd = commandWords(words);
+    const name = (cmd[0] ?? "").split("/").pop()!;
+    if (name === "cd" || name === "pushd") {
+      const target = operands(cmd.slice(1))[0];
+      // Bare cd goes home; `cd -` and `pushd +N` go somewhere unknown.
+      if (target === undefined || target === "-" || target.startsWith("+") || outsidePath(target, cwdOutside)) cwdOutside = true;
+    }
+    words = [];
+    redirects = [];
+    return outside;
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t.kind === "word") {
+      // Reserved words only delimit a command at command position; elsewhere they are arguments.
+      if (RESERVED.has(t.value) && words.length === 0 && redirects.length === 0) continue;
+      words.push(t.value);
+      continue;
+    }
+    if (SEPARATOR.has(t.value)) { if (flush()) return true; continue; }
+    if (t.value === "<<<" && runsScript(words)) { // the here-string is the interpreter's script
+      const payload = tokens[i + 1];
+      if (payload?.kind === "word" && outsideWrite(payload.value)) return true;
+    }
+    const target = tokens[i + 1];
+    if (target?.kind === "word") {
+      i++;
+      const fdDup = (t.value === ">&" || t.value === "<&") && (/^\d+$/.test(target.value) || target.value === "-");
+      if (OUTPUT_REDIRECT.has(t.value) && !fdDup) redirects.push(target.value);
+    }
+  }
+  return flush() || substitutions.some(outsideWrite) || scripts.some(outsideWrite);
+}
+
 export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 
 export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
-  if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner) || cdThenWrite(command) || cdThenWrite(inner))
+  if (outsideWrite(command) || outsideWrite(inner))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {
-    ...(HOLD.test(command) || HOLD.test(inner) ? { hold: true } : {}),
+    ...(held(command) || held(inner) ? { hold: true } : {}),
     ...(LOCK.test(command) || LOCK.test(inner) ? { lock: true } : {}),
   };
 }
@@ -994,6 +1439,18 @@ The following skills are available to you. Use load_skill to read one again in f
 ${parts.join("\n\n")}`;
 }
 
+/** The handoff summary shape every node writes for its downstream nodes. */
+export const SUMMARY_TEMPLATE = `## Done
+What changed and whether it works.
+## Decisions
+Choices you made and why.
+## Files
+Each file you touched and what it now holds.
+## Next
+What the next node should do first.
+## Open
+Unresolved questions, risks, or checks that still fail.`;
+
 /** Shared rules for every kind; kind-specific rules are appended by nodePrompt. */
 function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = false, refsDir?: string): string {
   const where = workspaceDir
@@ -1009,7 +1466,9 @@ function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = fals
 
 # Graphview node rules (fixed)
 ${where}
-- When your work is done, call submit_output(files, summary): the files you wrote, and a short written summary the next node reads. The app checks that each declared output exists (globs must match at least one file), runs your check command if any, and records the result.
+- When your work is done, call submit_output(files, summary): the files you wrote, and a handoff summary the next node reads. The app checks that each declared output exists (globs must match at least one file), runs your check command if any, and records the result.
+- Write the summary for the next node in this shape (one or two lines per heading; write "none" when a heading does not apply):
+${SUMMARY_TEMPLATE.split("\n").map((line) => `  ${line}`).join("\n")}
 - When you need a decision from the user, call ask_user(question, options?). The answer comes back as the tool result; keep working after it.
 ${nodeKind(node) === "agent" ? `- You may call spawn_subagent(kind, task, steps?) to delegate a bounded read-only question (explore) or critique (review) to a subagent that cannot change files; its summary comes back as the tool result.\n` : ""}
 ${container ? `
@@ -1030,6 +1489,55 @@ export function milestoneResolverInstructions(node: GraphNode, dir: string, refs
 - The engine parked a conflicted merge of an incoming graph branch into the graph branch in this resolver workspace. Repair the conflicted files with read/write/edit/bash; keep changes limited to the files listed in your first message.
 - NEVER run git commit, git merge --continue, checkout, branch or worktree commands: submitting commits the pending merge for you and publishes it to the graph branch.
 - Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
+}
+
+/** One upstream handoff: the edge that delivered the work (route/label), why the route was taken,
+ *  the upstream summary (indented so its own headings stay inside the entry) and its output files. */
+export function handoffEntry(args: {
+  node: GraphNode; edge?: GraphEdge; routeReason?: string | null; summary?: string | null; files?: string[];
+}): string {
+  const { node, edge, routeReason, summary, files } = args;
+  const via = [
+    edge?.route?.trim() ? `route: ${edge.route.trim()}` : "",
+    edge?.label?.trim() ? `label: ${edge.label.trim()}` : "",
+  ].filter(Boolean);
+  // One handoff entry per line: a condition's reason is free text and may span lines.
+  const reason = routeReason?.trim().replace(/\s*\r?\n\s*/g, " ");
+  const text = summary ?? "";
+  const lines = [
+    `- Node "${node.id}" (${node.title})${via.length ? ` via ${via.join("; ")}` : ""}`,
+    reason ? `  route reason: ${reason}` : "",
+  ];
+  // A multi-line summary keeps its own headings: indent it so it stays inside this entry.
+  if (text.includes("\n")) lines.push("  summary:", ...text.split("\n").map((line) => `    ${line}`));
+  else if (text) lines.push(`  summary: ${text}`);
+  else if (!reason) lines.push("  summary: (none)");
+  lines.push(`  files: ${(files ?? node.output.files).join(", ")}`);
+  return lines.filter(Boolean).join("\n");
+}
+
+/** Handoff entries for every DONE upstream node, from the edge that actually delivered it.
+ *  One entry per upstream node (parallel edges collapse) and skipped parents are named separately. */
+export function upstreamHandoffEntries(graph: Graph, nodeId: string, doc: RunDocState | undefined): { handoffs: string[]; skipped: string[] } {
+  const incoming = withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)
+    .filter((e) => e.route === undefined || doc?.nodes[e.from]?.route === e.route || doc?.nodes[e.from]?.status === "skipped");
+  const handoffs: string[] = [];
+  const skipped: string[] = [];
+  const seen = new Set<string>();
+  for (const edge of incoming) {
+    if (seen.has(edge.from)) continue;
+    seen.add(edge.from);
+    const u = graph.nodes.find((n) => n.id === edge.from);
+    if (!u) continue;
+    const r = doc?.nodes[u.id];
+    const status = r?.status ?? "waiting";
+    if (status === "done") {
+      const reason = r?.routeReason ?? null;
+      // A condition's summary is its route reason: hand it over once.
+      handoffs.push(handoffEntry({ node: u, edge, routeReason: reason, summary: r?.summary === reason ? null : r?.summary, files: r?.outputFiles ?? u.output.files }));
+    } else if (status === "skipped") skipped.push(`${u.id} (${u.title})`);
+  }
+  return { handoffs, skipped };
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
@@ -1143,6 +1651,10 @@ export async function validateOutputs(root: string, node: GraphNode): Promise<{ 
 
 export interface RunEngineOptions {
   projectDir: string;
+  /** Shared server-wide admission broker. */
+  scheduler?: GlobalScheduler;
+  /** Stable project identity used in broker lease keys. */
+  projectId?: string;
   /** The engine's background context. */
   context: Context;
   /** Used to check that a node's model exists. Omitted in unit tests of the scheduler alone. */
@@ -1189,6 +1701,8 @@ export interface RaiseEvent {
   details: string;
   /** The inbox item of the raise. */
   itemId: string;
+  /** Subgraph design ids from the root to the deepest one containing the node (only when it came from a child). */
+  scope?: string[];
 }
 
 /** An action of the Architect to record and announce. */
@@ -1199,6 +1713,10 @@ export interface RunApi {
   seedRecords(name: string, seeds: Array<{ node: string; summary: string | null; outputFiles: string[] | null; route: string | null; routeReason: string | null; sha: string; defHash: string; usageArchived?: NodeUsage }>, lineage: RunLineage, base?: { baseBranch: string | null; baseCommit: string | null; graphStart: string | null }, dropped?: string[]): Promise<{ ok: true } | { ok: false; error: string }>;
   continueGraph(source: string, child: string, fromNode?: string): Promise<{ ok: true; seeded: string[]; dropped: string[] } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Stop ONE running node cooperatively (pauseRun's per-node path): it waits stopped until retry clears it. */
+  stopNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string; unknown?: boolean }>;
+  /** Skip a waiting/held/needs-user node; dead downstream settles as skipped via routingPass. */
+  skipNode(name: string, node: string): Promise<{ ok: true; skipped: string[] } | { ok: false; error: string; unknown?: boolean }>;
   runView(name: string): Promise<LiveRunState | null>;
   /** Same view, kept current by a document watch: a poll of every graph costs no snapshot read. Optional so fakes without it fall back to runView. */
   sidebarView?(name: string): Promise<LiveRunState | null>;
@@ -1227,8 +1745,11 @@ export interface RunApi {
   syncGraph(name: string): Promise<{ removed: string[]; added: string[] }>;
   /** Architect: let a held (or needs-user) node continue in its own conversation. Refused for any other status. */
   releaseNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string }>;
-  /** Architect: tell the user. Hands the node's raise items to the user and adds a needs-you notice. */
-  notifyUser(name: string, node: string | null, message: string): Promise<{ ok: true; node: string } | { ok: false; error: string }>;
+  /**
+   * Architect: tell the user. Hands the node's raise items to the user and adds a needs-you notice.
+   * `scope` (a child Architect's subtree) limits the default target when no node is given.
+   */
+  notifyUser(name: string, node: string | null, message: string, scope?: ReadonlySet<string>): Promise<{ ok: true; node: string } | { ok: false; error: string }>;
   /** Append an entry to the action log and emit it to action listeners. */
   recordAction(name: string, action: ActionInput): Promise<ArchitectAction>;
   /** Live action events of one graph (in-memory; the log itself is durable in the run state). */
@@ -1246,6 +1767,8 @@ export interface RunApi {
   close(): Promise<void>;
   /** Test-only: sizes of the process-lifetime caches, for the leak regression tests. */
   cacheStatsForTests?(): { lanes: number; hooks: number; superseded: number };
+  /** Test-only: internal fields of one node's run record that the live view does not expose. */
+  nodeRecordForTests?(name: string, node: string): Promise<{ seq: number; notifyKey: string | null; rewinding: boolean } | null>;
   setHarness(h: Harness): void;
   /** Podman-backed lanes for one graph, inspected fresh on every call. */
   containers(name: string): Promise<LaneInspection[] | null>;
@@ -1296,6 +1819,9 @@ export function createRunEngine(opts: RunEngineOptions): {
   api: RunApi;
 } {
   const { projectDir } = opts;
+  const scheduler = opts.scheduler ?? new GlobalScheduler();
+  const schedulerProjectId = opts.projectId ?? "standalone";
+  const schedulerUnregister = new Map<string, () => void>();
   const worktreeRoot = opts.worktreeRoot;
   const dataDir = opts.dataDir ?? worktreeRoot.replace(/[\\/]worktrees$/, "");
   const gitRunner = opts.gitRunner ?? systemGitRunner;
@@ -1495,6 +2021,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const rec = state.nodes[nodeId];
     closeSegment(rec, "failed");
     rec.status = "failed";
+    rec.stopped = false;
     rec.finishedAt = new Date().toISOString();
   }
 
@@ -1521,6 +2048,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (r.attempt >= r.maxAttempts) {
       raiseHeld(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
       r.status = "needs-user";
+      r.stopped = false;
       r.finishedAt = new Date().toISOString();
     } else if (retryableKinds.has(r.kind)) {
       closeSegment(r, "failed");
@@ -1530,7 +2058,10 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.checkpointLastSha = null;
       r.lastCheckFailSha = null;
       r.noProgressChecks = 0;
+      r.lastCommand = null;
+      r.sameCommandCount = 0;
       r.status = "waiting";
+      r.stopped = false;
       r.failure = why;
       r.nextNotes = repairNotes(why, r.kind);
       r.submitted = false;
@@ -1652,6 +2183,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         // The attempt continues in a new stretch: this one ends at the failed check, not across the wait.
         closeSegment(r, "failed");
         r.status = "waiting";
+        r.stopped = false;
         r.submitted = false;
         r.failure = why;
       }
@@ -1670,12 +2202,16 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!rec) return;
     closeSegment(rec, "done");
     rec.status = "done";
+    rec.stopped = false;
     rec.summary = summary;
     rec.outputFiles = files;
+    rec.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
     rec.finishedAt = new Date().toISOString();
     rec.resumeNote = null;
     rec.lastCheckFailSha = null;
     rec.noProgressChecks = 0;
+    rec.lastCommand = null;
+    rec.sameCommandCount = 0;
     if (materialization) {
       rec.fpVersion = materialization.fpVersion;
       rec.outputFp = materialization.outputFp;
@@ -1692,7 +2228,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   async function wakeRun(name: string): Promise<void> {
     await dispatchRaises(name).catch(() => {}); // a raise goes to the Architect before anything else happens
     const doc = await readRun(name);
-    if (!doc || doc.status === "paused" || doc.status === "finished") return;
+    if (!doc || doc.status === "paused" || doc.status === "finished" || doc.status === "done" || doc.status === "attention") return;
     if (!doc.runTaskId || (await taskState(doc.runTaskId)) !== "live") {
       await createRunTask(name);
       return;
@@ -1708,6 +2244,31 @@ export function createRunEngine(opts: RunEngineOptions): {
     }, ctx);
   }
 
+  const graphLeaseKey = (graph: string, nodeId: string, seq: number): LeaseKey => ({
+    projectId: schedulerProjectId, graph, nodeId, seq,
+  });
+  const primeScheduler = (graph: string, doc: RunDocState | null | undefined): void => {
+    // Flag off: never register, prime or wake, so the legacy path stays byte-identical.
+    if (!doc || !runSettings().globalSchedulerEnabled) return;
+    // Only a running graph gets a waker: reconcile primes done/attention graphs too, and a woken
+    // done graph would be reopened by createRunTask. Drop any stale registration instead.
+    if (doc.status !== "running") { releaseSchedulerGraph(graph); return; }
+    if (!schedulerUnregister.has(graph)) {
+      schedulerUnregister.set(graph, scheduler.registerGraph(schedulerProjectId, graph, () => {
+        void wakeRun(graph).catch(() => {});
+      }));
+    }
+    scheduler.prime(schedulerProjectId, graph, Object.entries(doc.nodes)
+      .filter(([, rec]) => rec.status === "running")
+      .map(([nodeId, rec]) => ({ nodeId, seq: rec.seq, resumeAt: rec.resumeAt })));
+  };
+  /** Drop a graph's leases, queue place and waker: a completed or stopped graph must not be woken again. */
+  const releaseSchedulerGraph = (graph: string): void => {
+    scheduler.releaseGraph(schedulerProjectId, graph);
+    schedulerUnregister.get(graph)?.();
+    schedulerUnregister.delete(graph);
+  };
+
   /** Conversation ids aborted by an explicit Pause/Retry/Start fresh, whose in-flight failure is no longer relevant. */
   const requestedNodeAborts = new Set<number>();
   /**
@@ -1717,9 +2278,13 @@ export function createRunEngine(opts: RunEngineOptions): {
   const supersededSeqs = new Map<string, number>();
   const markSuperseded = (name: string, nodeId: string, seq: number): void => {
     supersededSeqs.set(`${name}/${nodeId}`, seq);
+    if (runSettings().globalSchedulerEnabled) scheduler.release(graphLeaseKey(name, nodeId, seq));
   };
   const isSuperseded = (name: string, nodeId: string, seq: number): boolean =>
     (supersededSeqs.get(`${name}/${nodeId}`) ?? -1) >= seq;
+  // Nodes with a rewind claim whose git ops are in flight in THIS process. The persisted `rewinding`
+  // flag alone would strand the node forever after a crash between claim and final commit.
+  const rewindingInFlight = new Set<string>();
 
   /** Abort every registered subagent/reviewer child spawned by this conversation, then drop its registry entry. */
   async function abortRegisteredChildren(parentConvId: number): Promise<void> {
@@ -1763,8 +2328,10 @@ export function createRunEngine(opts: RunEngineOptions): {
   }
 
   /** Abort a node's previous conversation and wait until its tools have stopped before reusing the node.
-   *  `keepRoots` is for the steer path, which continues the same conversation after the abort. */
-  async function abortConversation(rec: Pick<NodeRunRec, "conversationId">, opts?: { keepRoots?: boolean }): Promise<void> {
+   *  `keepRoots` is for the steer path, which continues the same conversation after the abort.
+   *  `notice` is queued into the conversation first (a display-only write, so the abort keeps it and the
+   *  next boundary places it): a continued conversation then knows why its previous attempt stopped. */
+  async function abortConversation(rec: Pick<NodeRunRec, "conversationId">, opts?: { keepRoots?: boolean; notice?: string }): Promise<void> {
     if (rec.conversationId === null) return;
     const id = rec.conversationId;
     await abortRegisteredChildren(id).catch(() => {});
@@ -1772,6 +2339,12 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!conv) {
       if (!opts?.keepRoots) dropConversationRoots(id);
       return;
+    }
+    if (opts?.notice) {
+      await conv.submit({
+        type: "write",
+        entry: { kind: "app.note", model: [{ role: "user", content: `[Graphview] ${opts.notice}`, timestamp: Date.now() }] },
+      } as any, ctx).catch(() => {});
     }
     requestedNodeAborts.add(id);
     try {
@@ -2078,6 +2651,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   const notifier = opts.notifier ?? new ServerNotifier({
     readWebhookUrl: () => readNotifyWebhookUrl(notifyStore),
     webhookFetch: notifyFetch,
+    legs: [pushNotifyLeg()],
   });
   function fireNotifyWebhook(payload: NotifyWebhookPayload): void {
     // Legacy lifecycle fires (node-done/node-failed) keep their exact payloads; canonical
@@ -2218,9 +2792,16 @@ export function createRunEngine(opts: RunEngineOptions): {
         return true;
       }, ctx);
       if (!claimed) continue;
+      // The subtree that contains the node, root first: a child Architect is preferred for its own raises.
+      // Exact membership, never a prefix: a parent node named "<subgraph>--x" is not in that subtree.
+      const scope = Object.entries(doc.subgraphs ?? {})
+        .filter(([, info]) => info.nodes.includes(item.node))
+        .sort((a, b) => a[1].depth - b[1].depth)
+        .map(([id]) => id);
       const handle = await opts.onRaise({
         graph: name, node: item.node, nodeTitle: (graph && nodeOf(graph, item.node)?.title) || item.node,
         kind: (item.reason ?? "node-failed") as RaiseKind, details: item.text, itemId: item.id,
+        ...(scope.length ? { scope } : {}),
       }).catch(() => false as const);
       if (handle === false) {
         await harness.commit(async (tx) => {
@@ -2246,10 +2827,22 @@ export function createRunEngine(opts: RunEngineOptions): {
       const d = await runDoc(tx, name);
       const rec = d.nodes[nodeId];
       if (rec?.status !== "running" || rec.seq !== seq || isSuperseded(name, nodeId, seq)) return;
-      if (rejectedReview) rec.rejectedReview = rejectedReview;
+      if (rejectedReview) {
+        rec.rejectedReview = rejectedReview;
+        rec.reviewHistory = [...(rec.reviewHistory ?? []), rejectedReview];
+      }
+      const rounds = rec.reviewHistory ?? [];
+      // Enough changes rounds in a row: stop the review loop and hand the decision to the user.
+      const escalate = kind === "changes-requested" && rounds.length >= REVIEW_ESCALATE_AFTER;
+      const text = escalate ? escalationText(rounds, details) : details;
       // A held node is parked, not working: its timing stops here and a release opens a new segment.
       closeSegment(rec, "needs-user");
-      raise(d, nodeId, kind, details);
+      raise(d, nodeId, kind, text);
+      if (escalate) {
+        // raise() dedupes an unresolved raise of the same kind, so update that item too.
+        const item = d.inbox.find((i) => i.node === nodeId && i.kind === "raise" && i.reason === kind && !i.resolved);
+        if (item) { item.text = text; item.to = "user"; }
+      }
     }, ctx);
     await wakeRun(name);
   }
@@ -2743,6 +3336,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       else if (d.graphPr?.headSha === refs.sha) d.graphPr.state = "merged";
       d.nodes[nodeId].branch = refs.head;
       d.notes = [...new Set([...d.notes, ...warnings])];
+      const evidence = d.nodes[nodeId].evidence;
+      if (evidence) evidence.verified = evidence.checks.length > 0 && evidence.checks.at(-1)?.exitCode === 0 && evidence.outputs.length === 0;
       markDone(d, nodeId, [summary, ...warnings].join("\n"), []);
     }, ctx);
     await fireLifecycleHook("node_done", name, nodeId);
@@ -2812,9 +3407,35 @@ export function createRunEngine(opts: RunEngineOptions): {
       piToolResult(await getNodeTools().submitOutput(await nodeToolCtx(Number(api.conversationId)), args, { api, context })),
   });
 
+  /** After this many identical failing bash commands in a row, nudge the model to change course. */
+  const REPEAT_COMMAND_LIMIT = 3;
+
+  /**
+   * Remember the node's last bash command and count identical failures in a row. At
+   * REPEAT_COMMAND_LIMIT the returned hint tells the model that retrying it unchanged cannot help
+   * (the run-DB evidence: the same command repeated up to 21 times in one conversation).
+   */
+  async function repeatCommandHint(name: string | undefined, nodeId: string | undefined, seq: number | undefined,
+    command: string, isFailure: boolean): Promise<string> {
+    if (!name || !nodeId || seq === undefined) return "";
+    const rec = (await readRun(name))?.nodes[nodeId];
+    if (!rec || rec.seq !== seq) return "";
+    const same = isFailure && rec.lastCommand === command;
+    const count = same ? rec.sameCommandCount + 1 : isFailure ? 1 : 0;
+    await harness.commit(async (tx) => {
+      const r = (await runDoc(tx, name)).nodes[nodeId];
+      if (!r || r.seq !== seq) return;
+      r.lastCommand = command;
+      r.sameCommandCount = count;
+    }, ctx).catch(() => {});
+    return count >= REPEAT_COMMAND_LIMIT
+      ? `\n\nYou have run this exact command ${count} times and it keeps failing. Repeating it unchanged will not help: change the command, or fix the underlying problem first.`
+      : "";
+  }
+
   const bashTool = defineTool({
     name: "bash",
-    description: "Run a shell command in the project folder. Git history commands and writes outside the project are blocked; risky commands wait for Allow/Deny; install/test/build commands wait for a per-graph lock.",
+    description: "Run a shell command in the project folder. Git history commands and writes outside the project (absolute, parent-relative, ~ or $HOME targets, including redirections) are blocked by a best-effort shell check, not a sandbox; risky commands wait for Allow/Deny; install/test/build commands wait for a per-graph lock.",
     parameters: obj({ command: str(), timeout: opt(num({ description: "Timeout in seconds" })) }),
     replay: "safe",
     outputLimits: { retain: "tail" },
@@ -2880,14 +3501,22 @@ export function createRunEngine(opts: RunEngineOptions): {
         const message = `Command exited with code ${code}`;
         return { ...failed(output, message), diagnostics: [{ severity: "error" as const, code: "exit_code", message }] };
       };
+      // Every executed command feeds the repeat counter; the hint rides on its result's last text part.
+      const tracked = async <T extends { output: Array<{ type: string; text?: string }> }>(result: T, isFailure: boolean): Promise<T> => {
+        const hint = await repeatCommandHint(where?.graph, where?.node, rec?.seq, command, isFailure);
+        if (!hint) return result;
+        const output = result.output.map((part, i, all) =>
+          i === all.length - 1 && part.type === "text" ? { ...part, text: `${part.text ?? ""}${hint}` } : part);
+        return { ...result, output };
+      };
       if (isolation === "container" && where) {
         const result = await execForNode(where.graph, where.node, command,
           (timeoutSec ?? 600) * 1000, context.abortSignal, (chunk) => { void Promise.resolve(api.output(chunk)).catch(() => {}); });
-        if (result.killed) return failed(result.out, `command timed out or was aborted after ${timeoutSec ?? 600} seconds`);
+        if (result.killed) return tracked(failed(result.out, `command timed out or was aborted after ${timeoutSec ?? 600} seconds`), true);
         if (!result.ok && [125, 126, 127].includes(result.code))
-          return failed(result.out, `command failed to run (exit ${result.code})`);
-        if (result.code === 0) return text(result.out || "(no output)");
-        return exited(result.out, result.code);
+          return tracked(failed(result.out, `command failed to run (exit ${result.code})`), true);
+        if (result.code === 0) return tracked(text(result.out || "(no output)"), false);
+        return tracked(exited(result.out, result.code), true);
       }
       const env = api.env;
       if (!env) return text("no shell environment", true);
@@ -2901,11 +3530,11 @@ export function createRunEngine(opts: RunEngineOptions): {
         const error = result.error.code === "timeout"
           ? `command timed out after ${timeoutSec ?? 600} seconds: ${result.error.message}`
           : `command failed to run: ${result.error.message}`;
-        return failed(retained.text, error);
+        return tracked(failed(retained.text, error), true);
       }
       const exit = result.value.exitCode;
-      if (exit === 0) return text(retained.text || "(no output)");
-      return exited(retained.text, exit);
+      if (exit === 0) return tracked(text(retained.text || "(no output)"), false);
+      return tracked(exited(retained.text, exit), true);
     },
   });
 
@@ -3397,22 +4026,10 @@ export function createRunEngine(opts: RunEngineOptions): {
     return ref;
   }
 
-  /** Handoff text of every DONE upstream node. Skipped parents are named separately in the first message. */
+  /** Handoff text of every DONE upstream node, from the edge that actually delivered it.
+   *  Skipped parents are named separately in the first message. */
   async function upstreamHandoffs(graph: Graph, nodeId: string): Promise<{ handoffs: string[]; skipped: string[] }> {
-    const docNow = await readRun(graph.name);
-    const upstream = withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)
-      .filter((e) => e.route === undefined || docNow?.nodes[e.from]?.route === e.route || docNow?.nodes[e.from]?.status === "skipped")
-      .map((e) => nodeOf(graph, e.from)!).filter(Boolean);
-    const handoffs: string[] = [];
-    const skipped: string[] = [];
-    for (const u of upstream) {
-      const status = docNow?.nodes[u.id]?.status ?? "waiting";
-      if (status === "done") {
-        const r = docNow?.nodes[u.id];
-        handoffs.push(`- Node "${u.id}" (${u.title})\n  summary: ${r?.summary ?? "(none)"}\n  files: ${(r?.outputFiles ?? u.output.files).join(", ")}`);
-      } else if (status === "skipped") skipped.push(`${u.id} (${u.title})`);
-    }
-    return { handoffs, skipped };
+    return upstreamHandoffEntries(graph, nodeId, await readRun(graph.name));
   }
 
   /**
@@ -3773,8 +4390,15 @@ export function createRunEngine(opts: RunEngineOptions): {
       joinCheckAborts.set(key, checkAbort);
       const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, checkAbort.signal]) : checkAbort.signal;
       try {
+        const checkStarted = Date.now();
         const result = await trackCheck(key, execForNode(name, node.id, node.output.check, checkTimeoutMs(), signal));
         if (signal.aborted) return null; // an abort is not a check failure; the paused node was already reset
+        await harness.commit(async (tx) => {
+          const current = (await runDoc(tx, name)).nodes[node.id];
+          if (!current || current.seq !== rec.seq) return;
+          current.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
+          current.evidence.checks.push({ command: node.output.check!, exitCode: result.code, durationMs: Math.max(0, Date.now() - checkStarted), outputTail: outputTail(result.out) });
+        }, ctx);
         const failure = checkFailure(node.output.check, result);
         if (failure) {
           await recordCheckFailure(name, node.id, rec.seq, failure, result.groupAlive);
@@ -3794,8 +4418,12 @@ export function createRunEngine(opts: RunEngineOptions): {
       return delivered.error;
     }
     const materialization = await materializationFor(name, node.id, { summary: joinSummary(state), files: validated.files, picked: state.picked ?? null });
+    const captured = await outputEvidence(rec.workspaceDir ?? projectDir, validated.files);
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
+      const current = d.nodes[node.id];
+      const checks = current.evidence?.checks ?? [];
+      current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && checks.at(-1)?.command === node.output.check && checks.at(-1)?.exitCode === 0)) };
       d.joins[node.id] = plain(state);
       markDone(d, node.id, joinSummary(state), validated.files, materialization);
     }, ctx);
@@ -3937,6 +4565,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (d.nodes[nodeId]?.status === "running") {
           closeSegment(d.nodes[nodeId], "paused");
           d.nodes[nodeId].status = "waiting";
+          d.nodes[nodeId].stopped = false;
           d.nodes[nodeId].submitted = false;
           d.nodes[nodeId].resumeAt = null;
           // A deferred join keeps an existing conversation: no transcript is thrown away.
@@ -4184,7 +4813,8 @@ Do the work now.`;
       resolveFailItems(d, nodeId);
     }, ctx);
     const message = graphPrMessage({ graph, node, patch: review.patch, base: refs.base, head: refs.head,
-      approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs });
+      approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs,
+      history: rec.reviewHistory });
     await startConversation(name, nodeId, runTaskId, {
       instructions: graphPrInstructions(baseNodePrompt(node, undefined, false, refsDir(name))), tools: milestoneTools,
       firstMessage: message, resumeMessage: message,
@@ -4253,11 +4883,13 @@ Do the work now.`;
     // The loop starts a new stretch of work for every node it reopens.
     closeSegment(r, "superseded");
     r.status = "waiting";
+    r.stopped = false;
     r.submitted = false;
     r.finishedAt = null;
     r.failure = null;
     r.summary = null;
     r.outputFiles = null;
+    r.evidence = null;
     r.route = null;
     r.routeReason = null;
     r.loopPending = false;
@@ -4841,6 +5473,7 @@ Do the work now.`;
     phases: {
       schedule: async (task, runtime, context) => {
         const name = task.input.name;
+        try {
         const doc = await readRun(name, context);
         const graph = await readGraph(name);
         const unrunnable = graph && doc ? await unrunnableReason(name) : undefined;
@@ -4852,6 +5485,7 @@ Do the work now.`;
           await runtime.commit(() => ({ status: "terminal" as const, outcome: { status: "failed" as const, error: { message: "graph.json or the run state is gone" } } }), context);
           return;
         }
+        primeScheduler(name, doc);
 
         const poke = RunPoke.key(`poke.${doc.pokeSeq}`);
         const checkpoint: RunTaskCheckpoint = { phase: "schedule", name };
@@ -4934,6 +5568,7 @@ Do the work now.`;
               const r = d.nodes[id];
               if (r && r.status === "waiting") {
                 r.status = "skipped";
+                r.stopped = false;
                 r.finishedAt = new Date().toISOString();
                 r.summary = "skipped: upstream route was not taken";
               }
@@ -4975,6 +5610,8 @@ Do the work now.`;
         // per-node loop never re-reads the whole RunDoc.
         const liveStatus = new Map<string, NodeStatus>(graph.nodes.map((n) => [n.id, statusOf(n.id)]));
         const liveStatusOf = (id: string): NodeStatus => liveStatus.get(id) ?? "waiting";
+        const pendingStarts: Array<{ id: string; kind: NodeKind; lane: string }> = [];
+        const globalScheduling = runSettings().globalSchedulerEnabled;
         for (const id of routing.skip) if (liveStatus.get(id) === "waiting") liveStatus.set(id, "skipped");
         for (const node of graph.nodes) {
           if (slots <= 0) break;
@@ -4988,7 +5625,8 @@ Do the work now.`;
           // one incoming edge is live. Roots (no incoming edges) start unconditionally.
           if (nodeKind(node) === "milestone" && !milestoneReady(graph, node.id, liveStatusOf, milestoneReachByNode)) continue;
           const previous = afterFails.nodes[node.id];
-          if (afterFails.status !== "running" || !previous || liveStatusOf(node.id) !== "waiting") continue;
+          if (afterFails.status !== "running" || !previous || liveStatusOf(node.id) !== "waiting" || previous.stopped) continue;
+          if (previous.rewinding && rewindingInFlight.has(`${name}/${node.id}`)) continue;
           // Per-provider circuit breaker: a node on a cooling-down provider/model waits; others start normally.
           if (LLM_KINDS.has(nodeKind(node)) && Object.keys(afterFails.providerCooldowns ?? {}).length) {
             const model = await resolveModelFor(node, graph).catch(() => null);
@@ -5015,6 +5653,12 @@ Do the work now.`;
           // Pause/Retry/transient resumes already advanced the seq and notify key for their continuation.
           const seq = previous.resumeNote || previous.loopNote ? previous.seq : previous.seq + 1;
           const kind = nodeKind(node);
+          const globalAdmission = globalScheduling;
+          const lease = graphLeaseKey(name, node.id, seq);
+          if (globalAdmission && !scheduler.tryAcquire(lease, {
+            globalParallelCap: runSettings().globalParallelCap,
+            parallelCap: runSettings().parallelCap,
+          })) continue;
           const workspaceDir = previous?.lane ? previous.workspaceDir
             : kind === "milestone" ? projectDir : spaces.dirOf[node.id] ?? projectDir;
           await runtime.commit(async (tx) => {
@@ -5023,7 +5667,7 @@ Do the work now.`;
             if (d.status !== "running" || prev?.status !== "waiting" || prev.seq !== previous.seq) return;
             d.nodes[node.id] = {
               ...prev,
-              failure: null, status: "running", submitted: false, seq,
+              failure: null, status: "running", submitted: false, stopped: false, seq, rewinding: false,
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
@@ -5032,18 +5676,54 @@ Do the work now.`;
             };
             openSegmentFor(d.nodes[node.id]);
           }, context);
+          if (globalAdmission) {
+            const committed = await readRun(name, context);
+            const admitted = committed?.nodes[node.id];
+            if (admitted?.status !== "running" || admitted.seq !== seq) {
+              scheduler.release(lease);
+              continue;
+            }
+            liveStatus.set(node.id, "running");
+            slots -= 1;
+            // admitted.lane is still null here (prepareNodeLane runs in startSafely): resolve the lane
+            // the same way it will, so same-lane nodes are batched apart instead of every node alone.
+            pendingStarts.push({ id: node.id, kind, lane: admitted.lane ?? previous.lane ?? analyzeLanesCache(graph).laneOf[node.id] ?? node.id });
+            continue;
+          }
           await startSafely(name, node.id, kind, Number(task.id), context);
           // A start can leave the node running, held, failed or (a join) done: refresh the map from
           // that one read instead of re-reading the doc for every waiting candidate.
           const afterStart = await readRun(name, context);
+          if (globalAdmission) primeScheduler(name, afterStart);
           for (const [id, r] of Object.entries(afterStart?.nodes ?? {})) liveStatus.set(id, r.status);
           if (liveStatusOf(node.id) === "running") slots -= 1;
+        }
+
+        if (pendingStarts.length) {
+          const pending = [...pendingStarts];
+          while (pending.length) {
+            const batch: typeof pending = [];
+            const lanes = new Set<string>();
+            for (let i = 0; i < pending.length && batch.length < 8;) {
+              if (lanes.has(pending[i]!.lane)) { i++; continue; }
+              const [item] = pending.splice(i, 1);
+              batch.push(item!);
+              lanes.add(item!.lane);
+            }
+            await Promise.all(batch.map(async ({ id, kind }) => {
+              await startSafely(name, id, kind, Number(task.id), context);
+              const afterStart = await readRun(name, context);
+              primeScheduler(name, afterStart);
+              for (const [nodeId, rec] of Object.entries(afterStart?.nodes ?? {})) liveStatus.set(nodeId, rec.status);
+            }));
+          }
         }
 
         // A node may have finished inside this same scheduler invocation: clean up before it terminates.
         await cleanupDoneJoins(name, graph, context);
         await dispatchRaises(name).catch(() => {});
         const now = await readRun(name, context);
+        if (globalScheduling) primeScheduler(name, now);
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED-END", JSON.stringify({ statuses: Object.fromEntries(Object.entries(now?.nodes ?? {}).map(([k, v]) => [k, v.status])), pendingJoins: now?.pendingJoins }));
         const allRunning = Object.entries(now?.nodes ?? {}).filter(([, r]) => r.status === "running" && r.notifyKey);
         const running = allRunning.filter(([, r]) => !r.resumeAt);
@@ -5054,19 +5734,25 @@ Do the work now.`;
           return;
         }
         const nowStatus = (id: string): NodeStatus => now?.nodes[id]?.status ?? "waiting";
-        const hasRunnable = waiting.some((n) => (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) &&
+        const hasRunnable = waiting.some((n) => !now?.nodes[n.id]?.stopped && (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) &&
           (forwardIncoming.get(n.id) ?? []).every((e) => ["done", "skipped"].includes(nowStatus(e.from)) || deadSources.has(e.from)));
         if (allRunning.length === 0 && !hasRunnable) {
           const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
+          let completed = false;
           let terminalPoke: number | null = null;
           await runtime.commit(async (tx) => {
+            completed = false;
+            terminalPoke = null;
             const d = await runDoc(tx, name);
             // Re-evaluate instead of closing on a snapshot superseded by a wake.
             if (d.pokeSeq !== doc.pokeSeq) return { status: "sleeping" as const, checkpoint, signals: [poke] };
             d.status = allDone ? "done" : "attention";
+            completed = true;
             terminalPoke = d.pokeSeq;
             return { status: "terminal" as const, outcome: { status: "completed" as const, result: { graph: name, done: allDone } } };
           }, context);
+          // A done/attention graph is no longer runnable: drop its waker so a later wake-all cannot reopen it.
+          if (completed) releaseSchedulerGraph(name);
           if (terminalPoke !== null) {
             // Post-commit terminal fire (once per terminal poke, via the notifiedKeys ledger):
             // finished when allDone; on attention only when no unresolved inbox item explains it
@@ -5093,6 +5779,10 @@ Do the work now.`;
           poke,
         ];
         await runtime.commit(() => ({ status: "sleeping" as const, checkpoint, signals }), context);
+        } finally {
+          // The pass is over: a graph woken for a slot it could not use yields to the next waiter.
+          if (runSettings().globalSchedulerEnabled) scheduler.endPass(schedulerProjectId, name);
+        }
       },
     },
     abort: async (_task, runtime, context) => {
@@ -5113,16 +5803,16 @@ Do the work now.`;
   function newNodeRec(node: GraphNode): NodeRunRec {
     return {
       status: "waiting", conversationId: null, conversationStarted: false, submitted: false, seq: 0,
-      finishedAt: null, summary: null, outputFiles: null, failure: null,
+      finishedAt: null, summary: null, outputFiles: null, evidence: null, failure: null,
       notifyKey: null, nextNotes: null,
       kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
       route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
-      lastCheckFailSha: null, noProgressChecks: 0,
+      lastCheckFailSha: null, noProgressChecks: 0, lastCommand: null, sameCommandCount: 0,
 
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
-      lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
+      lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, reviewHistory: [], milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
       specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
       cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,
@@ -5252,7 +5942,7 @@ Do the work now.`;
       return [id, { status: r.status, conversationId: r.conversationId, ...(r.startedAt ? { startedAt: r.startedAt } : {}),
         ...(r.segments.length ? { segments: r.segments } : {}), ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
         finishedAt: r.finishedAt ?? undefined, summary: r.summary ?? undefined,
-        outputFiles: r.outputFiles ?? undefined, failure: r.failure ?? undefined, ...(r.kind ? { kind: r.kind } : {}),
+        outputFiles: r.outputFiles ?? undefined, evidence: normalizeEvidence(r.evidence) ?? undefined, failure: r.failure ?? undefined, ...(r.kind ? { kind: r.kind } : {}),
         ...(r.attempt ? { attempt: r.attempt, maxAttempts: runSettings().maxAttempts } : {}), ...(r.workspace ? { workspace: r.workspace } : {}),
         ...(r.workspaceDir ? { workspaceDir: r.workspaceDir } : {}), ...(r.exitCode != null ? { exitCode: r.exitCode } : {}),
         ...(r.route ? { route: r.route } : {}), ...(r.routeReason ? { routeReason: r.routeReason } : {}),
@@ -5264,6 +5954,7 @@ Do the work now.`;
         ...(r.resumes || r.lastModelError ? { maxResumes: maxResumes() } : {}), ...(r.resumeAt ? { resumeAt: r.resumeAt } : {}),
         ...(r.lastModelError ? { lastModelError: r.lastModelError } : {}), ...(r.status !== "running" && r.conversationId !== null ? { resumable: true } : {}),
         ...(r.isolation ? { isolation: r.isolation } : {}), ...(r.lane ? { lane: r.lane } : {}),
+        ...(r.stopped ? { stopped: true } : {}),
         ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}), ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
         ...(r.specFp ? { specFp: r.specFp } : {}), ...(r.inputFp ? { inputFp: r.inputFp } : {}), ...(r.outputFp ? { outputFp: r.outputFp } : {}),
         ...(r.cacheState === "materialized" ? { cached: true } : {}), ...(r.staleReasons?.length ? { staleReasons: r.staleReasons } : {}),
@@ -5586,6 +6277,12 @@ Do the work now.`;
       const doc = await readRun(name);
       if (doc?.runTaskId && (await taskState(doc.runTaskId)) === "live") return { ok: true };
       await reconcileSubgraphDoc(name);
+      // Resume run: clear user-stopped nodes so the new scheduler restarts them. Not in createRunTask:
+      // wakeRun (used by stopNode itself) recreates the scheduler and must not un-stop a node.
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        for (const r of Object.values(d.nodes)) if (r.status === "waiting") r.stopped = false;
+      }, ctx);
       if (!(await createRunTask(name))) return { ok: false, error: FINISHED_START_ERROR };
       return { ok: true };
     },
@@ -5637,6 +6334,7 @@ Do the work now.`;
             cur.freshNext = true;
           }
           cur.submitted = false;
+          cur.stopped = false;
           cur.resumeAt = null;
           markSuperseded(name, id, cur.seq);
           // A fresh requestId/notify key: pi-durable keys a submission once, and the old key already settled on abort.
@@ -5649,6 +6347,8 @@ Do the work now.`;
         // A pause stops every model call: the breaker's cooldowns are stale and must not block the next Run.
         d.providerCooldowns = {};
       }, ctx);
+      // A paused graph must leave the wait queue now, or its place at the head blocks every graph behind it.
+      releaseSchedulerGraph(name);
       for (const [, r] of paused) await abortConversation(r);
       // A clean join has no conversation to abort: stop its check directly, wait for the child to
       // exit, then checkpoint/reconcile — the lock must not change hands while it still runs.
@@ -5660,6 +6360,91 @@ Do the work now.`;
       // Aborted tool tasks may have died holding the graph's command lock; hand it to the live tasks.
       await lockFor(name).reconcile(ctx);
       return { ok: true };
+    },
+
+    // One-node version of pauseRun's node path: supersede+abort, leave the node waiting+stopped so the
+    // scheduler (still running for other nodes) does not restart it. Retry/Resume clears `stopped`.
+    async stopNode(name, node) {
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"`, unknown: true };
+      if (!nodeOf(graph, node)) return { ok: false, error: `no such node "${node}"`, unknown: true };
+      const doc = await readRun(name);
+      const rec = doc?.nodes[node];
+      if (!doc || !rec) return { ok: false, error: `node "${node}" has no run yet`, unknown: true };
+      if (rec.status !== "running") return { ok: false, error: `node "${node}" is not running` };
+      markSuperseded(name, node, rec.seq);
+      const committed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node];
+        if (!r || r.status !== "running" || r.seq !== rec.seq) return false;
+        r.status = "waiting";
+        r.stopped = true;
+        r.submitted = false;
+        r.resumeAt = null;
+        r.seq = rec.seq + 1;
+        r.notifyKey = `node.${node}.${rec.seq + 1}`;
+        if (r.kind === "milestone") {
+          const folded = recUsageView(r) ?? normalizeNodeUsage(r.usageArchived);
+          r.usageArchived = folded; r.usage = folded; r.conversationId = null; r.freshNext = true;
+        }
+        r.resumeNote = `[Graphview] This node was stopped by the user. When it is resumed, continue where you left off, keep your existing work intact and finish with ${finishTool(r.kind)}.`;
+        d.inbox = d.inbox.map((i) => (i.node === node && !i.resolved && i.kind !== "raise" ? { ...i, resolved: true } : i));
+        return true;
+      }, ctx);
+      if (!committed) return { ok: false, error: `node "${node}" changed while it was being stopped` };
+      await abortConversation(rec);
+      await checkpointLane(name, node, "pause");
+      await recordAction(name, { tool: "stop_node", title: `Stopped node ${node}`, reasoning: "", details: "" });
+      await wakeRun(name).catch(() => {});
+      return { ok: true };
+    },
+
+    async skipNode(name, node) {
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"`, unknown: true };
+      if (!nodeOf(graph, node)) return { ok: false, error: `no such node "${node}"`, unknown: true };
+      const doc = await readRun(name);
+      const rec = doc?.nodes[node];
+      if (!doc || !rec) return { ok: false, error: `node "${node}" has no run yet`, unknown: true };
+      if (!["waiting", "held", "needs-user"].includes(rec.status))
+        return { ok: false, error: `node "${node}" is ${rec.status} and cannot be skipped` };
+      markSuperseded(name, node, rec.seq);
+      await abortConversation(rec);
+      let skipped: string[] = [node];
+      const committed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node];
+        if (!r || !["waiting", "held", "needs-user"].includes(r.status)) return false;
+        const now = new Date().toISOString();
+        r.status = "skipped";
+        r.stopped = false;
+        r.submitted = false;
+        r.resumeAt = null;
+        r.seq = (r.seq ?? 0) + 1;
+        r.notifyKey = `node.${node}.${r.seq}`;
+        r.finishedAt = now;
+        r.summary = "skipped: user skipped this node";
+        r.failure = null;
+        for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
+        // Same settle as route skipping: downstream whose incoming are all settled-dead becomes skipped.
+        const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, e]) => [id, e.status]));
+        const routes = Object.fromEntries(Object.entries(d.nodes).map(([id, e]) => [id, e.route ?? undefined]));
+        for (const id of routingPass(graph, statuses, routes).skip) {
+          const s = d.nodes[id];
+          if (s && s.status === "waiting") {
+            s.status = "skipped"; s.stopped = false; s.finishedAt = now;
+            s.summary = "skipped: upstream node was skipped";
+            for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
+            skipped.push(id);
+          }
+        }
+        if (d.status === "attention" || d.status === "done") d.status = "running";
+        return true;
+      }, ctx);
+      if (!committed) return { ok: false, error: `node "${node}" changed while it was being skipped` };
+      await recordAction(name, { tool: "skip_node", title: `Skipped node ${node}`, reasoning: "", details: skipped.length > 1 ? `also skipped: ${skipped.slice(1).join(", ")}` : "" });
+      await wakeRun(name).catch(() => {});
+      return { ok: true, skipped };
     },
 
     async runView(name) { return toView(await readRun(name)); },
@@ -5748,6 +6533,8 @@ Do the work now.`;
       // A quota-parked node is "running" only in name: Retry must be able to clear it (and its cooldown).
       if (!doc || !rec || (rec.status === "running" && !rec.resumeAt && !opts?.fresh) || doc.status === "finished")
         return { ok: false, error: `node "${node}" cannot be retried now` };
+      if (rec.rewinding && rewindingInFlight.has(`${name}/${node}`))
+        return { ok: false, error: `node "${node}" is being rewound — try again when it finishes` };
       if (rec.lane && Object.entries(doc.nodes).some(([id, r]) => id !== node && r.lane === rec.lane && r.status === "running"))
         return { ok: false, error: "Another running node is using this lane." };
       const graph = await readGraph(name);
@@ -5763,7 +6550,9 @@ Do the work now.`;
       }
       // Stop the old attempt (including parked tools) before changing the workspace.
       markSuperseded(name, node, rec.seq);
-      await abortConversation(rec);
+      // Test-only: hold between the supersede mark and the abort so a test can land a rewind FIRST.
+      if (testMode() && process.env.GV_TEST_RETRY_HOLD_MS) await nap(Number(process.env.GV_TEST_RETRY_HOLD_MS) || 0);
+      await abortConversation(rec, { notice: "This attempt was superseded by a Retry; Graphview restarts this node. Stop working and wait for the new attempt." });
       let freshNote: string | null = null;
       if (opts?.fresh && rec.lane && rec.branch && existsSync(join(rec.workspaceDir, ".git"))) {
         const saved = await stashLane(rec.workspaceDir, `graphview Start fresh ${name}/${node} ${randomUUID()}`, gitRunner);
@@ -5825,9 +6614,12 @@ Do the work now.`;
       // A parking commit can land between the snapshot above and this commit (the resolver is parked
       // asynchronously): retry supersedes it, so its worktree must be dropped, not left referenced.
       const abandonedResolver: Array<{ dir: string; parentDir: string }> = [];
-      await harness.commit(async (tx) => {
+      const committed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
+        // A rewind claimed this node while the folds above awaited (the early guard saw a stale
+        // snapshot): refuse inside the commit so the retry cannot clobber the claim token.
+        if (r.rewinding && rewindingInFlight.has(`${name}/${node}`)) return false;
         closeSegment(r, "superseded");
         // Manual Retry is the user overriding the breaker: clear this provider's stale cooldown.
         d.providerCooldowns = clearProviderCooldowns(d.providerCooldowns, [rec.conversationModel, retryModelKey]);
@@ -5837,6 +6629,7 @@ Do the work now.`;
             const child = d.nodes[e.to];
             if (e.from !== node || child?.kind !== "condition" || child.status === "running" || child.loopPending) continue;
             child.status = "waiting";
+            child.stopped = false;
             child.route = null;
             child.routeReason = null;
             child.summary = null;
@@ -5856,9 +6649,10 @@ Do the work now.`;
             roots.push(e.to);
           }
           const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, entry]) => [id, entry.status]));
-          for (const id of reopenSkipped(graph, roots, statuses)) d.nodes[id].status = "waiting";
+          for (const id of reopenSkipped(graph, roots, statuses)) { const reopened = d.nodes[id]; if (reopened) { reopened.status = "waiting"; reopened.stopped = false; } }
         }
         r.status = "waiting";
+        r.stopped = false;
         r.route = null;
         r.routeReason = null;
         r.loopPending = false;
@@ -5893,6 +6687,8 @@ Do the work now.`;
           r.checkpointLastSha = null;
           r.lastCheckFailSha = null;
           r.noProgressChecks = 0;
+          r.lastCommand = null;
+          r.sameCommandCount = 0;
         }
         r.commandTaskId = null;
         r.failure = null;
@@ -5906,7 +6702,15 @@ Do the work now.`;
         for (const item of d.inbox) if (item.node === node && !item.resolved &&
           !(rec.rejectedReview && item.kind === "raise" && item.reason === "changes-requested")) item.resolved = true;
         if (d.status === "attention" || d.status === "done") d.status = "running";
+        return true;
       }, ctx);
+      if (!committed) {
+        // Undo this retry's supersede mark: the rewind may roll the seq back, and a stale mark
+        // would make the node's next submission look superseded.
+        const key = `${name}/${node}`;
+        if (supersededSeqs.get(key) === rec.seq) supersededSeqs.delete(key);
+        return { ok: false, error: `node "${node}" is being rewound — try again when it finishes` };
+      }
       for (const resolver of abandonedResolver) {
         await removeWorktree(projectDir, resolver.dir).catch(() => {});
         await rm(resolver.parentDir, { recursive: true, force: true }).catch(() => {});
@@ -5931,6 +6735,8 @@ Do the work now.`;
       }
       if (doc.status === "running") return { ok: false, error: "the graph is running — pause it before running from here" };
       if (doc.status === "finished") return { ok: false, error: `node "${node}" cannot be run from here now` };
+      if (doc.nodes[node]?.rewinding && rewindingInFlight.has(`${name}/${node}`))
+        return { ok: false, error: `node "${node}" is being rewound — try again when it finishes` };
       // Transitive downstream closure over forward edges (back edges are loops, not downstream).
       const forward = withoutBackEdges(graph);
       const reset = child ? child.nodes.filter((id) => doc!.nodes[id]) : [node];
@@ -5992,6 +6798,7 @@ Do the work now.`;
           if (!r) continue;
           closeSegment(r, "superseded");
           r.status = "waiting";
+          r.stopped = false;
           r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
           // Fresh budget and handoff, like resetLoop: stale raise counts would trip the next pass.
           r.loopPasses = {}; r.checkFailures = 0; r.loopNote = null; r.loopCompactionId = null;
@@ -6007,9 +6814,9 @@ Do the work now.`;
           // invalidated by the upstream re-run, so their attempt count restarts at 0.
           r.attempt = id === node ? (r.attempt > 0 ? r.attempt + 1 : 0) : 0;
           r.checkpointStartSha = null; r.checkpointLastSha = null;
-          r.lastCheckFailSha = null; r.noProgressChecks = 0;
+          r.lastCheckFailSha = null; r.noProgressChecks = 0; r.lastCommand = null; r.sameCommandCount = 0;
           r.commandTaskId = null; r.failure = null; r.finishedAt = null;
-          r.summary = null; r.outputFiles = null;
+          r.summary = null; r.outputFiles = null; r.evidence = null;
           r.nextNotes = null; r.resumeNote = null;
           clearProvenance(r);
           r.inputsMerged = false; r.mergeConflict = null;
@@ -6019,7 +6826,7 @@ Do the work now.`;
         }
         // Routes reopened by resetting a condition in the closure (retryNode does the same).
         for (const id of reopenSkipped(graph, reset, statuses)) {
-          if (d.nodes[id]) d.nodes[id].status = "waiting";
+          if (d.nodes[id]) { d.nodes[id].status = "waiting"; d.nodes[id].stopped = false; }
           if (!seen.has(id)) { seen.add(id); reset.push(id); }
         }
         if (d.status === "attention" || d.status === "done") d.status = "running";
@@ -6059,78 +6866,153 @@ Do the work now.`;
       const startSha = rec.checkpointStartSha;
       if (!startSha)
         return { ok: false, error: `node "${node}" has no checkpoint for its current attempt yet` };
-      // Supersede + abort FIRST (like retryNode), then recheck seq/status before any git work: a Run
-      // started in the meantime (seq bump / running graph / lane-mate running) aborts the rewind
-      // with no lane touched. The final commit rechecks again before recording anything.
+      // Supersede + abort FIRST (like retryNode), then CLAIM the node in a guarded commit BEFORE any
+      // git work: seq bumps to the claim token and `rewinding` makes the scheduler skip the node, so
+      // a Run started during the git ops cannot start work on the lane underneath the reset. Losing
+      // the claim aborts with no lane touched; winning it means the final commit (guarded on the
+      // claim token) cannot lose to that Run.
       const seq0 = rec.seq;
       const status0 = rec.status;
+      const claimSeq = seq0 + 1;
+      const flightKey = `${name}/${node}`;
       // On any abort below, undo the supersede mark: a Run that started underneath us may be
       // reusing this very seq (resumeNote path), and a stale mark would strand it unsubmitted.
       const unmarkSuperseded = (): void => {
-        const key = `${name}/${node}`;
-        if (supersededSeqs.get(key) === seq0) supersededSeqs.delete(key);
+        if (supersededSeqs.get(flightKey) === seq0) supersededSeqs.delete(flightKey);
       };
       markSuperseded(name, node, seq0);
       await abortConversation(rec);
-      const recheck = async (): Promise<boolean> => {
-        const now = await readRun(name);
-        const r = now?.nodes[node];
-        if (!now || !r || r.seq !== seq0 || r.status !== status0) return false;
-        if (now.status === "running") return false;
-        if (r.lane && Object.entries(now.nodes).some(([id, x]) => id !== node && x.lane === r.lane && x.status === "running")) return false;
+      // Mark in-flight BEFORE the claim commits, so no scheduler pass can observe the persisted
+      // flag without the marker (the skip needs both).
+      rewindingInFlight.add(flightKey);
+      const claimed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node];
+        if (!r || r.seq !== seq0 || r.status !== status0 || r.rewinding) return false;
+        if (d.status === "running") return false;
+        if (r.lane && Object.entries(d.nodes).some(([id, x]) => id !== node && x.lane === r.lane && x.status === "running")) return false;
+        r.seq = claimSeq;
+        r.notifyKey = `node.${node}.${claimSeq}`;
+        r.rewinding = true;
         return true;
-      };
-      if (!(await recheck())) {
+      }, ctx);
+      if (!claimed) {
+        rewindingInFlight.delete(flightKey);
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
         return { ok: false, error: `node "${node}" changed while rewind was starting; nothing was rewound. Pause the run and try again.` };
       }
-      const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
-      if (!rewound.ok) { unmarkSuperseded(); await wakeRun(name).catch(() => {}); return { ok: false, error: rewound.error }; }
-      const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
-      const committed = await harness.commit(async (tx) => {
-        const d = await runDoc(tx, name);
-        const r = d.nodes[node];
-        if (!r || r.seq !== seq0 || r.status !== status0) return false;
-        // Fresh-retry handling: the conversation is discarded (usage folded), the node waits
-        // retry-ready, and the next start is a first message carrying the rewind note. The
-        // attempt is NOT advanced here — Retry (or Run) composes with the restored tree.
-        r.status = "waiting";
-        r.route = null;
-        r.routeReason = null;
-        r.loopPending = false;
-        r.submitted = false;
-        r.seq = seq0 + 1;
-        r.notifyKey = `node.${node}.${seq0 + 1}`;
-        reuseConversation(r, null);
-        if (folded) { r.usageArchived = folded; r.usage = folded; }
-        r.freshNext = true;
-        r.resumeAt = null;
-        r.resumes = 0;
-        r.lastModelError = null;
-        r.commandTaskId = null;
-        r.failure = null;
-        r.finishedAt = null;
-        r.nextNotes = `Rewound to checkpoint before attempt ${Math.max(1, rec.attempt)}; files restored.`;
-        r.resumeNote = null;
-        r.mergeConflict = null;
-        // The rewound attempt's fingerprints describe work that no longer exists.
-        clearProvenance(r);
-        r.checkpointLastSha = rewound.sha;
-        r.lastCheckFailSha = null;
-        r.noProgressChecks = 0;
-        // The merge pass was discarded with the rest of the attempt: its bases/branchFiles no longer
-        // describe this workspace, and a retried join would diff from a commit that is not an ancestor.
-        delete d.joins[node];
-        for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
-        return true;
-      }, ctx);
-      if (!committed) {
+      // Drop this attempt's claim; guarded so a concurrent change is never clobbered. Restoring the
+      // pre-claim seq/notify key matters on every path: the claim key never receives a submission, so
+      // a node with `failure` would otherwise wait forever for a SubmissionSettled that never fires.
+      const endClaim = async (): Promise<void> => {
+        await harness.commit(async (tx) => {
+          const r = (await runDoc(tx, name)).nodes[node];
+          if (!r || r.seq !== claimSeq || !r.rewinding) return;
+          r.seq = seq0;
+          r.notifyKey = rec.notifyKey;
+          r.rewinding = false;
+        }, ctx).catch(() => {});
+      };
+      try {
+        const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
+        if (!rewound.ok) {
+          // Nothing was touched in the lane: roll the claim back so the node resumes as it was.
+          await endClaim();
+          unmarkSuperseded();
+          await wakeRun(name).catch(() => {});
+          return { ok: false, error: rewound.error };
+        }
+        const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
+        const committed = await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          const r = d.nodes[node];
+          if (!r || r.seq !== claimSeq || r.status !== status0 || !r.rewinding) return false;
+          // Fresh-retry handling: the conversation is discarded (usage folded), the node waits
+          // retry-ready, and the next start is a first message carrying the rewind note. The
+          // attempt is NOT advanced here — Retry (or Run) composes with the restored tree.
+          r.status = "waiting";
+          r.stopped = false;
+          r.rewinding = false;
+          r.route = null;
+          r.routeReason = null;
+          r.loopPending = false;
+          r.submitted = false;
+          reuseConversation(r, null);
+          if (folded) { r.usageArchived = folded; r.usage = folded; }
+          r.freshNext = true;
+          r.resumeAt = null;
+          r.resumes = 0;
+          r.lastModelError = null;
+          r.commandTaskId = null;
+          r.failure = null;
+          r.finishedAt = null;
+          r.nextNotes = `Rewound to checkpoint before attempt ${Math.max(1, rec.attempt)}; files restored.`;
+          r.resumeNote = null;
+          r.mergeConflict = null;
+          // The rewound attempt's fingerprints describe work that no longer exists.
+          clearProvenance(r);
+          r.checkpointLastSha = rewound.sha;
+          r.lastCheckFailSha = null;
+          r.noProgressChecks = 0;
+          r.lastCommand = null;
+          r.sameCommandCount = 0;
+          // The merge pass was discarded with the rest of the attempt: its bases/branchFiles no longer
+          // describe this workspace, and a retried join would diff from a commit that is not an ancestor.
+          delete d.joins[node];
+          for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
+          return true;
+        }, ctx);
+        if (!committed) {
+          // The lane was already reset, so "nothing was rewound" would lie. Put the pre-rewind tree
+          // back when a later checkpoint holds it, clear the (now dead) claim and say what happened.
+          let restore: "restored" | "failed" | "unavailable" = "unavailable";
+          if (rec.checkpointLastSha && rec.checkpointLastSha !== startSha) {
+            const back = await rewindLane({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha, runner: gitRunner }).catch(() => ({ ok: false as const }));
+            restore = back.ok ? "restored" : "failed";
+          }
+          await endClaim();
+          unmarkSuperseded();
+          await wakeRun(name).catch(() => {});
+          const tree = restore === "restored" ? "the pre-rewind tree was restored"
+            : restore === "failed" ? "restoring the pre-rewind tree FAILED"
+            : "the lane now holds the attempt-start checkpoint (no later checkpoint exists to restore)";
+          return { ok: false, error: `node "${node}" changed while rewinding; the lane was already reset, ${tree}, and the rewind was not recorded. Pause the run and try again.` };
+        }
+        await wakeRun(name).catch(() => {}); // a Run started during the git ops is parked on this claim
+        return { ok: true };
+      } catch (e) {
+        // A throw can land after the lane was already reset. Put the pre-rewind checkpoint back (as
+        // the lost-commit path does); checkpointLane("start") would return the existing start sha,
+        // so it would NOT re-checkpoint and the node would resume its old conversation on a rewound
+        // tree. When no later checkpoint exists (or the restore fails), reset the node instead so
+        // its next start begins a fresh conversation from the lane's current tree.
+        let restored = false;
+        if (rec.checkpointLastSha && rec.checkpointLastSha !== startSha) {
+          const back = await rewindLane({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha, runner: gitRunner }).catch(() => ({ ok: false as const }));
+          restored = back.ok;
+        }
+        if (!restored) {
+          await harness.commit(async (tx) => {
+            const d = await runDoc(tx, name);
+            const r = d.nodes[node];
+            if (!r || r.seq !== claimSeq || !r.rewinding) return;
+            reuseConversation(r, null);
+            r.submitted = false;
+            r.checkpointStartSha = null;
+            r.checkpointLastSha = null;
+            r.freshNext = true;
+            for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
+          }, ctx).catch(() => {});
+        }
+        // Drop the claim and restore the pre-claim seq/notify key on every path.
+        await endClaim();
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
-        return { ok: false, error: `node "${node}" changed while rewinding; the rewind was not recorded.` };
+        throw e;
+      } finally {
+        rewindingInFlight.delete(flightKey);
       }
-      return { ok: true };
     },
 
     async nodeConversation(name, node) {
@@ -6292,7 +7174,7 @@ Do the work now.`;
             // rerun ancestor could be merged into the child lane on top of the stale seeded branch.
             if (seededOutputsCovered(node, rec.outputFiles) && !downgraded.some((id) => reachesFrom(id, node.id))) continue;
             downgraded.push(node.id);
-            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null;
+            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null; rec.evidence = null;
             rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;
             changed = true;
           }
@@ -6326,12 +7208,14 @@ Do the work now.`;
       return api.retryNode(name, node);
     },
 
-    async notifyUser(name, node, message) {
+    async notifyUser(name, node, message, scope) {
       const doc = await readRun(name);
       if (!doc) return { ok: false, error: "this graph has no run state yet" };
-      const target = node ?? doc.inbox.find((i) => i.kind === "raise" && !i.resolved && i.to === "architect")?.node
-        ?? Object.entries(doc.nodes).find(([, r]) => ["held", "needs-user", "failed"].includes(r.status))?.[0]
-        ?? Object.keys(doc.nodes)[0];
+      // A child Architect's default target stays in its subtree; an explicit node is checked by the caller.
+      const inScope = (id: string) => !scope || scope.has(id);
+      const target = node ?? doc.inbox.find((i) => i.kind === "raise" && !i.resolved && i.to === "architect" && inScope(i.node))?.node
+        ?? Object.entries(doc.nodes).find(([id, r]) => inScope(id) && ["held", "needs-user", "failed"].includes(r.status))?.[0]
+        ?? Object.keys(doc.nodes).find(inScope);
       if (!target || !doc.nodes[target]) return { ok: false, error: `no such node "${target ?? node}" in the run` };
       const firedKind = doc.nodes[target].kind;
       let noticeId = "";
@@ -6381,6 +7265,7 @@ Do the work now.`;
       crashAfterCleanup();
       const latest = await readRun(name);
       if (latest) await retireRun(name, latest);
+      releaseSchedulerGraph(name);
       evictGraphCaches(name);
     },
 
@@ -6417,6 +7302,7 @@ Do the work now.`;
         for (const r of Object.values(d.nodes)) closeSegment(r, "interrupted");
         if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
+      releaseSchedulerGraph(name);
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
       for (const rec of Object.values(current?.nodes ?? doc.nodes)) dropConversationRoots(rec.conversationId);
       evictGraphCaches(name);
@@ -6444,6 +7330,7 @@ Do the work now.`;
       // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation (like forgetGraph).
       const docForRetire = await readRun(name);
       if (docForRetire) await retireRun(name, docForRetire);
+      releaseSchedulerGraph(name);
       evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
@@ -6497,6 +7384,11 @@ Do the work now.`;
     },
 
     cacheStatsForTests: () => ({ lanes: laneCache.size, hooks: hookFired.size, superseded: supersededSeqs.size }),
+
+    nodeRecordForTests: async (name, node) => {
+      const r = (await readRun(name))?.nodes[node];
+      return r ? { seq: r.seq, notifyKey: r.notifyKey, rewinding: Boolean(r.rewinding) } : null;
+    },
 
     async close() {
       for (const entry of sidebarViews.values()) void entry.stop();
@@ -6554,13 +7446,24 @@ Do the work now.`;
             if (rec.milestoneResolver) liveResolverDirs.add(rec.milestoneResolver.parentDir);
         } catch { keepAllResolverDirs = true; }
       };
+      // Prime every graph before any is woken: waking one graph mid-reconcile would let it
+      // admit against a partial view of the global cap and over-admit after a restart.
+      const woken: string[] = [];
+      for (const d of dirs.filter((x) => x.isDirectory())) {
+        try { primeScheduler(d.name, await readRun(d.name)); } catch { /* the main loop reports it */ }
+      }
       for (const d of dirs.filter((x) => x.isDirectory())) {
         const name = d.name;
         try {
           let doc = await readRun(name);
+          primeScheduler(name, doc);
           // A crash between the irreversible cleanup and the status commit: finish it before anything
           // can resume a run whose lanes and branches are already gone.
-          if (doc?.cleanup) { await recoverCleanup(name, doc); continue; }
+          if (doc?.cleanup) {
+            await recoverCleanup(name, doc);
+            releaseSchedulerGraph(name);
+            continue;
+          }
           const graph = await readGraph(name);
           for (const rec of Object.values(doc?.nodes ?? {})) if (rec.milestoneResolver) liveResolverDirs.add(rec.milestoneResolver.parentDir);
           // The Architect's background turn did not survive the restart: those raises are the user's now.
@@ -6568,6 +7471,24 @@ Do the work now.`;
             await handBack(name, item.id, "The server restarted before the Architect resolved this.").catch(() => {});
           }
           if (doc) {
+            // A rewind claim only means something while its rewind runs in this process. After a crash
+            // (or a lost final commit) nothing is in flight, so a persisted claim must not block the
+            // node forever: clear it and restore the pre-claim seq/notify key. The claim key never
+            // receives a submission, so leaving it would park a failed node on a SubmissionSettled
+            // signal that never fires.
+            const staleRewinds = Object.entries(doc.nodes)
+              .filter(([id, rec]) => rec.rewinding && !rewindingInFlight.has(`${name}/${id}`)).map(([id]) => id);
+            if (staleRewinds.length) await harness.commit(async (tx) => {
+              const d = await runDoc(tx, name);
+              for (const id of staleRewinds) {
+                const r = d.nodes[id];
+                if (!r?.rewinding) continue;
+                const prevSeq = Math.max(0, (r.seq ?? 0) - 1);
+                r.rewinding = false;
+                r.seq = prevSeq;
+                r.notifyKey = `node.${id}.${prevSeq}`;
+              }
+            }, ctx);
             const raw = await harness.snapshot(RunDoc, name, ctx);
             const obsolete = Object.entries(doc.nodes).filter(([id, rec]) => {
               const old = (raw?.nodes[id] as { pr?: { reviewKey?: string; approvalKey?: string } } | undefined)?.pr;
@@ -6608,6 +7529,7 @@ Do the work now.`;
               }
             }
             if (doc) await lockFor(name).reconcile(ctx);
+            primeScheduler(name, await readRun(name));
             continue;
           }
           await armResumes(name);
@@ -6644,14 +7566,17 @@ Do the work now.`;
             }
           }
           await lockFor(name).reconcile(ctx);
-          if (recovered) await wakeRun(name);
+          // Wake only after every graph is primed and reconciled (see the priming pass above).
+          if (recovered) woken.push(name);
           await reread(name);
+          primeScheduler(name, await readRun(name));
         } catch (e) {
           // The read threw before any of this graph's records were seen: fail closed.
           keepAllResolverDirs = true;
           console.warn(`[graphview] reconcile of graph "${name}" failed: ${(e as Error).message ?? String(e)}`);
         }
       }
+      for (const name of woken) await wakeRun(name);
       // Resolver worktrees are only referenced through a node's milestoneResolver record. A crash
       // between clearing that record and removing the worktree (or a parked commit that no-oped)
       // leaves an orphan directory: reap every one no live record points at.

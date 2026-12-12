@@ -2,9 +2,8 @@
 // from the node's lane workspace (or the project dir for host nodes), confined per request.
 // Security: realpath + prefix check against the roots (no traversal, no symlink escape), an
 // extension allowlist, a 2 MB per-file cap, and strict response headers (see previewHeaders).
-import { createReadStream } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
-import { extname, join, sep } from "node:path";
+import { extname } from "node:path";
+import { ConfineEscapeError, openConfinedFile } from "./engine/confined-open.ts";
 
 /** Per-file size cap for preview files (2 MB), mirroring the uploads limit precedent. */
 export const PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
@@ -76,8 +75,6 @@ export type PreviewOutcome =
   | { ok: true; bytes: Buffer; mime: string }
   | { ok: false; status: 400 | 403 | 404 | 413; error: string };
 
-const inside = (root: string, p: string) => p === root || p.startsWith(root + sep);
-
 /** Headers for ALL served preview files: strict CSP, nosniff, never cached. */
 export function previewHeaders(mime: string, size: number): Record<string, string> {
   return {
@@ -92,7 +89,7 @@ export function previewHeaders(mime: string, size: number): Record<string, strin
 /**
  * Resolve `relpath` (the still-encoded URL suffix after files/) under one of `roots`, in order.
  * Decodes % encoding first (so %2f / %2e%2e become separators / ".." and are rejected), then per
- * root: realpath the root and the joined candidate and require the candidate inside the root.
+ * root: open the candidate beneath the pinned root fd and read from that handle (no path reopen).
  * A confinement escape in every root is 403; a file found only via an escaping symlink is 403,
  * never served. Missing everywhere is 404; over the size cap is 413.
  */
@@ -114,54 +111,43 @@ export async function readPreviewFile(roots: readonly string[], relpath: string)
 
   let escaped = false;
   for (const rootRaw of roots) {
-    let root: string;
+    // One pinned open per root: the handle read below is the file the confinement walk checked,
+    // so a directory swapped for an outside symlink mid-request cannot redirect the read.
+    let fh;
     try {
-      root = await realpath(rootRaw);
-    } catch {
-      continue; // a deleted lane/project root simply has no files
+      ({ fh } = await openConfinedFile([rootRaw], segments));
+    } catch (e) {
+      if (e instanceof ConfineEscapeError) escaped = true; // exists, but only outside the root: never serve
+      continue; // not in this root (or the root is gone); try the next
     }
-    const candidate = join(root, ...segments);
-    let real: string;
     try {
-      real = await realpath(candidate);
-    } catch {
-      continue; // not in this root; try the next
-    }
-    if (!inside(root, real)) {
-      escaped = true; // exists, but only outside the root (symlink escape): never serve
-      continue;
-    }
-    let st;
-    try {
-      st = await stat(real);
-    } catch {
-      continue;
-    }
-    if (!st.isFile()) continue;
-    if (st.size > PREVIEW_MAX_BYTES) {
-      return { ok: false, status: 413, error: `the file is too large (max ${PREVIEW_MAX_BYTES / 1024 / 1024} MB)` };
-    }
-    // Stream with a hard byte cap instead of buffering the whole file up front: a file that grows
-    // after stat() (or whose size lies) is aborted with 413 as soon as the cap is exceeded, so the
-    // bytes held here never exceed the cap plus the chunk being checked. Confinement (realpath
-    // checks above) already ran before this open. Breaking the loop destroys the stream.
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let over = false;
-    try {
-      for await (const chunk of createReadStream(real, { highWaterMark: 64 * 1024 })) {
-        const buf = chunk as Buffer;
-        total += buf.length;
-        if (total > PREVIEW_MAX_BYTES) { over = true; break; }
-        chunks.push(buf);
+      const st = await fh.stat();
+      if (!st.isFile()) continue;
+      if (st.size > PREVIEW_MAX_BYTES) {
+        return { ok: false, status: 413, error: `the file is too large (max ${PREVIEW_MAX_BYTES / 1024 / 1024} MB)` };
       }
+      // Read with a hard byte cap instead of trusting st.size: a file that grows after stat()
+      // is aborted with 413 as soon as the cap is exceeded.
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let over = false;
+      const buf = Buffer.alloc(64 * 1024);
+      for (;;) {
+        const { bytesRead } = await fh.read(buf, 0, buf.length, total);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+        if (total > PREVIEW_MAX_BYTES) { over = true; break; }
+        chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+      }
+      if (over) {
+        return { ok: false, status: 413, error: `the file is too large (max ${PREVIEW_MAX_BYTES / 1024 / 1024} MB)` };
+      }
+      return { ok: true, bytes: Buffer.concat(chunks, total), mime };
     } catch {
       continue;
+    } finally {
+      await fh.close().catch(() => {});
     }
-    if (over) {
-      return { ok: false, status: 413, error: `the file is too large (max ${PREVIEW_MAX_BYTES / 1024 / 1024} MB)` };
-    }
-    return { ok: true, bytes: Buffer.concat(chunks, total), mime };
   }
   return escaped
     ? { ok: false, status: 403, error: "file path escapes the preview folder" }

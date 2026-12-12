@@ -7,10 +7,12 @@
 ### Graph root
 
 ```jsonc
-{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "nodes": Node[], "edges": Edge[] }
+{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "services": Service[]?, "nodes": Node[], "edges": Edge[] }
 ```
 
-A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate.ts` ships at [`docs/schemas/graph.schema.json`](schemas/graph.schema.json). Paste `"$schema": "../../docs/schemas/graph.schema.json"` (relative to `.graph/<name>/graph.json`) at the top of a hand-edited `graph.json` for editor autocomplete; the app ignores the extra field — `checkShape` rejects unknown fields only inside mounts, conditions and routes, and there is no egress/network field on nodes or edges. Graph-wide rules (cycles, fork/join closure, upstream-produced inputs, overlapping parallel outputs, route/edge matching) are not expressible in JSON Schema and remain `validateGraph`'s job.
+`services` declares seeded sidecars (`{ "kind": "postgres" | "redis", "seed"?: string }`, at most one per kind and 2 total). A `seed` is a repo-relative literal file path (no glob or directory; `.sql` for postgres). Services need at least one container agent or join and are rejected on host nodes.
+
+A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate.ts` ships at [`docs/schemas/graph.schema.json`](schemas/graph.schema.json). Paste `"$schema": "../../docs/schemas/graph.schema.json"` (relative to `.graph/<name>/graph.json`) at the top of a hand-edited `graph.json` for editor autocomplete; the app ignores the extra field — `checkShape` rejects unknown fields inside mounts, conditions, routes and egress, and rejects every global Run-setting name on a graph or node. Node `isolation`, `mounts` and `egress` are real fields (see the table below); edges have no egress/network field. Graph-wide rules (cycles, fork/join closure, upstream-produced inputs, overlapping parallel outputs, route/edge matching) are not expressible in JSON Schema and remain `validateGraph`'s job.
 
 ### Nodes (base fields)
 
@@ -30,6 +32,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
 | `isolation` | `"host"\|"container"` | no | **Agent nodes only**; default `"container"` |
 | `mounts` | `NodeMount[]` | no | **Agent and join nodes only**; host-path binds for container mode; see NodeMount below |
+| `egress` | `Egress` | no | Network policy: `{ "mode": "open" }` (default), `{ "mode": "offline" }`, or `{ "mode": "allowlist", "hosts": string[], "why": string }` (1–20 hosts). Agent and join nodes only; a non-open policy requires container isolation. A lane takes the most restrictive policy of its nodes: offline if any node is offline, else the union of allowlist hosts, else open. Hosts are `host`, `host:port`, `*.host` or `*.host:port` (no scheme, path, IP literal or localhost; no duplicates after normalisation). |
 
 **Removed fields (new proposals rejected):** `command`, `timeoutSec`, `exitCodes`, `match`, `review`, `maxAttempts`, `parallelCap`, `milestone.approve`, `milestone.scope`.
 
@@ -87,7 +90,7 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 - Reviews the full `gv/<graph>/main` diff in a visible conversation.
 - On approve: engine opens/updates the single graph PR. If `mergeNeedsApproval` is on (default), merge holds in user inbox.
 - If base branch moved ahead (unmergeable): engine **raises** instead of opening a broken PR.
-- On changes: raised **once**; never re-reviewed on unchanged diff.
+- On changes: raised **once**; never re-reviewed on unchanged diff. The feedback must cite a numbered review contract clause (C1–C6), prior rounds are passed into the next review, and three changes rounds in a row escalate to the user.
 - Retry/pause/abort must leave it restartable — no persisted verdict state.
 
 ### Edges
@@ -113,6 +116,10 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 | `milestone` | Yes | Read-only diff | `submit_output([], summary, verdict)` | Opens graph PR; raises on drift |
 
 Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones = flag. Engine paints `route` labels on condition edges and branch twigs on fork edges.
+
+### Handoffs
+
+A node receives one handoff per DONE upstream node: the edge that delivered the work (`route` and `label` when set), the condition's `route reason` when the source chose a route, the upstream node's summary and its recorded output files. Skipped upstream nodes are named separately. Every node writes its summary in a fixed shape so the next node can act on it without reading the upstream conversation: `## Done`, `## Decisions`, `## Files`, `## Next`, `## Open`.
 
 ---
 
@@ -145,6 +152,9 @@ When a back edge is taken:
 ### Checks
 
 Any agent, join or milestone may declare `output.check` — a shell command evaluated in the node's workspace before `submit_output` is accepted. A milestone check runs in an ephemeral networkless container over a fresh worktree of the reviewed head; the host checkout's installed `node_modules` are linked into that worktree and mounted read-only, so ordinary dependency-using checks (e.g. `npm test`) work without installing anything. Installing new dependencies and commands that need `.git` metadata are not available there.
+
+Completed nodes include a persisted evidence bundle in the node panel: check commands with exit code, duration and output tail; SHA-256 hashes for declared outputs; and summaries for declared JUnit XML or Vitest JSON outputs. Older runs, missing files, malformed reports, or incomplete evidence display as **unverified**. A successful node status does not imply its evidence bundle was verified.
+
 - Non-zero exit → engine **re-prompts the same node** with check output appended. Same attempt; no new attempt counted.
 - Node tracks a **check-failure counter** separate from loop counter.
 - Counter reaching `raiseAfter` (and every multiple) triggers raising. This limit applies to check failures only; loops use `loopBudget` instead.
@@ -184,7 +194,7 @@ Every action is logged with its reasoning and shown as a card in the Architect p
 
 ### Global limits (never graph fields)
 
-All numeric bounds live in **Run settings** (`settings.json`, global, not per-project). The Architect must not be able to set these on any graph or node.
+All numeric bounds live in **Run settings** (`settings.json`, global, not per-project). The Architect must not be able to set these on any graph or node: `checkShape` rejects every Run-setting name (and its old alias) on a graph or node, so a proposal carrying one is invalid.
 
 | Setting | Default |
 |---|---|
@@ -235,8 +245,8 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 
 ```jsonc
 {
-  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "checkTimeoutSec": 600,
-  "mergeNeedsApproval": true, "replanOnDone": false, "allowNodeProposals": false, "lessonsEnabled": true,
+  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "globalSchedulerEnabled": false, "checkTimeoutSec": 600,
+  "mergeNeedsApproval": true, "replanOnDone": false, "allowNodeProposals": false, "lessonsEnabled": true, "serviceSidecars": false,
   "resumeDelaysMs": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],
 
@@ -250,6 +260,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
   "diffSourceChars": 300000,
 
   "uploadMaxBytes": 8388608, "maxAttachments": 5,
+  "verifyTimeoutSec": 60, "verifyKeepPerNode": 10,
   "automationMaxRunsPerDay": 20,
   "stewardMaxScansPerDay": 4, "stewardTimeoutSec": 900,
   "subagentTimeoutSec": 120, "subagentMaxSteps": 20, "warmPoolSize": 4,

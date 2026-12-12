@@ -86,6 +86,11 @@ export function stickyKey(provider: string, sessionId: string): string {
   return `${provider}\u0000${sessionId}`;
 }
 
+/** Identity of a deferred job, so fetch/cancel can return to the slot that submitted it. */
+export function deferredKey(handle: DeferredHandle): string {
+  return `${handle.provider}\u0000${handle.api}\u0000${handle.modelId}\u0000${handle.id}`;
+}
+
 /** Remember the slot a session used, keeping the map bounded (oldest session evicted first). */
 export function rememberSession(sticky: Map<string, string>, sessionId: string, slot: string, max = STICKY_SESSIONS_MAX): void {
   if (!sessionId) return;
@@ -185,6 +190,7 @@ export class PoolRegistry {
   #regs = new Map<string, Registration>();
   #states = new Map<string, AccountPoolState>();
   #sticky = new Map<string, string>();
+  #deferred = new Map<string, string>();
   #stored = new Set<string>();
   #syncChain: Promise<void> = Promise.resolve();
 
@@ -326,6 +332,22 @@ export class PoolRegistry {
     if (state) state.inFlight = Math.max(0, state.inFlight - 1);
   }
 
+  /** Bind a deferred handle to the slot that submitted it, so a later fetch/cancel cannot pick another. */
+  bindDeferred(handle: DeferredHandle, slot: string): void {
+    const key = deferredKey(handle);
+    this.#deferred.delete(key);
+    this.#deferred.set(key, slot);
+    while (this.#deferred.size > STICKY_SESSIONS_MAX) this.#deferred.delete(this.#deferred.keys().next().value!);
+  }
+
+  /** The slot a deferred handle belongs to: its binding, or an extra slot id carried by the handle itself. */
+  deferredSlot(handle: DeferredHandle): string | undefined {
+    const bound = this.#deferred.get(deferredKey(handle));
+    if (bound) return bound;
+    // The primary shares the public provider id, so only an extra slot id is unambiguous on its own.
+    return providerOfSlot(handle.provider) !== handle.provider && this.#states.has(handle.provider) ? handle.provider : undefined;
+  }
+
   /** Whether another account of the provider could take a turn right now (engine failover, PR 4). */
   hasAvailable(publicId: string): boolean {
     const reg = this.#regs.get(publicId);
@@ -345,7 +367,9 @@ export class PoolRegistry {
     const states = reg.slots.map(({ slot }) => this.#states.get(slot) ?? newAccountState(slot)).filter((s) => this.#states.has(s.slot));
     const key = sessionId ? stickyKey(publicId, sessionId) : undefined;
     const chosen = pickAccount(states, this.#availability, { now: this.now(), sessionId: key, sticky: this.#sticky });
-    const slot = chosen?.slot ?? reg.slots.find(({ slot }) => this.#enabled(slot))?.slot ?? this.primarySlot(publicId);
+    // Disabled accounts are never used, even as a last resort: only an enabled slot with a credential.
+    const slot = chosen?.slot ?? reg.slots.find(({ slot }) => this.#enabled(slot) && this.slotConfigured(slot))?.slot;
+    if (!slot) throw new Error(`provider "${publicId}" has no enabled account with a credential`);
     if (key) rememberSession(this.#sticky, key, slot);
     return slot;
   }
@@ -359,7 +383,8 @@ export class PoolRegistry {
   observeMessage(slot: string, message: AssistantMessage): void {
     const state = this.#states.get(slot);
     if (!state) return;
-    if (message.stopReason === "aborted") { this.release(slot); return; }
+    // A deferred submission is not a success: it only releases the turn's in-flight count.
+    if (message.stopReason === "aborted" || message.stopReason === "deferred") { this.release(slot); return; }
     if (message.stopReason === "error") {
       const failure = classifyAccountFailure(message.errorMessage, undefined);
       // An unclassified error (e.g. context overflow) is not a success: never clear a cooldown on it.
@@ -383,9 +408,6 @@ export class PoolRegistry {
     const provider = providerOfSlot(slot);
     const meta = this.#meta(provider);
     const slots = this.#discovered(provider);
-    const entry = (s: string): ProviderAccountMeta => meta.find((m) => m.slot === s) ?? {
-      slot: s, label: s === provider ? "Primary" : s, enabled: true, createdAt: new Date(this.now()).toISOString(),
-    };
     // Only a slot with a real stored credential may take over the primary id; metadata alone is not an account.
     const promotable = slot === provider && slots.length > 1
       ? slots.filter((s) => s !== provider && this.#stored.has(s))
@@ -394,9 +416,19 @@ export class PoolRegistry {
       (best, s) => (best === undefined || (this.#states.get(s)?.lastUsedAt ?? 0) > (this.#states.get(best)?.lastUsedAt ?? 0) ? s : best), undefined);
     const credential = promoted ? await this.store.read(promoted) : undefined;
     if (promoted && credential) {
+      const promotedMeta = meta.find((m) => m.slot === promoted);
       await this.store.modify(provider, async () => credential);
       await this.store.delete(promoted);
-      await this.settings.saveAccounts(provider, [entry(promoted), ...meta.filter((m) => m.slot !== provider && m.slot !== promoted)].map((m, i) => (i === 0 ? { ...m, slot: provider } : m)));
+      // A credential-only extra has no metadata: the new primary gets a proper label, never the raw slot id.
+      await this.settings.saveAccounts(provider, [
+        {
+          slot: provider,
+          label: promotedMeta?.label ?? "Primary",
+          enabled: promotedMeta?.enabled ?? true,
+          createdAt: promotedMeta?.createdAt ?? new Date(this.now()).toISOString(),
+        },
+        ...meta.filter((m) => m.slot !== provider && m.slot !== promoted),
+      ]);
     } else {
       await this.store.delete(slot);
       await this.settings.saveAccounts(provider, meta.filter((m) => m.slot !== slot));
@@ -585,21 +617,24 @@ export class PooledModels implements MutableModels {
   }
 
   streamDeferred(model: Model<Api>, handle: DeferredHandle, options?: ModelsDeferredFetchOptions): AssistantMessageEventStream {
-    const slot = this.registry.pick(handle.provider);
+    const slot = this.registry.deferredSlot(handle) ?? this.registry.pick(handle.provider);
+    this.registry.bindDeferred(handle, slot);
     const stream = this.#inner().streamDeferred(this.registry.modelForSlot(model, slot), { ...handle, provider: slot }, options);
     this.registry.observeStream(slot, stream);
     return stream;
   }
 
   async fetchDeferred(model: Model<Api>, handle: DeferredHandle, options?: ModelsDeferredFetchOptions): Promise<AssistantMessage> {
-    const slot = this.registry.pick(handle.provider);
+    const slot = this.registry.deferredSlot(handle) ?? this.registry.pick(handle.provider);
+    this.registry.bindDeferred(handle, slot);
     const message = await this.#inner().fetchDeferred(this.registry.modelForSlot(model, slot), { ...handle, provider: slot }, options);
     this.registry.observeMessage(slot, message);
     return message;
   }
 
   async cancelDeferred(model: Model<Api>, handle: DeferredHandle, options?: ModelsDeferredCancelOptions): Promise<void> {
-    const slot = this.registry.pick(handle.provider);
+    const slot = this.registry.deferredSlot(handle) ?? this.registry.pick(handle.provider);
+    this.registry.bindDeferred(handle, slot);
     try {
       await this.#inner().cancelDeferred(this.registry.modelForSlot(model, slot), { ...handle, provider: slot }, options);
     } finally {
@@ -632,4 +667,9 @@ export class PooledModels implements MutableModels {
   clearProviders(): void {
     for (const r of this.registry.registrations()) this.registry.unregister(r.publicId);
   }
+}
+
+/** Reset a slot's health after its credential changed; a no-op when the pool is off. */
+export function resetSlotHealth(models: Models, slot: string): void {
+  if (models instanceof PooledModels) models.registry.reset(slot);
 }

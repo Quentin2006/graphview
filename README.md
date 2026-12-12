@@ -115,6 +115,7 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
   - `prBackend`: the per-node PR backend, `auto`, `github` or `local` (default `auto`: GitHub PRs when the project has a GitHub remote and `gh` is signed in, otherwise PRs recorded locally).
   - `hostReview`: how a risky host command escalates, `ask` or `auto` (default `ask`: it waits for you; `auto` asks a reviewer model first).
   - `workers`: remote worker machines (`id`, `label`, `dest` as `[user@]host`, `enabled`, `maxLanes` 1–8); absent or empty means local only.
+  - `providerAccounts`: non-secret metadata for each provider account (`slot`, `label`, `enabled`, `createdAt`); API keys and tokens stay in credentials.json.
   - `run`: a partial object holding only the non-default global run settings (see Settings → Run limits); a key that is absent means its default.
 
   The Settings dialog edits all of these (the model picks and custom endpoints under Models, `prBackend` under Runtime & Git, and `hostReview` and `run` under Run limits). A model you did not set falls back to the newest Claude Sonnet when Anthropic is signed in, otherwise to the first available model. An old `{"defaultModel": …}` file is migrated on load.

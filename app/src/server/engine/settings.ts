@@ -9,6 +9,7 @@ import {
 } from "../../shared/settings.ts";
 import { checkEndpointConfig, checkEndpointId, registerEndpoint, unregisterEndpoint, isBuiltinProvider } from "./providers.ts";
 import { isSlotOf, providerOfSlot } from "./credentials.ts";
+import { resetSlotHealth } from "./pool.ts";
 import { settingsPath } from "./paths.ts";
 
 export interface ModelRef { provider: string; modelId: string }
@@ -452,6 +453,8 @@ export class SettingsService {
 
   async #putKey(id: string, key: string): Promise<void> {
     await this.#store.modify(id, async () => ({ type: "api_key", key }));
+    // A replaced key invalidates the old key's failures: never keep a slot excluded after a new key is stored.
+    resetSlotHealth(this.#models, id);
   }
 
   addEndpoint(input: EndpointInput & Record<string, unknown>): Promise<EndpointConfig> {

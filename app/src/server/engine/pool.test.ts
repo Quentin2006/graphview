@@ -9,9 +9,9 @@ import { FileCredentialStore } from "./credentials.ts";
 import { createGraphviewModels } from "./models.ts";
 import {
   COOLDOWN_BASE_MS, COOLDOWN_MAX_MS, PooledModels, PoolRegistry, accountHealth, cooldownMs, newAccountState, observeAccount,
-  pickAccount, rememberSession, resetAccount, stickyKey, type AccountPoolState,
+  pickAccount, rememberSession, resetAccount, resetSlotHealth, stickyKey, type AccountPoolState,
 } from "./pool.ts";
-import { checkAccountLabel, parseProviderAccounts } from "./settings.ts";
+import { SettingsService, checkAccountLabel, parseProviderAccounts } from "./settings.ts";
 
 const all = (slots: string[], hasCredential: (slot: string) => boolean = () => true) => (slot: string) =>
   ({ enabled: slots.includes(slot), hasCredential: hasCredential(slot) });
@@ -170,13 +170,21 @@ describe("rememberSession", () => {
 const EXTRA = "faux~aaaaaaaaaaaa";
 const CREATED = "2024-01-01T00:00:00.000Z";
 
-async function poolFixture() {
+async function poolFixture(options: { ambientKey?: string } = {}) {
   const store = new FileCredentialStore(join(mkdtempSync(join(tmpdir(), "gv-pool-")), "credentials.json"));
   const faux = fauxProvider({ provider: "faux" });
-  // A provider whose auth reports the stored key, so each synthetic can be checked independently.
+  // A provider whose auth reports the stored key (or an ambient one), so each synthetic can be checked independently.
   const base: Provider = {
     ...faux.provider,
-    auth: { apiKey: { name: "Test", resolve: async ({ credential }) => (credential?.key ? { auth: { apiKey: credential.key } } : undefined) } },
+    auth: {
+      apiKey: {
+        name: "Test",
+        resolve: async ({ credential }) => {
+          const key = credential?.key ?? options.ambientKey;
+          return key ? { auth: { apiKey: key } } : undefined;
+        },
+      },
+    },
   };
   const accounts: Record<string, ProviderAccountMeta[]> = {
     faux: [
@@ -265,6 +273,84 @@ describe("PoolRegistry", () => {
     expect(registry.state("faux")?.authFailed).toBe(false);
   });
 
+  it("does not treat a deferred submission as success", async () => {
+    const { registry } = await poolFixture();
+    const slot = registry.pick("faux");
+    const state = registry.state(slot)!;
+    Object.assign(state, { authFailed: true, quotaExhausted: true, consecutiveFailures: 3, cooldownUntil: 9_999 });
+    registry.observeMessage(slot, fauxAssistantMessage("x", { stopReason: "deferred" }));
+    expect(state).toMatchObject({ authFailed: true, quotaExhausted: true, consecutiveFailures: 3, cooldownUntil: 9_999, inFlight: 0 });
+  });
+
+  it("routes deferred fetch and cancel back to the slot the handle was submitted on", async () => {
+    const { registry, pooled, fauxModels } = await poolFixture();
+    const model = fauxModels[0]!;
+    const handle = { provider: "faux", modelId: model.id, api: model.api, id: "deferred-1" };
+    registry.bindDeferred(handle, EXTRA);
+    registry.state(EXTRA)!.inFlight = 1;
+    registry.state("faux")!.lastUsedAt = 0;
+    registry.state(EXTRA)!.lastUsedAt = 9_000;
+    await pooled.cancelDeferred(model, handle);
+    expect(registry.state(EXTRA)!.inFlight).toBe(0);
+    expect(registry.state("faux")!.lastUsedAt).toBe(0);
+    // An extra slot id carried by the handle resolves without a binding.
+    expect(registry.deferredSlot({ ...handle, provider: EXTRA, id: "deferred-2" })).toBe(EXTRA);
+  });
+
+  it("labels a promoted credential-only extra as Primary instead of its slot id", async () => {
+    const { registry, accounts } = await poolFixture();
+    accounts.faux = accounts.faux!.filter((m) => m.slot !== EXTRA);
+    await registry.sync();
+    registry.state(EXTRA)!.lastUsedAt = 5_000;
+    await registry.removeAccount("faux");
+    expect(accounts.faux![0]).toMatchObject({ slot: "faux", label: "Primary" });
+  });
+
+  it("rescopes primary ambient auth once any slot has a stored credential", async () => {
+    const { registry, store } = await poolFixture();
+    expect(registry.slotConfigured(EXTRA)).toBe(true);
+    expect(registry.slotConfigured("faux~cccccccccccc")).toBe(false);
+    await store.delete("faux");
+    await store.delete(EXTRA);
+    await registry.sync();
+    expect(registry.slotConfigured("faux")).toBe(true); // no stored account: ambient env is allowed
+    await store.modify(EXTRA, async () => ({ type: "api_key", key: "B" }));
+    await registry.sync();
+    expect(registry.slotConfigured("faux")).toBe(false); // another account exists: no env fallback
+    expect(registry.slotConfigured(EXTRA)).toBe(true);
+  });
+
+  it("never resolves ambient env for an extra slot", async () => {
+    const { inner, store } = await poolFixture({ ambientKey: "ENV" });
+    await store.delete(EXTRA);
+    expect(await inner.getAuth(EXTRA)).toBeUndefined();
+    await store.delete("faux");
+    expect((await inner.getAuth("faux"))?.auth.apiKey).toBe("ENV");
+  });
+
+  it("resets a slot's health when its key is replaced, and is a no-op with the pool off", async () => {
+    const { registry, pooled } = await poolFixture();
+    registry.state("faux")!.authFailed = true;
+    resetSlotHealth(pooled, "faux");
+    expect(registry.state("faux")?.authFailed).toBe(false);
+    const plain = createModels();
+    expect(() => resetSlotHealth(plain, "faux")).not.toThrow();
+  });
+
+  it("counts a key in any account slot and removes every slot's credential", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gv-settings-slots-"));
+    const store = new FileCredentialStore(join(dir, "credentials.json"));
+    const settings = new SettingsService({ models: createModels({ credentials: store }), store, path: join(dir, "settings.json") });
+    await store.modify("ep", async () => ({ type: "api_key", key: "A" }));
+    expect(await settings.hasKey("ep")).toBe(true);
+    await store.delete("ep");
+    await store.modify("ep~aaaaaaaaaaaa", async () => ({ type: "api_key", key: "B" }));
+    expect(await settings.hasKey("ep")).toBe(true); // an extra slot counts
+    await settings.addEndpoint({ id: "ep", name: "EP", baseUrl: "http://127.0.0.1:8080/v1", api: "openai-completions", models: [{ id: "m" }] });
+    await settings.removeEndpoint("ep");
+    expect(await settings.hasKey("ep")).toBe(false);
+    expect(await store.read("ep~aaaaaaaaaaaa")).toBeUndefined();
+  });
   it("keeps a cooldown on an unclassified model error but clears it on success", async () => {
     const { registry } = await poolFixture();
     const slot = registry.pick("faux");
@@ -287,12 +373,22 @@ describe("PoolRegistry", () => {
     expect(registry.state(slot)?.inFlight).toBe(0);
   });
 
-  it("does not use a disabled primary as the last resort", async () => {
+  it("never uses a disabled account, even when it is the only one with a credential", async () => {
     const { registry, store, accounts } = await poolFixture();
     accounts.faux![0]!.enabled = false;
     await store.delete(EXTRA);
     await registry.sync();
-    expect(registry.pick("faux")).toBe(EXTRA);
+    // One rule everywhere: a disabled slot is never picked (the enabled extra has no credential either).
+    expect(() => registry.pick("faux")).toThrow(/no enabled account/);
+    accounts.faux![0]!.enabled = true;
+    accounts.faux![1]!.enabled = false;
+    expect(registry.pick("faux")).toBe("faux");
+  });
+
+  it("throws rather than using a disabled primary when every account is disabled", async () => {
+    const { registry, accounts } = await poolFixture();
+    for (const m of accounts.faux!) m.enabled = false;
+    expect(() => registry.pick("faux")).toThrow(/no enabled account/);
   });
 
   it("isolates account health", async () => {

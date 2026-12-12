@@ -16,7 +16,9 @@ import { SkillStore } from "./skills.ts";
 import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
 import type { ChatImage, Engine, ProposeResult } from "./engine/engine.ts";
 import { extensionOf, loadAsBase64, readUpload, writeBinaryAtomic } from "./uploads.ts";
-import { projectDataDir } from "./engine/paths.ts";
+import { projectDataDir, projectId } from "./engine/paths.ts";
+import { notifyDefault } from "./push.ts";
+import { pushEventUrl, type PushEvent } from "../shared/push.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
@@ -83,18 +85,26 @@ export async function writeArchitect(projectDir: string, name: string, meta: Arc
   await writeAtomic(metaPath(projectDir, name), JSON.stringify(meta, null, 2) + "\n");
 }
 
+/** Every graph that has Architect state, names only: the graph list needs no meta read (drafts included). */
+export async function listArchitectNames(projectDir: string): Promise<string[]> {
+  try {
+    return (await readdir(join(projectDataDir(projectDir), "graphs"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
+  } catch { return []; }
+}
+
 /** Every graph that has an Architect, as [name, meta], derived from the data dir (drafts included). */
 export async function listArchitects(projectDir: string): Promise<Array<[string, ArchitectMeta]>> {
-  let names: string[] = [];
-  try {
-    names = (await readdir(join(projectDataDir(projectDir), "graphs"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
-  } catch { return []; }
   const out: Array<[string, ArchitectMeta]> = [];
-  for (const name of names) {
+  for (const name of await listArchitectNames(projectDir)) {
     const meta = await readArchitect(projectDir, name).catch(() => null);
     if (meta && typeof meta.conversationId === "number") out.push([name, meta]);
   }
   return out;
+}
+
+/** The Architect-side state files of one graph (meta, proposal), for cache invalidation. */
+export function architectStatePaths(projectDir: string, name: string): string[] {
+  return [metaPath(projectDir, name), proposalPath(projectDir, name)];
 }
 
 // ---- diff -----------------------------------------------------------------
@@ -113,6 +123,8 @@ export interface ProposeDeps {
   settings?: Pick<SettingsService, "resolveNodeModel">;
   /** When provided, node.skills names are checked against this store before a proposal is stored. */
   skills?: Pick<SkillStore, "list" | "listWithContent">;
+  /** Canonical-event sink for a stored graph proposal (design _11 PR2 seam 6); defaults to the file-backed notifier. */
+  onNotify?: (event: PushEvent) => void | Promise<void>;
 }
 
 /**
@@ -210,6 +222,16 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
       const proposal: Proposal = { graph, diff, createdAt: new Date().toISOString(), base };
       await writeAtomic(proposalPath(projectDir, name), JSON.stringify(proposal, null, 2) + "\n");
       log(`proposal stored for "${name}" v${graph.version}: ${graph.nodes.length} nodes`);
+      // Proposal stored (design _11 seam 6): fire-and-forget needs-you; the proposal file is
+      // the durable record, so a lost push is recovered by opening the app (no ledger/sweep).
+      try {
+        void Promise.resolve((deps.onNotify ?? notifyDefault)({
+          id: `${name}:proposal:${proposal.createdAt}`, kind: "needs-you" as const,
+          projectId: projectId(projectDir), graph: name,
+          title: "Graphview: proposal waiting", body: `${graph.nodes.length} nodes proposed for ${name}.`,
+          url: pushEventUrl({ projectId: projectId(projectDir), graph: name }), at: proposal.createdAt,
+        })).catch(() => {});
+      } catch { /* a notify failure never fails the stored proposal */ }
       return { ok: true, text: `proposal shown to the user (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges). The user decides whether to apply it; do not propose again until they reply.` };
     });
   };
@@ -327,7 +349,11 @@ async function applyProposalLocked(
   }
   if (meta && engine) {
     let message = `Proposal saved as v${graph.version}. Review your git diff and commit when you're ready.`;
-    if (refs?.saved.length) message += ` Reference screenshots are in the project: ${refs.saved.join(", ")}.`;
+    if (refs?.saved.length) {
+      // Cite the canonical project path: lane containers mount refs at the real path, not a symlinked alias.
+      const citedDir = await realpath(projectDir).catch(() => projectDir);
+      message += ` Reference screenshots are in the project: ${refs.saved.map((r) => join(citedDir, r)).join(", ")}. Cite those absolute paths in node prompts: nodes run in lane clones, not the project folder.`;
+    }
     if (refs?.problems.length) message += ` Some screenshots could not be saved (${refs.problems.join("; ")}); the node prompts must then describe them in words.`;
     await engine.note(meta.conversationId, message).catch(() => {});
   }
@@ -433,11 +459,13 @@ async function attachUploads(projectDir: string, name: string, meta: ArchitectMe
   }
   const next: ArchitectMeta = { ...meta, attachments: known };
   if (known.length !== (meta.attachments?.length ?? 0)) await writeArchitect(projectDir, name, next);
+  // Canonical project path: the refs mount inside lane containers is at the real path.
+  const citedDir = await realpath(projectDir).catch(() => projectDir);
   for (const att of announced) {
     const base = att.name.replace(/\.[a-z]+$/, "");
     await engine.note(
       meta.conversationId,
-      `Screenshot ${base} is attached below. After the user applies a proposal it is saved at .graph/${name}/refs/${att.name} in the project; node agents can look at image files with their read tool when their model supports images, so cite that path in the prompts of the nodes that build or verify the UI, AND still transcribe the key details in words.`,
+      `Screenshot ${base} is attached below. After the user applies a proposal it is saved at .graph/${name}/refs/${att.name} in the project (absolute: ${join(citedDir, ".graph", name, "refs", att.name)}); node agents can look at image files with their read tool when their model supports images, so cite the absolute path in the prompts of the nodes that build or verify the UI, AND still transcribe the key details in words.`,
     ).catch(() => {});
   }
   return { meta: next, images };

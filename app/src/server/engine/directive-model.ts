@@ -24,7 +24,17 @@ export function directiveModels(architect?: (ctx: { messages: Message[] }) => Re
     const lastUser = msgs.findLastIndex((m) => m.role === "user");
     if (msgs.slice(lastUser + 1).some((m) => m.role === "toolResult" && textOf(m.content).includes("Graphview restarts the node automatically")))
       return fauxAssistantMessage("Waiting for the next attempt.");
-    const action = actions[msgs.filter((m) => m.role === "toolResult").length];
+    // After submit_route the engine says "Stop here."; ending the turn here keeps the next
+    // directive in the plan for the condition's next loop pass instead of consuming it now.
+    if (msgs.slice(lastUser + 1).some((m) => m.role === "toolResult" && textOf(m.content).includes("Stop here.")) && sysText.includes("# Routing decision"))
+      return fauxAssistantMessage("Route recorded.");
+    // A loop pass appends a "# Loop feedback" user turn: agents replay their plan from its start,
+    // while a condition advances through its plan across passes (e.g. again, then pass).
+    const segmentTools = msgs.slice(lastUser + 1).filter((m) => m.role === "toolResult").length;
+    const idx = textOf(msgs[lastUser]?.content).includes("# Loop feedback") && !sysText.includes("# Routing decision")
+      ? segmentTools
+      : msgs.filter((m) => m.role === "toolResult").length;
+    const action = actions[idx];
     if (!action) return fauxAssistantMessage("node finished.");
     const arg = (prefix: string) => action.slice(prefix.length);
     const pair = (rest: string): [string, string] => {

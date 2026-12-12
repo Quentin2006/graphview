@@ -25,9 +25,10 @@ import {
   type NodeToolContext, type NodeToolHost, type ToolResult,
 } from "./tools-core.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
+import { outputEvidence, outputTail } from "./evidence.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeEvidence, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
@@ -42,6 +43,8 @@ import { readJson, canonical } from "../fsutil.ts";
 import { redactSecrets } from "../export.ts";
 import type { ReadinessOverride } from "../../shared/readiness.ts";
 import type { SkillStore } from "../skills.ts";
+import type { KnowledgeStore } from "../knowledge.ts";
+import { knowledgeSection } from "../../shared/knowledge.ts";
 import {
   laneDir, laneExists, legacyNestedGroups, legacyRequireGit, mapLegacyWorkspaces, mapWorkspaces, prepareLegacyForkGroups,
   removeGraphLanes, removeLegacyWorktrees, setupGraph,
@@ -295,6 +298,7 @@ export type NodeRunRec = {
   finishedAt: string | null;
   summary: string | null;
   outputFiles: string[] | null;
+  evidence: NodeEvidence | null;
   failure: string | null;
   /** Increments per (re)start; the submission notify key `node.<id>.<seq>` derives from it. */
   seq: number;
@@ -700,6 +704,17 @@ export const tokenStopNote = (totalTokens: number, stopAt: number): string =>
  * through these helpers so an old run never crashes the sidebar, the scheduler or a retry.
  * `projectDir` is the default for a node's workspace folder (the "main" workspace).
  */
+function normalizeEvidence(raw: unknown): NodeEvidence | null {
+  if (!raw || typeof raw !== "object") return null;
+  const e = raw as Partial<NodeEvidence>;
+  if (!Array.isArray(e.checks) || !Array.isArray(e.outputs) || !Array.isArray(e.reports) || typeof e.verified !== "boolean") return null;
+  const checks = e.checks.filter((c) => c && typeof c.command === "string" && Number.isInteger(c.exitCode) && Number.isFinite(c.durationMs) && typeof c.outputTail === "string");
+  const outputs = e.outputs.filter((o) => o && typeof o.path === "string" && /^[a-f0-9]{64}$/.test(o.sha256));
+  const reports = e.reports.filter((r) => r && typeof r.path === "string" && (r.kind === "junit" || r.kind === "vitest") && Number.isInteger(r.tests) && Number.isInteger(r.passed) && Number.isInteger(r.failed));
+  if (checks.length !== e.checks.length || outputs.length !== e.outputs.length || reports.length !== e.reports.length) return null;
+  return { checks, outputs, reports, verified: e.verified };
+}
+
 export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, nodeId = "", projectDir = ""): NodeRunRec {
   const r = rec ?? {};
   const status = r.status ?? "waiting";
@@ -711,6 +726,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     finishedAt: r.finishedAt ?? null,
     summary: r.summary ?? null,
     outputFiles: r.outputFiles ?? null,
+    evidence: normalizeEvidence(r.evidence),
     failure: r.failure ?? null,
     seq: r.seq ?? 0,
     notifyKey: r.notifyKey ?? null,
@@ -1431,6 +1447,18 @@ The following skills are available to you. Use load_skill to read one again in f
 ${parts.join("\n\n")}`;
 }
 
+/** The handoff summary shape every node writes for its downstream nodes. */
+export const SUMMARY_TEMPLATE = `## Done
+What changed and whether it works.
+## Decisions
+Choices you made and why.
+## Files
+Each file you touched and what it now holds.
+## Next
+What the next node should do first.
+## Open
+Unresolved questions, risks, or checks that still fail.`;
+
 /** Shared rules for every kind; kind-specific rules are appended by nodePrompt. */
 function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = false, refsDir?: string): string {
   const where = workspaceDir
@@ -1446,7 +1474,9 @@ function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = fals
 
 # Graphview node rules (fixed)
 ${where}
-- When your work is done, call submit_output(files, summary): the files you wrote, and a short written summary the next node reads. The app checks that each declared output exists (globs must match at least one file), runs your check command if any, and records the result.
+- When your work is done, call submit_output(files, summary): the files you wrote, and a handoff summary the next node reads. The app checks that each declared output exists (globs must match at least one file), runs your check command if any, and records the result.
+- Write the summary for the next node in this shape (one or two lines per heading; write "none" when a heading does not apply):
+${SUMMARY_TEMPLATE.split("\n").map((line) => `  ${line}`).join("\n")}
 - When you need a decision from the user, call ask_user(question, options?). The answer comes back as the tool result; keep working after it.
 ${nodeKind(node) === "agent" ? `- You may call spawn_subagent(kind, task, steps?) to delegate a bounded read-only question (explore) or critique (review) to a subagent that cannot change files; its summary comes back as the tool result.\n` : ""}
 ${container ? `
@@ -1467,6 +1497,55 @@ export function milestoneResolverInstructions(node: GraphNode, dir: string, refs
 - The engine parked a conflicted merge of an incoming graph branch into the graph branch in this resolver workspace. Repair the conflicted files with read/write/edit/bash; keep changes limited to the files listed in your first message.
 - NEVER run git commit, git merge --continue, checkout, branch or worktree commands: submitting commits the pending merge for you and publishes it to the graph branch.
 - Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
+}
+
+/** One upstream handoff: the edge that delivered the work (route/label), why the route was taken,
+ *  the upstream summary (indented so its own headings stay inside the entry) and its output files. */
+export function handoffEntry(args: {
+  node: GraphNode; edge?: GraphEdge; routeReason?: string | null; summary?: string | null; files?: string[];
+}): string {
+  const { node, edge, routeReason, summary, files } = args;
+  const via = [
+    edge?.route?.trim() ? `route: ${edge.route.trim()}` : "",
+    edge?.label?.trim() ? `label: ${edge.label.trim()}` : "",
+  ].filter(Boolean);
+  // One handoff entry per line: a condition's reason is free text and may span lines.
+  const reason = routeReason?.trim().replace(/\s*\r?\n\s*/g, " ");
+  const text = summary ?? "";
+  const lines = [
+    `- Node "${node.id}" (${node.title})${via.length ? ` via ${via.join("; ")}` : ""}`,
+    reason ? `  route reason: ${reason}` : "",
+  ];
+  // A multi-line summary keeps its own headings: indent it so it stays inside this entry.
+  if (text.includes("\n")) lines.push("  summary:", ...text.split("\n").map((line) => `    ${line}`));
+  else if (text) lines.push(`  summary: ${text}`);
+  else if (!reason) lines.push("  summary: (none)");
+  lines.push(`  files: ${(files ?? node.output.files).join(", ")}`);
+  return lines.filter(Boolean).join("\n");
+}
+
+/** Handoff entries for every DONE upstream node, from the edge that actually delivered it.
+ *  One entry per upstream node (parallel edges collapse) and skipped parents are named separately. */
+export function upstreamHandoffEntries(graph: Graph, nodeId: string, doc: RunDocState | undefined): { handoffs: string[]; skipped: string[] } {
+  const incoming = withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)
+    .filter((e) => e.route === undefined || doc?.nodes[e.from]?.route === e.route || doc?.nodes[e.from]?.status === "skipped");
+  const handoffs: string[] = [];
+  const skipped: string[] = [];
+  const seen = new Set<string>();
+  for (const edge of incoming) {
+    if (seen.has(edge.from)) continue;
+    seen.add(edge.from);
+    const u = graph.nodes.find((n) => n.id === edge.from);
+    if (!u) continue;
+    const r = doc?.nodes[u.id];
+    const status = r?.status ?? "waiting";
+    if (status === "done") {
+      const reason = r?.routeReason ?? null;
+      // A condition's summary is its route reason: hand it over once.
+      handoffs.push(handoffEntry({ node: u, edge, routeReason: reason, summary: r?.summary === reason ? null : r?.summary, files: r?.outputFiles ?? u.output.files }));
+    } else if (status === "skipped") skipped.push(`${u.id} (${u.title})`);
+  }
+  return { handoffs, skipped };
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
@@ -1529,13 +1608,16 @@ function safeFile(root: string, rel: string): boolean {
   } catch { return false; }
 }
 
+/** Entries that are never node outputs: VCS data, Graphview state and dependencies. */
+export const EXCLUDED_OUTPUT_NAMES: ReadonlySet<string> = new Set([".git", ".graph", "node_modules"]);
+
 /** Walk the project without following symlinks; only ordinary files are candidates for glob outputs. */
 async function projectFiles(root: string, limit = runSettings().walkMaxFiles): Promise<string[]> {
   const out: string[] = [];
   const walk = async (dir: string): Promise<void> => {
     for (const e of await readdir(dir, { withFileTypes: true })) {
       if (out.length >= limit) return;
-      if (e.isSymbolicLink() || [".git", ".graph", "node_modules"].includes(e.name)) continue;
+      if (e.isSymbolicLink() || EXCLUDED_OUTPUT_NAMES.has(e.name)) continue;
       const full = join(dir, e.name);
       if (e.isDirectory()) await walk(full);
       else if (e.isFile()) out.push(normalizePath(full.slice(resolve(root).length + 1)));
@@ -1594,6 +1676,8 @@ export interface RunEngineOptions {
   worktreeRoot: string;
   /** Optional skill store; without one the engine behaves exactly as before. */
   skills?: Pick<SkillStore, "defaults" | "resolveWithUnknown" | "list" | "get">;
+  /** Optional project knowledge store; its approved entries are appended to every node's instructions. */
+  knowledge?: Pick<KnowledgeStore, "list">;
   /** Engine data dir (lanes and image cache); defaults to projectDataDir(projectDir). */
   dataDir?: string;
   /** Injected Podman CLI runner: tests never need Podman. */
@@ -2134,6 +2218,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     rec.stopped = false;
     rec.summary = summary;
     rec.outputFiles = files;
+    rec.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
     rec.finishedAt = new Date().toISOString();
     rec.resumeNote = null;
     rec.lastCheckFailSha = null;
@@ -3264,6 +3349,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       else if (d.graphPr?.headSha === refs.sha) d.graphPr.state = "merged";
       d.nodes[nodeId].branch = refs.head;
       d.notes = [...new Set([...d.notes, ...warnings])];
+      const evidence = d.nodes[nodeId].evidence;
+      if (evidence) evidence.verified = evidence.checks.length > 0 && evidence.checks.at(-1)?.exitCode === 0 && evidence.outputs.length === 0;
       markDone(d, nodeId, [summary, ...warnings].join("\n"), []);
     }, ctx);
     await fireLifecycleHook("node_done", name, nodeId);
@@ -3952,22 +4039,10 @@ export function createRunEngine(opts: RunEngineOptions): {
     return ref;
   }
 
-  /** Handoff text of every DONE upstream node. Skipped parents are named separately in the first message. */
+  /** Handoff text of every DONE upstream node, from the edge that actually delivered it.
+   *  Skipped parents are named separately in the first message. */
   async function upstreamHandoffs(graph: Graph, nodeId: string): Promise<{ handoffs: string[]; skipped: string[] }> {
-    const docNow = await readRun(graph.name);
-    const upstream = withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)
-      .filter((e) => e.route === undefined || docNow?.nodes[e.from]?.route === e.route || docNow?.nodes[e.from]?.status === "skipped")
-      .map((e) => nodeOf(graph, e.from)!).filter(Boolean);
-    const handoffs: string[] = [];
-    const skipped: string[] = [];
-    for (const u of upstream) {
-      const status = docNow?.nodes[u.id]?.status ?? "waiting";
-      if (status === "done") {
-        const r = docNow?.nodes[u.id];
-        handoffs.push(`- Node "${u.id}" (${u.title})\n  summary: ${r?.summary ?? "(none)"}\n  files: ${(r?.outputFiles ?? u.output.files).join(", ")}`);
-      } else if (status === "skipped") skipped.push(`${u.id} (${u.title})`);
-    }
-    return { handoffs, skipped };
+    return upstreamHandoffEntries(graph, nodeId, await readRun(graph.name));
   }
 
   /**
@@ -3977,8 +4052,11 @@ export function createRunEngine(opts: RunEngineOptions): {
    */
   /** Skills are resolved once, when a node conversation is created, so a restart does not change its prompt. */
   async function withSkills(node: GraphNode, instructions: string): Promise<string> {
+    // Approved project knowledge reaches every node kind, condition and milestone included.
+    const knowledge = opts.knowledge ? knowledgeSection(await opts.knowledge.list().catch(() => [])) : "";
+    const withKnowledge = (s: string) => knowledge ? `${s}\n\n${knowledge}` : s;
     const store = opts.skills;
-    if (!store || nodeKind(node) === "milestone" || nodeKind(node) === "condition") return instructions;
+    if (!store || nodeKind(node) === "milestone" || nodeKind(node) === "condition") return withKnowledge(instructions);
     const defaults = await store.defaults(projectDir);
     const { skills, unknown } = node.skills?.length
       ? await store.resolveWithUnknown(node.skills, projectDir)
@@ -3988,7 +4066,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const all = [...defaults, ...skills].filter((s) => !s.architect && !seen.has(s.name) && !!seen.add(s.name));
     const blocked = skills.filter((s) => s.architect).map((s) => s.name);
     const section = nodeSkillsSection(all, unknown, blocked);
-    return `${instructions}\n\n${section}\n- Use the load_skill tool to list skills or read one in full.`;
+    return withKnowledge(`${instructions}\n\n${section}\n- Use the load_skill tool to list skills or read one in full.`);
   }
 
   // ---- incremental re-run fingerprints (recording only in this PR; see fingerprint.ts) -------------------
@@ -4328,8 +4406,15 @@ export function createRunEngine(opts: RunEngineOptions): {
       joinCheckAborts.set(key, checkAbort);
       const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, checkAbort.signal]) : checkAbort.signal;
       try {
+        const checkStarted = Date.now();
         const result = await trackCheck(key, execForNode(name, node.id, node.output.check, checkTimeoutMs(), signal));
         if (signal.aborted) return null; // an abort is not a check failure; the paused node was already reset
+        await harness.commit(async (tx) => {
+          const current = (await runDoc(tx, name)).nodes[node.id];
+          if (!current || current.seq !== rec.seq) return;
+          current.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
+          current.evidence.checks.push({ command: node.output.check!, exitCode: result.code, durationMs: Math.max(0, Date.now() - checkStarted), outputTail: outputTail(result.out) });
+        }, ctx);
         const failure = checkFailure(node.output.check, result);
         if (failure) {
           await recordCheckFailure(name, node.id, rec.seq, failure, result.groupAlive);
@@ -4349,8 +4434,12 @@ export function createRunEngine(opts: RunEngineOptions): {
       return delivered.error;
     }
     const materialization = await materializationFor(name, node.id, { summary: joinSummary(state), files: validated.files, picked: state.picked ?? null });
+    const captured = await outputEvidence(rec.workspaceDir ?? projectDir, validated.files);
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
+      const current = d.nodes[node.id];
+      const checks = current.evidence?.checks ?? [];
+      current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && checks.at(-1)?.command === node.output.check && checks.at(-1)?.exitCode === 0)) };
       d.joins[node.id] = plain(state);
       markDone(d, node.id, joinSummary(state), validated.files, materialization);
     }, ctx);
@@ -4816,6 +4905,7 @@ Do the work now.`;
     r.failure = null;
     r.summary = null;
     r.outputFiles = null;
+    r.evidence = null;
     r.route = null;
     r.routeReason = null;
     r.loopPending = false;
@@ -5729,7 +5819,7 @@ Do the work now.`;
   function newNodeRec(node: GraphNode): NodeRunRec {
     return {
       status: "waiting", conversationId: null, conversationStarted: false, submitted: false, seq: 0,
-      finishedAt: null, summary: null, outputFiles: null, failure: null,
+      finishedAt: null, summary: null, outputFiles: null, evidence: null, failure: null,
       notifyKey: null, nextNotes: null,
       kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
@@ -5868,7 +5958,7 @@ Do the work now.`;
       return [id, { status: r.status, conversationId: r.conversationId, ...(r.startedAt ? { startedAt: r.startedAt } : {}),
         ...(r.segments.length ? { segments: r.segments } : {}), ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
         finishedAt: r.finishedAt ?? undefined, summary: r.summary ?? undefined,
-        outputFiles: r.outputFiles ?? undefined, failure: r.failure ?? undefined, ...(r.kind ? { kind: r.kind } : {}),
+        outputFiles: r.outputFiles ?? undefined, evidence: normalizeEvidence(r.evidence) ?? undefined, failure: r.failure ?? undefined, ...(r.kind ? { kind: r.kind } : {}),
         ...(r.attempt ? { attempt: r.attempt, maxAttempts: runSettings().maxAttempts } : {}), ...(r.workspace ? { workspace: r.workspace } : {}),
         ...(r.workspaceDir ? { workspaceDir: r.workspaceDir } : {}), ...(r.exitCode != null ? { exitCode: r.exitCode } : {}),
         ...(r.route ? { route: r.route } : {}), ...(r.routeReason ? { routeReason: r.routeReason } : {}),
@@ -6743,7 +6833,7 @@ Do the work now.`;
           r.checkpointStartSha = null; r.checkpointLastSha = null;
           r.lastCheckFailSha = null; r.noProgressChecks = 0; r.lastCommand = null; r.sameCommandCount = 0;
           r.commandTaskId = null; r.failure = null; r.finishedAt = null;
-          r.summary = null; r.outputFiles = null;
+          r.summary = null; r.outputFiles = null; r.evidence = null;
           r.nextNotes = null; r.resumeNote = null;
           clearProvenance(r);
           r.inputsMerged = false; r.mergeConflict = null;
@@ -7101,7 +7191,7 @@ Do the work now.`;
             // rerun ancestor could be merged into the child lane on top of the stale seeded branch.
             if (seededOutputsCovered(node, rec.outputFiles) && !downgraded.some((id) => reachesFrom(id, node.id))) continue;
             downgraded.push(node.id);
-            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null;
+            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null; rec.evidence = null;
             rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;
             changed = true;
           }

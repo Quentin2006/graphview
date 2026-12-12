@@ -75,6 +75,14 @@ export type RunSegment = {
   conversationId?: number | null;
 };
 
+export type NodeEvidence = {
+  checks: Array<{ command: string; exitCode: number; durationMs: number; outputTail: string }>;
+  outputs: Array<{ path: string; sha256: string }>;
+  reports: Array<{ path: string; kind: "junit" | "vitest"; tests: number; passed: number; failed: number }>;
+  /** False when a report or output could not be read and verified. */
+  verified: boolean;
+}
+
 export interface LiveNode {
   status: NodeStatus;
   /** The node's Pi conversation, null before it starts. */
@@ -89,6 +97,8 @@ export interface LiveNode {
   summary?: string;
   /** Files the node's declared outputs resolved to, recorded at completion. */
   outputFiles?: string[];
+  /** Durable completion evidence. Legacy runs without it are unverified. */
+  evidence?: NodeEvidence;
   /** Why the node failed (check failure or invalid output). */
   failure?: string;
   // Node-kind additions. All optional; old runs keep the original shape.

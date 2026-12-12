@@ -26,6 +26,8 @@ import type {
 import { runSettings } from "./settings.ts";
 import { mergeReadiness, readinessSummary, type ReadinessNode } from "../../shared/readiness.ts";
 import type { Materialization } from "./fingerprint.ts";
+import { MAX_CHECKS, outputEvidence, outputTail } from "./evidence.ts";
+import { redactSecrets } from "../export.ts";
 
 /** What a core returns: the text to hand back to the model, or the signal keys to park on. */
 export type ToolResult = { text: string; isError?: boolean } | { park: unknown[] };
@@ -297,6 +299,16 @@ export class NodeToolService {
       const held = (await readRun(name))?.nodes[where.node]?.status === "held";
       return text(`${why}\n${held ? "This node is held." : "Graphview restarts the node automatically."} Stop here.`, true);
     };
+    const saveCheck = async (command: string, result: CheckResult, started: number) => {
+      await api.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[where.node];
+        if (!r || r.seq !== rec.seq) return;
+        r.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
+        r.evidence.checks.push({ command, exitCode: result.code, durationMs: Math.max(0, Date.now() - started), outputTail: outputTail(String(redactSecrets(result.out))) });
+        if (r.evidence.checks.length > MAX_CHECKS) r.evidence.checks.splice(0, r.evidence.checks.length - MAX_CHECKS);
+      }, context);
+    };
 
     const isolation = rec.isolation ?? nodeIsolation(node);
     // Container nodes have no command gate and no graph lock; checks run inside the lane container.
@@ -370,6 +382,7 @@ export class NodeToolService {
           const seeded = await seedCheckDeps(dir);
           try {
             const preCheckStatus = await resolverStatus(dir);
+            const checkStarted = Date.now();
             let result = await trackCheck(Number(api.conversationId), runCheckInContainer(node.output.check, dir, context.abortSignal,
               { graph: name, node: where.node, dockerfileRefs: [state.head, state.target] }, seeded.mounts));
             if (result.containerUnavailable !== undefined) {
@@ -395,6 +408,7 @@ export class NodeToolService {
               }
               result = await trackCheck(Number(api.conversationId), runShell(node.output.check, checkTimeoutMs(), context.abortSignal, dir));
             }
+            await saveCheck(node.output.check, result, checkStarted);
             const failure = checkFailure(node.output.check, result);
             if (failure) return failCheck(failure, result.groupAlive);
             const postCheckStatus = await resolverStatus(dir);
@@ -495,7 +509,9 @@ export class NodeToolService {
         const held = await lockFor(name).acquire(Number(api.taskId), "lock.submit", context);
         if (!held.granted) return park([Grant.key(held.key)]);
         try {
-          for (const command of gatedChecks) {
+          for (let ci = 0; ci < gatedChecks.length; ci++) {
+            const command = gatedChecks[ci];
+            const checkStarted = Date.now();
             let result = await trackCheck(Number(api.conversationId), runMilestoneCheck(command, reviewed.head, context.abortSignal,
               { graph: name, node: where.node, dockerfileRefs: [reviewed.head, reviewed.base] }));
             if (result.containerUnavailable !== undefined) {
@@ -521,8 +537,9 @@ export class NodeToolService {
               }
               result = await trackCheck(Number(api.conversationId), runMilestoneCheckOnHost(command, reviewed.head, context.abortSignal));
             }
+            await saveCheck(command, result, checkStarted);
             const failure = checkFailure(command, result);
-            if (failure) return failCheck(graph.verify?.includes(command) ? `Graph verify failed: ${failure}` : failure, result.groupAlive);
+            if (failure) return failCheck(ci > 0 ? `Graph verify failed: ${failure}` : failure, result.groupAlive);
           }
         } finally {
           await lockFor(name).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
@@ -689,7 +706,9 @@ export class NodeToolService {
 
       if (node.output.check) {
         // An aborted conversation kills the check child; the await below keeps the lock until it exits.
+        const checkStarted = Date.now();
         const check = await execForNode(name, where.node, node.output.check, checkTimeoutMs(), context.abortSignal);
+        await saveCheck(node.output.check, check, checkStarted);
         const failure = checkFailure(node.output.check, check);
         if (failure) return failCheck(failure, check.groupAlive);
       }
@@ -718,9 +737,13 @@ export class NodeToolService {
       }
       await recordResolvedJoin?.();
       const materialization = await materializationFor?.(name, where.node, { summary: String(args.summary), files });
+      const captured = await outputEvidence(rec.workspaceDir ?? projectDir, files);
       await api.commit(async (tx) => {
         const d = await runDoc(tx, name);
-        if (d.nodes[where.node]?.status !== "running" || d.nodes[where.node]?.seq !== rec.seq) return;
+        const current = d.nodes[where.node];
+        if (current?.status !== "running" || current.seq !== rec.seq) return;
+        const checks = current.evidence?.checks ?? [];
+        current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && checks.at(-1)?.command === node.output.check && checks.at(-1)?.exitCode === 0)) };
         markDone(d, where.node, args.summary, files, materialization ?? null);
       }, context);
       await fireLifecycleHook("node_done", name, where.node);

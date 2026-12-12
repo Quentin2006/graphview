@@ -665,11 +665,35 @@ export function normalizeCompactions(raw: unknown): NodeCompaction[] {
       tokens: Number(c.tokens ?? 0), contextWindow: Number(c.contextWindow ?? 0),
       status: c.status === "done" || c.status === "failed" ? c.status : "running",
       ...(c.handoffFile ? { handoffFile: String(c.handoffFile) } : {}),
-      ...(c.handoff ? { handoff: String(c.handoff) } : {}),
       ...(c.error ? { error: String(c.error) } : {}),
     });
   }
   return out.slice(-20);
+}
+
+/**
+ * Whether a proactive compaction is due: the setting is off at 0 (or below), and an unknown or 0
+ * context window never triggers one.
+ */
+export function compactionDue(tokens: number, contextWindow: number | undefined, percent: number): boolean {
+  if (percent <= 0 || !contextWindow || contextWindow <= 0) return false;
+  return tokens >= Math.floor(contextWindow * percent / 100);
+}
+
+/**
+ * Which slot a threshold crossing takes, or null when this attempt is done compacting.
+ * A running entry is an interrupted handoff (crash/restart): its id and ordinal are reused so the same
+ * request id is admitted again (pi-durable dedupes by request id) instead of spending another cap slot.
+ */
+export function nextCompactionSlot(compactions: readonly NodeCompaction[], attempt: number, seq: number):
+  { id: string; ordinal: number; running: NodeCompaction | undefined } | null {
+  const mine = compactions.filter((c) => c.attempt === attempt);
+  const running = mine.find((c) => c.status === "running");
+  if (!running && mine.length >= MAX_CONTEXT_COMPACTIONS_PER_ATTEMPT) return null;
+  const parsed = running ? Number(running.id.split(".").pop()) : NaN;
+  const ordinal = Number.isFinite(parsed) && parsed > 0 ? parsed : mine.length + 1;
+  const id = running && Number.isFinite(parsed) && parsed > 0 ? running.id : `${seq}.${ordinal}`;
+  return { id, ordinal, running };
 }
 
 /** Field-wise sum with per-model merge; `known` sticks once either side was captured from a snapshot. */
@@ -4269,6 +4293,31 @@ Declared outputs: ${node.output.files.join(", ") || "(none)"}
 Check command: ${node.output.check ?? "(none)"}`;
   }
 
+  /** Error text for a compaction record: the client shows it, so host paths must never reach it. */
+  function compactionError(e: unknown, rec: NodeRunRec): string {
+    let msg = e instanceof Error ? e.message : String(e);
+    for (const dir of [rec.workspaceDir, projectDir]) if (dir) msg = msg.split(dir).join(".");
+    // Any remaining absolute path (posix or drive-letter) after a boundary becomes a placeholder.
+    msg = msg.replace(/(^|[\s'"(])(?:[A-Za-z]:)?[\\/][^\s'")]+/g, "$1<path>");
+    return msg.slice(0, 300);
+  }
+
+  /**
+   * The last done compaction's handoff, read back from its file. A restart or pause after the discard
+   * commit has no in-memory handoff, and the fresh conversation must not start without one.
+   */
+  async function persistedHandoff(rec: NodeRunRec): Promise<string | null> {
+    const last = [...rec.compactions].reverse().find((c) => c.status === "done" && c.attempt === rec.attempt && c.handoffFile);
+    if (!last?.handoffFile) return null;
+    try {
+      const text = await readFile(join(rec.workspaceDir, last.handoffFile), "utf8");
+      const at = text.indexOf(HANDOFF_MARKER);
+      return (at >= 0 ? text.slice(at) : text).slice(0, CONTEXT_HANDOFF_MAX_CHARS).trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Record a finished (failed) handoff attempt; guarded so a superseded node is never touched. */
   async function finishCompaction(name: string, nodeId: string, seq: number, id: string,
     patch: Pick<NodeCompaction, "status"> & Partial<Pick<NodeCompaction, "error">>, context: Context): Promise<void> {
@@ -4298,15 +4347,10 @@ Check command: ${node.output.check ?? "(none)"}`;
     if (!conv) return null;
     let tokens: number;
     try { tokens = estimateContextTokens((await conv.context(context)).messages).tokens; } catch { return null; }
-    if (tokens < Math.floor(contextWindow * percent / 100)) return null;
-    const mine = rec.compactions.filter((c) => c.attempt === rec.attempt);
-    // A running entry is an interrupted handoff (crash/restart): reuse its id so the same request is
-    // admitted again (pi-durable dedupes by request id) instead of spending another cap slot.
-    const running = mine.find((c) => c.status === "running");
-    if (!running && mine.length >= MAX_CONTEXT_COMPACTIONS_PER_ATTEMPT) return null;
-    const parsed = running ? Number(running.id.split(".").pop()) : NaN;
-    const ordinal = Number.isFinite(parsed) && parsed > 0 ? parsed : mine.length + 1;
-    const id = running && Number.isFinite(parsed) && parsed > 0 ? running.id : `${rec.seq}.${ordinal}`;
+    if (!compactionDue(tokens, contextWindow, percent)) return null;
+    const slot = nextCompactionSlot(rec.compactions, rec.attempt, rec.seq);
+    if (!slot) return null;
+    const { id, ordinal, running } = slot;
     if (!running) {
       const at = new Date().toISOString();
       let kept = false;
@@ -4322,14 +4366,22 @@ Check command: ${node.output.check ?? "(none)"}`;
     }
     const requestId = `node.${nodeId}.${rec.seq}.handoff.${ordinal}`;
     try {
-      // Same request id after a restart: pi-durable returns the existing submission instead of a second turn.
-      await conv.submit({ type: "input", content: contextHandoffPrompt(node), requestId }, context);
+      // Offer no tools for the handoff turn: the model must answer with the handoff only, and a tool
+      // call it cannot complete would park the turn until the timeout. Graphview never sets modelTools,
+      // so clearing it restores the node's normal tool offering.
+      await conv.configure({ modelTools: [] }, context);
+      try {
+        // Same request id after a restart: pi-durable returns the existing submission instead of a second turn.
+        await conv.submit({ type: "input", content: contextHandoffPrompt(node), requestId }, context);
+        if (await raceTimeout(conv.waitForIdle(context), CONTEXT_HANDOFF_TIMEOUT_MS) === null) {
+          await finishCompaction(name, nodeId, rec.seq, id, { status: "failed", error: "handoff timed out" }, context);
+          return null;
+        }
+      } finally {
+        await conv.configure({ modelTools: null }, context).catch(() => {});
+      }
     } catch (e) {
-      await finishCompaction(name, nodeId, rec.seq, id, { status: "failed", error: (e as Error).message }, context);
-      return null;
-    }
-    if (await raceTimeout(conv.waitForIdle(context), CONTEXT_HANDOFF_TIMEOUT_MS) === null) {
-      await finishCompaction(name, nodeId, rec.seq, id, { status: "failed", error: "handoff timed out" }, context);
+      await finishCompaction(name, nodeId, rec.seq, id, { status: "failed", error: compactionError(e, rec) }, context);
       return null;
     }
     let handoff: string | null = null;
@@ -4350,7 +4402,7 @@ Check command: ${node.output.check ?? "(none)"}`;
       await writeFile(join(dir, ".gitignore"), "*\n");
       await writeFile(join(dir, `${nodeId}.md`), `${handoff}\n`);
     } catch (e) {
-      await finishCompaction(name, nodeId, rec.seq, id, { status: "failed", error: `cannot write the handoff file: ${(e as Error).message}` }, context);
+      await finishCompaction(name, nodeId, rec.seq, id, { status: "failed", error: `cannot write the handoff file: ${compactionError(e, rec)}` }, context);
       return null;
     }
     const outgoing = convId;
@@ -4365,7 +4417,6 @@ Check command: ${node.output.check ?? "(none)"}`;
       r.conversationId = null;
       r.freshNext = true;
       c.status = "done";
-      c.handoff = handoff!; // non-null: checked above
       c.handoffFile = handoffFile;
       kept = true;
     }, context);
@@ -4447,6 +4498,11 @@ Check command: ${node.output.check ?? "(none)"}`;
     if (convId !== null && rec.conversationStarted && !rec.freshNext && nodeKind(node) !== "milestone") {
       contextHandoff = await compactContextIfNeeded(name, nodeId, rec, node, convId, model, ctx);
       if (contextHandoff !== null) convId = null;
+    }
+    // A restart or pause in the window after the discard commit leaves no in-memory handoff: re-read the
+    // last done compaction's file so the fresh conversation is seeded instead of starting from nothing.
+    if (contextHandoff === null && (convId === null || !rec.conversationStarted || rec.freshNext)) {
+      contextHandoff = await persistedHandoff(rec);
     }
     if (convId === null) {
       if (typeof model === "string") {

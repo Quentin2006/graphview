@@ -40,6 +40,8 @@ describe("run settings form", () => {
     expect(runFieldInfo("checkTimeoutSec").label).toBe("Check commands time out after (seconds)");
     expect(runFieldInfo("tokenWarnAt").label).toBe("Warn at (tokens, 0 = off)");
     expect(runFieldInfo("tokenStopAt").label).toBe("Stop run at (tokens, 0 = off)");
+    expect(runFieldInfo("contextCompactPercent").help).toContain("0 turns compaction off");
+    expect(RUN_GROUPS.find((g) => g.title === "Budgets")!.keys).toContain("contextCompactPercent");
     expect(runFieldInfo("resumeDelaysMs").label).toBe("Resume delays after crash / rate limit");
     expect(runFieldInfo("publishedPorts").label).toBe("Preview ports published from containers");
     expect(runFieldInfo("readMaxBytes").label).toBe("Max bytes per call");

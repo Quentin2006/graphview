@@ -95,9 +95,8 @@ export type NodeCompaction = {
   tokens: number;
   contextWindow: number;
   status: "running" | "done" | "failed";
-  /** Lane-relative handoff file, and the handoff text kept in the run record. */
+  /** Lane-relative handoff file. The handoff text itself stays in that file, never in the run record. */
   handoffFile?: string;
-  handoff?: string;
   error?: string;
 };
 

@@ -190,6 +190,24 @@ describe("node and Architect controls", () => {
     expect(rewound).toContain("Rewind to checkpoint");
   });
 
+  it("shows the compaction count only when something compacted, never \"compacted ×0\"", () => {
+    type Compactions = NonNullable<import("../shared/runstate.ts").LiveNode["compactions"]>;
+    const render = (compactions: Compactions) => renderToStaticMarkup(createElement(NodePanel, {
+      client, graph, node, status: "done", live: { status: "done", conversationId: 1, compactions }, inbox: [], onAction: noop, onBack: noop,
+    }));
+    const base = { at: "2026-01-01T00:00:00.000Z", seq: 1, attempt: 1, tokens: 10, contextWindow: 100 };
+    const failed = render([{ ...base, id: "1.1", status: "failed", error: "handoff timed out" }]);
+    expect(failed).not.toContain("compacted ×0");
+    expect(failed).toContain("1 compaction failed");
+    expect(failed).toContain("handoff timed out");
+    const mixed = render([
+      { ...base, id: "1.1", status: "done", handoffFile: ".graph/graph/handoff/gate.md" },
+      { ...base, id: "1.2", status: "failed", error: "handoff timed out" },
+    ]);
+    expect(mixed).toContain("compacted ×1 (1 failed)");
+    expect(mixed).toContain(".graph/graph/handoff/gate.md");
+  });
+
   it("card line carries the only counts (no totals/timestamp), the plan diagram, and an unarmed Discard", () => {
     const proposed: Graph = {
       ...graph, nodes: [{ ...node, mounts: [{ path: "/tmp/x", mode: "rw", why: "needs write access" }] }],

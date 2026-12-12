@@ -14,6 +14,8 @@ export interface FakePodman {
   /** Extra stderr returned by the next `podman run` (port collision simulation). */
   failNextRuns: string[];
   containers: Map<string, { image: string; labels: Record<string, string>; stopped?: boolean }>;
+  execOutput?: (cmd: string[]) => { stdout?: string; stderr?: string };
+  execTimeout?: (cmd: string[]) => boolean;
 }
 
 /** Fake CLI runner: deterministic, scriptable, and fully observable. */
@@ -24,6 +26,10 @@ export function fakePodman(opts: {
   imageExists?: boolean;
   /** Exit code of `exec` commands matching this predicate. */
   execFail?: (cmd: string[]) => boolean;
+  /** Report the timeout kill (exit 137, no output) for `exec` commands matching this predicate. */
+  execTimeout?: (cmd: string[]) => boolean;
+  /** Script stdout/stderr for an exec call; both streams are delivered to onOutput. */
+  execOutput?: (cmd: string[]) => { stdout?: string; stderr?: string };
   /** Simulate a machine with no Podman installed. */
   unavailable?: boolean;
   /** Which CLI dialect to speak (default Podman). Docker differs only in version/image/container verbs. */
@@ -36,7 +42,8 @@ export function fakePodman(opts: {
   const containers = new Map<string, { image: string; labels: Record<string, string>; stopped?: boolean }>();
   const runtime = opts.runtime ?? "podman";
   let runsLeft = opts.portInUseRuns ?? 0;
-  const runner: CliRunner = async (args) => {
+  let fake!: FakePodman;
+  const runner: CliRunner = async (args, callOpts = {}) => {
     calls.push([...args]);
     const ok = (stdout = "", stderr = ""): CliResult => ({ ok: true, code: 0, stdout, stderr });
     const bad = (stderr: string, code = 125): CliResult => ({ ok: false, code, stdout: "", stderr });
@@ -74,9 +81,18 @@ export function fakePodman(opts: {
         if (!containers.has(name)) return bad(`no container ${name}`);
         if (containers.get(name)?.stopped) return bad("can only create exec sessions on running containers: container state improper");
         if (opts.execFail?.(cmd)) return bad("exec failed", 1);
+        if (fake.execTimeout?.(cmd) ?? opts.execTimeout?.(cmd)) return { ok: false, code: 137, stdout: "", stderr: "\npodman command timed out or was aborted" };
+        const scripted = fake.execOutput?.(cmd) ?? opts.execOutput?.(cmd);
+        if (scripted) {
+          if (scripted.stdout) callOpts.onOutput?.(scripted.stdout, "stdout");
+          if (scripted.stderr) callOpts.onOutput?.(scripted.stderr, "stderr");
+          return ok(scripted.stdout ?? "", scripted.stderr ?? "");
+        }
         // A test command can produce output via a special marker; otherwise nothing.
         const echoed = cmd.at(-1) ?? "";
-        return ok(echoed.startsWith("echo ") ? `${echoed.slice(5)}\n` : "");
+        const stdout = echoed.startsWith("echo ") ? `${echoed.slice(5)}\n` : "";
+        if (stdout) callOpts.onOutput?.(stdout, "stdout");
+        return ok(stdout);
       }
       case "inspect": {
         const container = containers.get(args.at(-1)!);
@@ -101,7 +117,7 @@ export function fakePodman(opts: {
       default: return ok("");
     }
   };
-  const fake: FakePodman = { runner, calls, execs, containers, failNextRuns: [] };
+  fake = { runner, calls, execs, containers, failNextRuns: [] };
   return fake;
 }
 

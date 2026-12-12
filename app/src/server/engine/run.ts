@@ -64,9 +64,10 @@ import {
 } from "./github.ts";
 import {
   attachLaneContainer, cachedPodman, canonicalMountPath, containerFingerprint, detectPodman, ensureImage, laneContainerName, laneContainerStatus,
-  listGraphviewContainers, reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner,
-  type BuildRunArgsInput, type CliRunner, type LaneHandle, type LaneInspection,
+  listGraphviewContainers, PODMAN_SETUP, reapStaleContainers, resetPodmanCache, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner,
+  buildRunArgs, inspectLane, type BuildRunArgsInput, type CliRunner, type LaneHandle, type LaneInspection,
 } from "./podman.ts";
+import { ARCHITECT_CONTAINER_LABEL, readContainerState, readShellMode, writeContainerState, writeShellMode, type ArchitectShellMode } from "./architect-shell.ts";
 import {
   getNodeFileRoots, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, setNodeFileRoots,
 } from "./confined.ts";
@@ -135,7 +136,7 @@ export function testFakePodman(): ReturnType<typeof import("../testing/fakerunti
   if (!fakePodmanSingleton) fakePodmanSingleton = fakePodmanFactory();
   return fakePodmanSingleton;
 }
-export function resetTestFakePodman(): void { fakePodmanSingleton = undefined; }
+export function resetTestFakePodman(): void { fakePodmanSingleton = undefined; resetPodmanCache(); }
 let fakeGhSingleton: ReturnType<typeof import("../testing/fakeruntime.ts").fakeGh> | undefined;
 export function testFakeGh(): ReturnType<typeof import("../testing/fakeruntime.ts").fakeGh> {
   if (!fakeGhSingleton) fakeGhSingleton = fakeGhFactory();
@@ -959,8 +960,47 @@ export class LockManager {
 // `env -C /tmp rm x` is still not resolved; upgrade to a sandbox when those bypasses must
 // be closed.
 
-// fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
-const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
+// Git global options that take the next word as their value; every other -flag stands alone.
+const GIT_GLOBAL_VALUES = new Set(["-C", "-c", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--config-env", "--super-prefix"]);
+const GIT_HISTORY = new Set([
+  "commit", "push", "pull", "reset", "checkout", "switch", "branch", "merge", "rebase", "restore", "clean",
+  "worktree", "update-ref", "symbolic-ref", "cherry-pick", "revert", "tag", "am", "apply", "stash", "gc", "prune", "reflog",
+]);
+/** Words of a command line: quotes dropped, shell separators split. Best effort, like the rest of the gate. */
+function commandLineWords(command: string): string[] {
+  const words: string[] = [];
+  let word = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote) { if (ch === quote) quote = null; else word += ch; }
+    else if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "\\" && i + 1 < command.length) word += command[++i];
+    else if (/[\s;&|()`]/.test(ch)) { if (word) { words.push(word); word = ""; } }
+    else word += ch;
+  }
+  if (word) words.push(word);
+  return words;
+}
+/** True when the command changes git history: a blocked subcommand after any global options,
+ *  symbolic-ref, or a fetch refspec with a destination that writes a local ref. */
+function gitHistoryCommand(command: string): boolean {
+  const words = commandLineWords(command);
+  for (let i = 0; i < words.length; i++) {
+    if (!/(?:^|\/)git(?:\.exe)?$/i.test(words[i]!)) continue;
+    let j = i + 1;
+    while (j < words.length && words[j]!.startsWith("-")) {
+      const option = words[j]!;
+      j += GIT_GLOBAL_VALUES.has(option.split("=")[0]!) && !option.includes("=") ? 2 : 1;
+    }
+    const sub = words[j];
+    if (!sub) continue;
+    if (GIT_HISTORY.has(sub)) return true;
+    // A plain fetch only moves remote-tracking refs; a refspec destination can overwrite a local branch.
+    if (sub === "fetch" && words.slice(j + 1).some((w) => !w.startsWith("-") && w.includes(":") && !w.endsWith(":"))) return true;
+  }
+  return false;
+}
 // A single pipe (not `||`) into a shell or scripting interpreter runs whatever the left side prints,
 // whatever fetched it, so every source is held. Publishing is irreversible, so all package managers are.
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|(?<!\|)\|(?!\|)\s*(?:sudo\s+)?(?:\S*\/)?(?:(?:ba|z|da|a|k)?sh|python[0-9.]*|node|deno|bun|perl|ruby|php)\b|\b(npm|pnpm|yarn|bun)\s+publish\b/;
@@ -1406,7 +1446,7 @@ export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 
 export function classify(command: string): Classified {
   const inner = unwrap(command);
-  if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
+  if (gitHistoryCommand(command) || gitHistoryCommand(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
   if (outsideWrite(command) || outsideWrite(inner))
     return { block: "the command writes outside the project folder" };
@@ -1415,6 +1455,14 @@ export function classify(command: string): Classified {
     ...(held(command) || held(inner) ? { hold: true } : {}),
     ...(LOCK.test(command) || LOCK.test(inner) ? { lock: true } : {}),
   };
+}
+
+/** The Architect shell only enforces the project checkout's git-history guardrail. */
+export function architectGitBlock(command: string): string | undefined {
+  const inner = unwrap(command);
+  return gitHistoryCommand(command) || gitHistoryCommand(inner)
+    ? "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs"
+    : undefined;
 }
 
 // ---- prompts ------------------------------------------------------------------------
@@ -1672,7 +1720,7 @@ export interface RunEngineOptions {
   skills?: Pick<SkillStore, "defaults" | "resolveWithUnknown" | "list" | "get">;
   /** Optional project knowledge store; its approved entries are appended to every node's instructions. */
   knowledge?: Pick<KnowledgeStore, "list">;
-  /** Engine data dir (lanes and image cache); defaults to projectDataDir(projectDir). */
+  /** Engine data dir (lanes, image cache, and Architect shell state); defaults to projectDataDir(projectDir). */
   dataDir?: string;
   /** Injected Podman CLI runner: tests never need Podman. */
   podmanRunner?: CliRunner;
@@ -1716,6 +1764,10 @@ export interface RaiseEvent {
 export type ActionInput = Omit<ArchitectAction, "id" | "time">;
 
 export interface RunApi {
+  architectShellMode(): Promise<ArchitectShellMode>;
+  setArchitectShell(mode: ArchitectShellMode): Promise<void>;
+  architectContainerStatus(): Promise<{ name: string; status: string; image: string } | null>;
+  removeArchitectContainer(): Promise<void>;
   startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   seedRecords(name: string, seeds: Array<{ node: string; summary: string | null; outputFiles: string[] | null; route: string | null; routeReason: string | null; sha: string; defHash: string; usageArchived?: NodeUsage }>, lineage: RunLineage, base?: { baseBranch: string | null; baseCommit: string | null; graphStart: string | null }, dropped?: string[]): Promise<{ ok: true } | { ok: false; error: string }>;
   continueGraph(source: string, child: string, fromNode?: string): Promise<{ ok: true; seeded: string[]; dropped: string[] } | { ok: false; error: string }>;
@@ -1822,6 +1874,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   hostReviewExtension: Extension;
   runArchitectShell(command: string, timeoutMs: number, signal: AbortSignal | undefined, onOutput: (chunk: string) => void):
     Promise<{ ok: boolean; out: string; code: number; killed: boolean; timedOut: boolean; groupAlive: boolean; pid?: number }>;
+  runArchitectCommand(command: string, timeoutMs: number, signal: AbortSignal | undefined, onOutput: (chunk: string, stream?: "stdout" | "stderr") => void): Promise<{ ok: boolean; out: string; code: number; killed: boolean; timedOut: boolean; container: string }>;
   runTask: RunTaskDef;
   api: RunApi;
 } {
@@ -1839,7 +1892,10 @@ export function createRunEngine(opts: RunEngineOptions): {
     : testMode() && process.env.GV_TEST_FAKE_PODMAN === "missing"
       ? fakePodmanFactory({ unavailable: true }).runner : undefined;
   const podmanRunner = opts.podmanRunner ?? fakePodmanRunner ?? systemPodmanRunner;
+  if (process.env.GRAPHVIEW_ARCHITECT_SHELL === "host" || process.env.GRAPHVIEW_ARCHITECT_SHELL === "container")
+    console.info(`[graphview] GRAPHVIEW_ARCHITECT_SHELL override active: ${process.env.GRAPHVIEW_ARCHITECT_SHELL}`);
   const shortHash = projectId(projectDir).slice(0, 8);
+  const architectContainerName = `gv-${shortHash}-architect`;
   const bundledDockerfile = opts.bundledDockerfile ?? new URL("../../../docker/Dockerfile", import.meta.url).pathname;
   /** (graph, lane id) → live container handle. Survives node boundaries; reattached by label after a restart.
    *  Keyed by graph too: lane ids (often node ids) repeat across graphs of one project. */
@@ -2585,6 +2641,98 @@ export function createRunEngine(opts: RunEngineOptions): {
     } catch {
       try { await mkdir(graphDir, { recursive: true }); await writeFile(ignore, `${entry}\n`, "utf8"); }
       catch { /* a read-only project still runs; the env file simply is not ignored */ }
+    }
+  }
+
+  async function ensureArchitectContainer(): Promise<LaneHandle> {
+    return serialize("container:architect", async () => {
+      const detection = await detectPodman(podmanRunner);
+      if (!detection.available) {
+        const commands = Object.values(PODMAN_SETUP.commands).join(" | ");
+        throw new Error(`Podman is required for the Architect shell. Install and configure Podman (${commands}). To allow host commands for this project, change Architect shell in Settings.`);
+      }
+      const canonicalProject = realpathSync(projectDir);
+      await stat(canonicalProject);
+      const image = await ensureImage({ projectDir: canonicalProject, bundledDockerfile, dataDir, runner: podmanRunner });
+      if (!image.ok) throw new Error(image.error);
+      const envFile = join(canonicalProject, ".graph", "container.env");
+      const hasEnv = existsSync(envFile);
+      const envContent = hasEnv ? await readFile(envFile).catch(() => undefined) : undefined;
+      const input: BuildRunArgsInput = {
+        name: architectContainerName, image: image.tag, laneDir: canonicalProject, workdir: canonicalProject,
+        mounts: [], ...(hasEnv ? { envFile } : {}), publishedPorts: [],
+        labels: {
+          "graphview.project": shortHash, "graphview.server": opts.serverId ?? "graphview",
+          "graphview.purpose": ARCHITECT_CONTAINER_LABEL,
+        },
+      };
+      const fingerprint = containerFingerprint(input, envContent);
+      const previous = await readContainerState(dataDir);
+      let status = await laneContainerStatus(architectContainerName, podmanRunner);
+      let handle = status === null ? null : await attachLaneContainer(architectContainerName, podmanRunner);
+      if (handle && (previous?.fingerprint !== fingerprint || previous?.imageHash !== image.hash)) {
+        await handle.remove().catch(() => {});
+        handle = null;
+        status = null;
+        console.info(`[graphview] recreating Architect shell container ${architectContainerName}: configuration changed`);
+      }
+      if (handle && status !== "running") {
+        try { await handle.start(); }
+        catch {
+          await handle.remove().catch(() => {});
+          handle = null;
+          status = null;
+          console.info(`[graphview] recreating stopped Architect shell container ${architectContainerName}`);
+        }
+      }
+      if (!handle) {
+        if (hasEnv) await ensureEnvFileIgnored();
+        const started = await startLaneContainer({ ...input, runner: podmanRunner });
+        if (!started.ok) throw new Error(started.error);
+        handle = started.handle;
+        await writeContainerState(dataDir, { version: 1, fingerprint, imageHash: image.hash });
+      }
+      return handle;
+    });
+  }
+
+  /** Kill the process group left behind in the container when the Podman client was killed. */
+  async function killArchitectCommand(handle: LaneHandle, pidFile: string): Promise<void> {
+    const script = `p=$(cat ${pidFile} 2>/dev/null) || exit 0; kill -TERM -- -"$p" 2>/dev/null; sleep 1; kill -KILL -- -"$p" 2>/dev/null; rm -f ${pidFile}`;
+    await handle.exec(["bash", "-lc", script], { cmd: ["bash", "-lc", script], timeoutMs: 10_000 }).catch(() => {});
+  }
+
+  async function runArchitectCommand(command: string, timeoutMs: number, signal: AbortSignal | undefined, onOutput: (chunk: string, stream?: "stdout" | "stderr") => void) {
+    const block = architectGitBlock(command);
+    if (block) {
+      const error = new Error(block) as Error & { container?: string };
+      error.container = architectContainerName;
+      throw error;
+    }
+    for (let attempt = 0; ; attempt++) {
+      let handle: LaneHandle;
+      try { handle = await ensureArchitectContainer(); }
+      catch (cause) {
+        const error = (cause instanceof Error ? cause : new Error(String(cause))) as Error & { container?: string };
+        error.container = architectContainerName;
+        throw error;
+      }
+      // Run the command as a job-control job so its whole process group can be killed inside the
+      // container: killing the Podman client alone leaves the command running in the persistent container.
+      const marker = `gv-architect-${randomUUID()}`;
+      const pidFile = `/tmp/${marker}.pid`;
+      const script = `set -m\neval "$1" &\nchild=$!\nprintf '%s\\n' "$child" > ${pidFile}\nwait "$child"`;
+      const argv = ["bash", "-lc", script, marker, command];
+      const result = await handle.exec(argv, { cmd: argv, cwd: realpathSync(projectDir), timeoutMs, signal, onOutput });
+      if (result.killed) await killArchitectCommand(handle, pidFile);
+      const retryable = result.code === 125 && !result.killed && !signal?.aborted && /not running|container state improper/i.test(result.out);
+      if (retryable && attempt === 0) {
+        await handle.remove().catch(() => {});
+        await writeContainerState(dataDir, { version: 1, fingerprint: "", imageHash: "" });
+        continue;
+      }
+      const timedOut = result.killed && !signal?.aborted;
+      return { ok: result.ok, out: result.out, code: result.code, killed: result.killed, timedOut, container: architectContainerName };
     }
   }
 
@@ -6147,6 +6295,17 @@ Do the work now.`;
   }
 
   const api: RunApi = {
+    architectShellMode: () => readShellMode(dataDir),
+    setArchitectShell: (mode) => writeShellMode(dataDir, mode),
+    architectContainerStatus: async () => {
+      const inspection = await laneContainerStatus(architectContainerName, podmanRunner);
+      return inspection === null ? null : { name: architectContainerName, status: inspection, image: (await inspectLane(architectContainerName, podmanRunner)).image };
+    },
+    removeArchitectContainer: async () => {
+      const handle = await attachLaneContainer(architectContainerName, podmanRunner).catch(() => null);
+      if (handle) await handle.remove().catch(() => {});
+      await rm(join(dataDir, "architect-container.json"), { force: true });
+    },
     setHarness(h: Harness): void {
       harness = h;
       for (const l of locks.values()) l.harness = h;
@@ -7603,5 +7762,6 @@ Do the work now.`;
     nodeExtension, hostReviewExtension, runTask, api,
     // The Architect's run_command is documented to inherit the server environment.
     runArchitectShell: (command, timeoutMs, signal, onOutput) => runShell(command, timeoutMs, signal, projectDir, onOutput, process.env),
+    runArchitectCommand,
   };
 }

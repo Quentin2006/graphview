@@ -178,7 +178,7 @@ describe("model fallback order", () => {
     await expect(settings.resolveArchitectModel()).rejects.toThrow(NO_MODEL_MESSAGE);
     await expect(settings.resolveNodeModel()).rejects.toThrow("open Settings");
     await expect(settings.resolveTitleModel()).rejects.toThrow("open Settings");
-    expect(await settings.effective()).toEqual({ architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null });
+    expect(await settings.effective()).toEqual({ architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null, verifyModel: null });
   });
 
   it("explicit -> other role -> newest Sonnet (anthropic configured) -> first available", async () => {

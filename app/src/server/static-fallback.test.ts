@@ -57,10 +57,14 @@ describe("production SPA fallback", () => {
   });
 
   it("still serves index.html for client routes and real static files", async () => {
-    const route = await app.request("/some/client/route");
+    const route = await app.request("/p/project/g/graph/n/node?tab=chat");
     expect(route.status).toBe(200);
     expect(route.headers.get("content-type")).toContain("text/html");
     expect(await route.text()).toContain("<title>spa</title>");
+
+    const otherRoute = await app.request("/some/client/route");
+    expect(otherRoute.status).toBe(200);
+    expect(otherRoute.headers.get("content-type")).toContain("text/html");
 
     const asset = await app.request("/app.js");
     expect(asset.status).toBe(200);

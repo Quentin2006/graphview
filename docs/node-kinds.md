@@ -185,6 +185,10 @@ While a graph runs, the Architect acts as its operator. A raise wakes it with a 
 
 Every action is logged with its reasoning and shown as a card in the Architect panel; a node held by an open Architect raise reads "held · Architect" on the canvas, and raises the Architect is handling don't count as needs-you.
 
+### Architect autonomy dials
+
+Each run-control tool has a dial in **Settings → Run limits → Architect autonomy**: `auto` (act at once, the default), `ask` (the action waits for your Allow/Deny in the inbox, like a held command), or `never` (the tool refuses). The dials are per server, not per graph, and apply to `pause_run`, `resume_run`, `edit_graph`, `restart_node`, `message_node`, `release_node` and `notify_user`. An `ask` approval is a held inbox item (`reason: "architect control"`) on the node the action is about; the Architect's tool call stays parked until you decide, and a denial is reported back to it so it can ask you what to do instead.
+
 ### Global limits (never graph fields)
 
 All numeric bounds live in **Run settings** (`settings.json`, global, not per-project). The Architect must not be able to set these on any graph or node: `checkShape` rejects every Run-setting name (and its old alias) on a graph or node, so a proposal carrying one is invalid.
@@ -240,6 +244,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 {
   "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "globalSchedulerEnabled": false, "checkTimeoutSec": 600,
   "mergeNeedsApproval": true, "replanOnDone": false, "allowNodeProposals": false, "serviceSidecars": false,
+  "architectAutonomy": {},
   "resumeDelaysMs": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],
 

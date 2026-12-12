@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { RUN_NUMBER_SPECS, RUN_SETTINGS_KEYS, defaultRunSettings, runSettingProblem } from "../shared/settings.ts";
-import { RUN_ADVANCED_GROUPS, RUN_GROUPS, RUN_HIDDEN_KEYS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
+import { RUN_ADVANCED_GROUPS, RUN_CUSTOM_KEYS, RUN_GROUPS, RUN_HIDDEN_KEYS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 
 const DELETED_KEYS = [
   "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars",
@@ -12,7 +12,8 @@ describe("run settings form", () => {
     const rendered = [...RUN_GROUPS, ...RUN_ADVANCED_GROUPS].flatMap((g) => g.keys);
     expect(new Set(rendered).size).toBe(rendered.length);
     expect([...rendered].sort()).toEqual(
-      RUN_SETTINGS_KEYS.filter((k) => !(RUN_HIDDEN_KEYS as readonly string[]).includes(k)).sort());
+      RUN_SETTINGS_KEYS.filter((k) => !(RUN_HIDDEN_KEYS as readonly string[]).includes(k) && !(RUN_CUSTOM_KEYS as readonly string[]).includes(k)).sort());
+    expect(RUN_CUSTOM_KEYS).toEqual(["architectAutonomy"]);
     expect(RUN_GROUPS.map((g) => g.title)).toEqual(["Scheduling & approval", "Self-extending graphs", "Budgets", "Crash recovery & preview ports"]);
     expect(RUN_ADVANCED_GROUPS.map((g) => [g.title, g.keys.length])).toEqual([
       ["File tools", 7], ["Inspect file counts", 2], ["Timeline", 1], ["Uploads", 2], ["Automations", 1], ["Subagents", 2], ["Warm containers", 1], ["Steward", 2], ["Workers", 1],

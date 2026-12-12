@@ -10,7 +10,7 @@ import {
 } from "./settingsApi.ts";
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import { checkAutomation } from "../shared/automations.ts";
-import { HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
+import { ARCHITECT_AUTONOMY, ARCHITECT_CONTROL_TOOLS, HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type ArchitectAutonomy, type ArchitectControlTool, type RunSettings } from "../shared/settings.ts";
 import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { useEscapeClose } from "./modalEscape.ts";
@@ -962,6 +962,7 @@ function RunTab({ run, hostReview, onSettings, onSaved }: {
       </div>
       {reviewError && <div className="errors set-row-err" role="alert">{reviewError}</div>}
     </div>
+    <AutonomyDials run={run} onSaved={onSaved} />
     {RUN_GROUPS.map(renderGroup)}
     <details className="set-run-advanced" open={advancedOpen} onToggle={(e) => {
       const open = e.currentTarget.open;
@@ -979,6 +980,44 @@ function humanizeRunError(setting: RunKey, label: string, text: string): string 
   const prefix = `${setting} `;
   const at = text.indexOf(prefix);
   return at >= 0 ? `${text.slice(0, at)}${label} ${text.slice(at + prefix.length)}` : text;
+}
+
+const AUTONOMY_LABELS: Record<ArchitectControlTool, string> = {
+  pause_run: "Pause the run", resume_run: "Resume the run", edit_graph: "Edit the running graph",
+  restart_node: "Restart a node", message_node: "Message a running node", release_node: "Release a held node", notify_user: "Notify me",
+};
+const AUTONOMY_OPTION_LABELS: Record<ArchitectAutonomy, string> = { auto: "Auto (act at once)", ask: "Ask me first", never: "Never" };
+
+/** One dial per Architect run-control tool: auto / ask / never, saved straight to the run settings. */
+function AutonomyDials({ run, onSaved }: { run: RunSettings; onSaved: OnRunSaved }) {
+  const [saving, setSaving] = useState<ArchitectControlTool | "">("");
+  const [error, setError] = useState("");
+  const dials = run.architectAutonomy ?? {};
+  const save = async (tool: ArchitectControlTool, dial: ArchitectAutonomy) => {
+    setSaving(tool); setError("");
+    try {
+      const next = { ...dials, [tool]: dial };
+      if (dial === "auto") delete next[tool];
+      onSaved("architectAutonomy", await putRunSettings({ architectAutonomy: next }));
+    } catch (e) { setError(settingsErrText(e)); }
+    finally { setSaving(""); }
+  };
+  return <section className="set-run-group" style={{ scrollMarginTop: 12 }} id="settings-architect-autonomy">
+    <h4>Architect autonomy</h4>
+    <p className="set-help">What the Architect may do on a running graph without asking you. Auto acts at once; Ask waits for your Allow/Deny in the inbox; Never disables the tool.</p>
+    {ARCHITECT_CONTROL_TOOLS.map((tool) => (
+      <div className="set-row" key={tool}>
+        <div className="set-row-label"><label className="set-row-name" htmlFor={`autonomy-${tool}`}>{AUTONOMY_LABELS[tool]}</label></div>
+        <div className="set-row-ctl">
+          <select id={`autonomy-${tool}`} value={dials[tool] ?? "auto"} disabled={saving === tool}
+            onChange={(e) => void save(tool, e.target.value as ArchitectAutonomy)}>
+            {ARCHITECT_AUTONOMY.map((v) => <option key={v} value={v}>{AUTONOMY_OPTION_LABELS[v]}</option>)}
+          </select>
+        </div>
+      </div>
+    ))}
+    {error && <div className="errors set-row-err" role="alert">{error}</div>}
+  </section>;
 }
 
 function RunField({ setting, value, onSaved, onDraft, warning }: {

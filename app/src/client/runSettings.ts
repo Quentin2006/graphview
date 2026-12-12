@@ -34,6 +34,9 @@ export const RUN_ADVANCED_GROUPS: ReadonlyArray<{ title: string; help: string; k
     keys: ["workerLossMaxRequeues"] },
 ];
 
+/** Rendered by their own control in the Run tab, not by RunField. */
+export const RUN_CUSTOM_KEYS: readonly Key[] = ["architectAutonomy"];
+
 /** Deliberately not rendered: kept in RUN_NUMBER_SPECS/server defaults, never PUT by the UI. */
 export const RUN_HIDDEN_KEYS: readonly Key[] = [
   "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars",
@@ -47,6 +50,7 @@ const DROP_LABEL_PREFIX = new Set<Key>([
 ]);
 
 export function runFieldInfo(key: Key): { label: string; help: string } {
+  if (key === "architectAutonomy") return { label: "Architect autonomy", help: "Per run-control tool: auto, ask or never." };
   if (key === "mergeNeedsApproval") return { label: "Require approval to merge", help: "Merging into the base branch waits for your approval in the inbox." };
   if (key === "replanOnDone") return { label: "Replan after each completed step", help: "The Architect may adjust the not-yet-started part of the graph after a step finishes. Off by default." };
   if (key === "allowNodeProposals") return { label: "Let agent steps propose new steps", help: "A running agent can propose extra steps; the Architect decides whether to adopt them. Off by default." };

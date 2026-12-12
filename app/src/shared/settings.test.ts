@@ -58,6 +58,18 @@ describe("run settings defaults and bounds", () => {
     expect(runSettingProblem("publishedPorts", [3000, 3000])).not.toBeNull();
   });
 
+  it("checks the Architect autonomy dials", () => {
+    expect(defaultRunSettings().architectAutonomy).toEqual({});
+    expect(runSettingProblem("architectAutonomy", {})).toBeNull();
+    expect(runSettingProblem("architectAutonomy", { pause_run: "ask", edit_graph: "never" })).toBeNull();
+    expect(runSettingProblem("architectAutonomy", { pause_run: "sometimes" })).not.toBeNull();
+    expect(runSettingProblem("architectAutonomy", { nope: "auto" })).not.toBeNull();
+    expect(runSettingProblem("architectAutonomy", [])).not.toBeNull();
+    expect(runSettingProblem("architectAutonomy", "auto")).not.toBeNull();
+    expect(checkRunPatch({ architectAutonomy: { restart_node: "ask" } })).toEqual({ ok: true, value: { architectAutonomy: { restart_node: "ask" } } });
+    expect(checkRunPatch({ architectAutonomy: null })).toEqual({ ok: true, value: { architectAutonomy: {} } });
+  });
+
   it("checkRunPatch resets null to the default and rejects unknown keys", () => {
     expect(checkRunPatch({ maxAttempts: null, raiseAfter: 4 })).toEqual({ ok: true, value: { maxAttempts: 10, raiseAfter: 4 } });
     expect(checkRunPatch({ nope: 1 })).toEqual({ ok: false, errors: ['unknown run setting "nope"'] });

@@ -432,6 +432,12 @@ export type InboxRec = {
 
 export { askOptionIds, normalizeAskOptions };
 
+/** Gate signal key for a held inbox id: `held-check-7` → `held-check.7`, `held-check-host-7` → `held-check-host.7` (legacy `held-7` → `held.7`), so decideHeld resolves the gate the item was created for. */
+export const heldGateKey = (id: string): string => {
+  const m = /-(\d+)(?:-([0-9a-f]+))?$/.exec(id);
+  return m ? `${id.slice(0, m.index)}.${m[1]}${m[2] ? `.${m[2]}` : ""}` : id;
+};
+
 /** Which irreversible cleanup is in flight, recorded before it starts so a restart can finish it. */
 export type CleanupIntent = { kind: "finish" | "reset" | "forget"; previousStatus: GraphStatus };
 
@@ -1636,6 +1642,8 @@ export interface RunApi {
   watchRun(name: string, listener: (run: LiveRunState | null) => void): Promise<() => Promise<void>>;
   answerQuestion(name: string, node: string, taskId: number, text: string): Promise<boolean>;
   decideHeld(name: string, node: string, taskId: number, allow: boolean): Promise<boolean>;
+  /** Ask the user to approve one Architect run-control action: a held inbox item parked on the same gate as a command. Returns the node the approval is shown on. */
+  requestControlApproval(name: string, node: string | null, text: string, taskId: number, conversationId: number): Promise<{ ok: true; node: string } | { ok: false; error: string }>;
   /** Re-run a node: by default continue its conversation; `fresh: true` starts a new one. */
   retryNode(name: string, node: string, opts?: { fresh?: boolean }): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Re-run a node and its transitive downstream over forward edges (upstream untouched), then start the run. Target attempt+1 like retry (only if it had attempts); downstream attempt resets to 0 and conversations are discarded (usage folded). No run record yet: behaves like startRun. Refused while the graph is running; `unknown` for a missing graph/node. Previous lane outputs remain on disk until overwritten. */
@@ -1915,11 +1923,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   const pushHeld = (state: RunDocState, item: Omit<InboxRec, "kind" | "resolved">): void =>
     pushInbox(state, { ...item, kind: "held", resolved: false });
 
-  /** Gate signal key for a held inbox id: `held-check-7` → `held-check.7`, `held-check-host-7` → `held-check-host.7` (legacy `held-7` → `held.7`), so decideHeld resolves the gate the item was created for. */
-  const heldSignalKey = (id: string): string => {
-    const m = /-(\d+)(?:-([0-9a-f]+))?$/.exec(id);
-    return m ? `${id.slice(0, m.index)}.${m[1]}${m[2] ? `.${m[2]}` : ""}` : id;
-  };
+  const heldSignalKey = heldGateKey;
 
   /** Bind a held check gate to the exact command shown on its card: a wake re-reads graph.json, so an
    *  edited check must park again (new key, new card) instead of reusing an allowance for another command. */
@@ -6355,6 +6359,25 @@ Do the work now.`;
         await tx.signal(taskId as never, GateDecision, heldSignalKey(item.id), { allow });
       }, ctx);
       return true;
+    },
+
+    async requestControlApproval(name, node, text, taskId, conversationId) {
+      const doc = await readRun(name);
+      if (!doc) return { ok: false, error: "this graph has no run state yet" };
+      // The approval is shown on the node the action is about; graph-wide actions use the
+      // Architect's open raise, then a running node, then the first node.
+      const target = (node && doc.nodes[node] ? node : undefined)
+        ?? doc.inbox.find((i) => i.kind === "raise" && !i.resolved && i.to === "architect")?.node
+        ?? Object.entries(doc.nodes).find(([, r]) => r.status === "running")?.[0]
+        ?? Object.keys(doc.nodes)[0];
+      if (!target) return { ok: false, error: "no node is available to show the approval on" };
+      const id = `held-architect-${taskId}`;
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        pushHeld(d, { id, node: target, conversationId, taskId, text, reason: "architect control" });
+      }, ctx);
+      fireHeld(name, target, id, text, taskId);
+      return { ok: true, node: target };
     },
 
     async retryNode(name, node, opts) {

@@ -103,7 +103,7 @@ export function mergeRunSettings(overrides: Partial<RunSettings> | undefined): R
 
 /** Freeze a settings object (and its lists) so a reader can never change what every run-time limit sees. */
 function frozenRunSettings(settings: RunSettings): RunSettings {
-  for (const value of Object.values(settings)) if (Array.isArray(value)) Object.freeze(value);
+  for (const value of Object.values(settings)) if (value && typeof value === "object") Object.freeze(value);
   return Object.freeze(settings);
 }
 

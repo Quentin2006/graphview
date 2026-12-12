@@ -290,16 +290,19 @@ describe("MVP run engine", () => {
       node("b", "B", "WRITE src/b.ts|b; SUBMIT; SUBMIT", ["src/b.ts"], "node bcheck.js"),
     ], edges: [] });
     writeFileSync(join(dir, "longcheck.js"), `const fs = require('fs');
+const cp = require('child_process');
 const log = process.env.GV_CHECK_LOG;
+const group = cp.execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)]).toString().trim();
+fs.writeFileSync('a.pgid', group);
 fs.appendFileSync(log, 'ASTART ' + process.pid + '\\n');
 const end = () => { fs.appendFileSync(log, 'AEND ' + process.pid + '\\n'); process.exit(0); };
 process.on('SIGTERM', () => setTimeout(end, 3000));
 setTimeout(end, 30000);
 `);
+    // Check A's own process group, not a global name match: other runs on the machine use the same script name.
     writeFileSync(join(dir, "bcheck.js"), `const fs = require('fs');
-const cp = require('child_process');
 let n = 0;
-try { n = Number(cp.execSync("ps -eo args | grep -c '[l]ongcheck.js' || true").toString().trim()) || 0; } catch {}
+try { process.kill(-Number(fs.readFileSync('a.pgid', 'utf8')), 0); n = 1; } catch {}
 fs.appendFileSync(process.env.GV_CHECK_LOG, 'BSTART ' + process.pid + ' ' + n + '\\n');
 `);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -313,7 +316,7 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'BSTART ' + process.pid + ' ' + n + 
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     await until("B's check to start", () => readFileSync(process.env.GV_CHECK_LOG!, "utf8").includes("BSTART"), 30_000);
     const line = /^BSTART (\d+) (\d+)$/m.exec(readFileSync(process.env.GV_CHECK_LOG!, "utf8"))!;
-    expect(line[2]).toBe("0"); // the aborted check process had exited before B took the lock
+    expect(line[2]).toBe("0"); // the aborted check's process group had exited before B took the lock
   }, 120_000);
 
   it("runs shell compounds exactly: false && true fails", async () => {

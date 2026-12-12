@@ -68,6 +68,17 @@ describe("runSettings()", () => {
     expect(parseSettings(JSON.stringify({ reviewRounds: 1 })).settings).toEqual({ customEndpoints: [] });
   });
 
+  it("reads containerRuntime additively: auto by default, invalid stored values warned off, updates validated", async () => {
+    const svc = service();
+    expect(svc.isolation().containerRuntime).toBe("auto");
+    await svc.update({ containerRuntime: "docker" });
+    expect(svc.isolation().containerRuntime).toBe("docker");
+    expect(JSON.parse(readFileSync(svc.path, "utf8")).containerRuntime).toBe("docker");
+    writeFileSync(join(configDir, "settings.json"), JSON.stringify({ containerRuntime: "bogus" }));
+    expect(service().isolation().containerRuntime).toBe("auto");
+    await expect(svc.update({ containerRuntime: "nope" as never })).rejects.toThrow(/containerRuntime/);
+  });
+
   it("refuses a bad patch without changing anything", async () => {
     const svc = service();
     await expect(svc.update({ run: { maxAttempts: 0 } })).rejects.toThrow(/maxAttempts/);

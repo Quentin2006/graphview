@@ -5,13 +5,13 @@ import { InMemoryModelsStore, type AuthEvent, type AuthPrompt, type CredentialSt
 import type { MutableModels, Provider } from "@earendil-works/pi-ai/models";
 import {
   BUILTIN_PROVIDER_IDS, ENDPOINT_APIS, MODEL_ROLES,
-  type CustomEndpoint, type EndpointApi, type LoginEvent, type LoginPrompt, type LoginState, type LoginType, type ModelOption,
-  type ProviderStatus, type SettingsView, type TestResult,
+  type ContainerRuntimeSetting, type ContainerRuntimeStatus, type CustomEndpoint, type EndpointApi, type LoginEvent, type LoginPrompt,
+  type LoginState, type LoginType, type ModelOption, type ProviderStatus, type RuntimeStatus, type SettingsView, type TestResult,
 } from "../shared/settings.ts";
-import { HOST_REVIEWS, PR_BACKENDS, checkRunPatch, checkWorkers, WORKER_DEST_RE } from "../shared/settings.ts";
+import { CONTAINER_RUNTIMES, HOST_REVIEWS, PR_BACKENDS, checkRunPatch, checkWorkers, WORKER_DEST_RE } from "../shared/settings.ts";
 import type { WorkerProbeResult } from "../shared/worker-protocol.ts";
 import { endpointListHeaders, parseEndpointModelList } from "./engine/live-models-others.ts";
-import { detectPodman } from "./engine/podman.ts";
+import { DOCKER_SETUP, PODMAN_SETUP, detectRuntime, dockerUnavailableReason, type RuntimeDetection } from "./engine/podman.ts";
 import { probeWorker as probeWorkerOverSsh } from "./engine/worker.ts";
 import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
@@ -93,6 +93,38 @@ export interface SettingsApiDeps {
 }
 
 export type SettingsApi = Hono & { dispose(): void };
+
+/** One runtime's status slice: setup hints only when it is unavailable. */
+const runtimeStatus = (d: RuntimeDetection): RuntimeStatus => ({
+  available: d.available,
+  ...(d.version ? { version: d.version } : {}),
+  ...(d.rootless !== undefined ? { rootless: d.rootless } : {}),
+  ...(d.available ? {} : d.runtime === "podman"
+    ? { commands: PODMAN_SETUP.commands, rootlessHint: PODMAN_SETUP.rootlessHint, ...(d.error ? { error: d.error } : {}) }
+    : { commands: DOCKER_SETUP.commands, daemonHint: DOCKER_SETUP.daemonHint, ...(d.error ? { error: d.error } : {}) }),
+});
+
+/** Both runtimes' availability plus what the selected setting resolves to ("auto" prefers Podman). */
+export async function containerRuntimeStatus(selected: ContainerRuntimeSetting, refresh = false): Promise<ContainerRuntimeStatus> {
+  const dockerReason = dockerUnavailableReason();
+  const [podmanDetection, dockerDetection] = await Promise.all([
+    detectRuntime("podman", undefined, refresh),
+    dockerReason
+      ? Promise.resolve({ runtime: "docker" as const, available: false, error: dockerReason })
+      : detectRuntime("docker", undefined, refresh),
+  ]);
+  const podman = runtimeStatus(podmanDetection);
+  const docker = runtimeStatus(dockerDetection);
+  const resolved = selected === "podman" ? (podman.available ? "podman" : null)
+    : selected === "docker" ? (docker.available ? "docker" : null)
+      : podman.available ? "podman" : docker.available ? "docker" : null;
+  return { selected, resolved, podman, docker };
+}
+
+/** Deprecated /api/podman/status alias: probe only Podman, so its latency never depends on Docker. */
+export async function podmanRuntimeStatus(refresh = false): Promise<RuntimeStatus> {
+  return runtimeStatus(await detectRuntime("podman", undefined, refresh));
+}
 
 const PROBE_MAX_BYTES = 5_000_000;
 const MAX_EVENTS = 200;
@@ -227,6 +259,8 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const s = settings.get();
     const customEndpoints: CustomEndpoint[] = [];
     for (const e of s.customEndpoints) customEndpoints.push({ ...e, hasKey: await settings.hasKey(e.id) });
+    const isolation = settings.isolation();
+    const runtimes = await containerRuntimeStatus(isolation.containerRuntime);
     return {
       modelsRefreshedAt: lastRefreshedAt(),
       architectModel: s.architectModel ?? null,
@@ -234,10 +268,11 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       titleModel: s.titleModel ?? null,
       subagentModel: s.subagentModel ?? null,
       verifyModel: s.verifyModel ?? null,
-      ...settings.isolation(),
+      ...isolation,
       run: settings.run(),
       workers: settings.workers(),
-      podmanAvailable: (await detectPodman()).available,
+      podmanAvailable: runtimes.resolved !== null,
+      runtimes,
       effective: await settings.effective(),
       ready: (await models.getAvailable().catch(() => [])).length > 0,
       customEndpoints,
@@ -258,7 +293,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object");
     const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> & {
-      prBackend?: string; hostReview?: string; workers?: unknown; run?: Record<string, unknown>;
+      prBackend?: string; hostReview?: string; containerRuntime?: string; workers?: unknown; run?: Record<string, unknown>;
     } = {};
     const errors: string[] = [];
     for (const role of MODEL_ROLES) {
@@ -276,6 +311,11 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       if (typeof b.hostReview !== "string" || !(HOST_REVIEWS as readonly string[]).includes(b.hostReview))
         errors.push("hostReview must be ask or auto");
       else patch.hostReview = b.hostReview as import("../shared/settings.ts").HostReview;
+    }
+    if (b.containerRuntime !== undefined) {
+      if (typeof b.containerRuntime !== "string" || !(CONTAINER_RUNTIMES as readonly string[]).includes(b.containerRuntime))
+        errors.push("containerRuntime must be auto, podman or docker");
+      else patch.containerRuntime = b.containerRuntime as ContainerRuntimeSetting;
     }
     if (b.run !== undefined) {
       const checked = checkRunPatch(b.run);

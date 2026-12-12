@@ -13,9 +13,9 @@ import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { setRunSettings } from "./settings.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
-import { resetTestFakePodman, RunDoc, testFakePodman } from "./run.ts";
+import { resetTestFakePodman, RunDoc, setIsolationSettingsProvider, testFakePodman } from "./run.ts";
 import * as gitflow from "./gitflow.ts";
-import { dockerfileHash, resetPodmanCache } from "./podman.ts";
+import { dockerfileHash, resetPodmanCache, type CliRunner } from "./podman.ts";
 import { projectDataDir } from "./paths.ts";
 import { getNodeFileRoots, setNodeFileRoots, ConfineError, resolveInRoots } from "./confined.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
@@ -684,6 +684,33 @@ describe("lane engine", () => {
     expect((await post("/api/graphs/h/run")).status).toBe(200);
     const done = await waitDone("h");
     expect(done.nodes.a.status).toBe("done");
+  }, 90_000);
+
+  it("the run gate honours an explicit containerRuntime instead of always resolving auto", async () => {
+    process.env.GV_TEST_HOST_ISOLATION = "0";
+    resetTestFakePodman();
+    resetPodmanCache();
+    initRepo({ name: "g", goal: "explicit docker", version: 1, defaultModel: "faux/faux-1", edges: [],
+      nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
+    dataDir = mkdtempSync(join(tmpdir(), "gv-lanes-data-"));
+    process.env.GRAPHVIEW_DATA_DIR = dataDir;
+    const fake = testFakePodman();
+    // Podman answers, Docker does not: auto would run, an explicit docker must not.
+    const runner: CliRunner = async (args, opts) => args.includes("{{.Server.Version}}")
+      ? { ok: false, code: 125, stdout: "", stderr: "Cannot connect to the Docker daemon" }
+      : fake.runner(args, opts);
+    setIsolationSettingsProvider(() => ({ prBackend: "auto", hostReview: "ask", containerRuntime: "docker" }));
+    try {
+      const { models } = nodeModels();
+      engine = await createEngine({ projectDir: dir, models, podmanRunner: runner, onPropose: async () => ({ ok: true, text: "stub" }) });
+      app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+      const blocked = await post("/api/graphs/g/run");
+      expect(blocked.status).toBe(409);
+      expect(blocked.body.errors[0]).toMatch(/Docker is not available/);
+      expect(blocked.body.errors[0]).not.toMatch(/Podman is not installed/);
+    } finally {
+      setIsolationSettingsProvider(() => ({ prBackend: "auto", hostReview: "ask", containerRuntime: "auto" }));
+    }
   }, 90_000);
 
   it("reattaching a lane container that hits port-in-use recreates it and records a note", async () => {

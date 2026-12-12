@@ -3,8 +3,8 @@ import { dirname } from "node:path";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import {
-  HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_SETTINGS_KEYS, checkRunPatch, checkWorkers, defaultRunSettings, runSettingProblem, slugify,
-  type EndpointConfig, type EndpointInput, type EndpointPatch, type HostReview, type ModelRole, type ModelSettings, type PrBackend, type ProviderAccountMeta,
+  CONTAINER_RUNTIMES, HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_SETTINGS_KEYS, checkRunPatch, checkWorkers, defaultRunSettings, runSettingProblem, slugify,
+  type ContainerRuntimeSetting, type EndpointConfig, type EndpointInput, type EndpointPatch, type HostReview, type ModelRole, type ModelSettings, type PrBackend, type ProviderAccountMeta,
   type RunSettings, type WorkerConfig,
 } from "../../shared/settings.ts";
 import { checkEndpointConfig, checkEndpointId, registerEndpoint, unregisterEndpoint, isBuiltinProvider } from "./providers.ts";
@@ -82,6 +82,8 @@ export interface Settings {
   prBackend?: PrBackend;
   /** Host-gate review mode; old settings.json files default to "ask". */
   hostReview?: HostReview;
+  /** Container runtime for lanes; old settings.json files default to "auto" (Podman, else Docker). */
+  containerRuntime?: ContainerRuntimeSetting;
   /** Remote worker machines; absent/empty = local only (today's behaviour). */
   workers?: WorkerConfig[];
   /** Overrides of the global run settings; a missing key means the default. */
@@ -94,6 +96,7 @@ export interface Settings {
 export const ISOLATION_DEFAULTS = {
   prBackend: "auto" as PrBackend,
   hostReview: "ask" as HostReview,
+  containerRuntime: "auto" as ContainerRuntimeSetting,
 };
 
 // ---- run settings: one global, live copy ---------------------------------------------------------------------
@@ -222,6 +225,9 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
   if (typeof raw.hostReview === "string" && (HOST_REVIEWS as readonly string[]).includes(raw.hostReview))
     settings.hostReview = raw.hostReview as HostReview;
   else if (raw.hostReview !== undefined) console.warn(`[graphview] ignoring invalid hostReview in settings.json: ${String(raw.hostReview)}`);
+  if (typeof raw.containerRuntime === "string" && (CONTAINER_RUNTIMES as readonly string[]).includes(raw.containerRuntime))
+    settings.containerRuntime = raw.containerRuntime as ContainerRuntimeSetting;
+  else if (raw.containerRuntime !== undefined) console.warn(`[graphview] ignoring invalid containerRuntime in settings.json: ${String(raw.containerRuntime)}`);
   // Workers are additive: a bad entry is dropped with a warning, never blocks startup.
   if (raw.workers !== undefined) {
     const checked = checkWorkers(raw.workers);
@@ -374,7 +380,8 @@ export class SettingsService {
    * undefined leaves a field untouched.
    */
   update(patch: Partial<Record<ModelRole, string | null>> & Partial<{
-    prBackend: PrBackend; hostReview: HostReview; workers: WorkerConfig[]; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
+    prBackend: PrBackend; hostReview: HostReview; containerRuntime: ContainerRuntimeSetting; workers: WorkerConfig[];
+    run: { [K in keyof RunSettings]?: RunSettings[K] | null };
   }>): Promise<Settings> {
     return this.#serial(async () => {
       const next: Settings = { ...this.#data };
@@ -392,6 +399,10 @@ export class SettingsService {
       if (patch.hostReview !== undefined) {
         if ((HOST_REVIEWS as readonly string[]).includes(patch.hostReview)) next.hostReview = patch.hostReview;
         else errors.push("hostReview must be ask or auto");
+      }
+      if (patch.containerRuntime !== undefined) {
+        if ((CONTAINER_RUNTIMES as readonly string[]).includes(patch.containerRuntime)) next.containerRuntime = patch.containerRuntime;
+        else errors.push("containerRuntime must be auto, podman or docker");
       }
       if (patch.workers !== undefined) {
         const checked = checkWorkers(patch.workers);
@@ -424,10 +435,11 @@ export class SettingsService {
   }
 
   /** Isolation settings with defaults filled in, for GET /settings. */
-  isolation(): { prBackend: PrBackend; hostReview: HostReview } {
+  isolation(): { prBackend: PrBackend; hostReview: HostReview; containerRuntime: ContainerRuntimeSetting } {
     return {
       prBackend: this.#data.prBackend ?? ISOLATION_DEFAULTS.prBackend,
       hostReview: this.#data.hostReview ?? ISOLATION_DEFAULTS.hostReview,
+      containerRuntime: this.#data.containerRuntime ?? ISOLATION_DEFAULTS.containerRuntime,
     };
   }
 

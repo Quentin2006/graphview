@@ -1,17 +1,22 @@
 // Read-only project access for the Architect, confined to the project directory.
-// The node-file helpers below apply the same realpath approach to container nodes' clones
+// The node-file helpers below apply the same confinement to container nodes' clones
 // and mounts; the Architect's tools above are deliberately untouched.
+// Opens never follow a checked path string: every read/write goes through openConfinedFile,
+// which pins each directory by fd (see confined-open.ts). resolveInside/resolveInRoots remain
+// string-only helpers for callers/tests that need a path; their result must not be opened.
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Worker } from "node:worker_threads";
 import picomatch from "picomatch";
 import { runSettings } from "./settings.ts";
 import { RUN_NUMBER_SPECS } from "../../shared/settings.ts";
 import { sniffImage, type ImageMime } from "../uploads.ts";
+import { ConfineError, ConfineNotFoundError, openConfinedFile } from "./confined-open.ts";
 
-export class ConfineError extends Error {}
+export { ConfineError };
 
 // File-tool limits come from the global run settings, read when a tool runs.
 function limits() {
@@ -62,12 +67,14 @@ async function suggestNearestScored(root: string, wanted: string): Promise<{ c: 
   try { for (const f of (await listProjectFiles(rootReal)).files) cands.add(f.split(sep).join("/")); } catch { /* fall through to parent listing */ }
   const parent = dirname(want);
   try {
-    // Same confinement rule as resolveInside: a symlinked parent escaping the root is never listed.
-    const realParent = await realpath(parent === "." ? rootReal : join(rootReal, parent));
-    if (inside(rootReal, realParent)) {
-      for (const e of await readdir(realParent, { withFileTypes: true }))
+    // Pinned open of the parent: a symlinked parent escaping the root is never listed, and a
+    // directory swapped after the check cannot redirect the listing outside.
+    const segs = parent === "." ? [] : parent.split("/").filter((s) => s !== "" && s !== ".");
+    const { fh } = await openConfinedFile([rootReal], segs);
+    try {
+      for (const e of await readdir(fdDir(fh, join(rootReal, ...segs)), { withFileTypes: true }))
         cands.add(parent === "." ? e.name : `${parent}/${e.name}`);
-    }
+    } finally { await fh.close().catch(() => {}); }
   } catch { /* parent itself may be missing; project files above still cover it */ }
   const scored = [...cands]
     .map((c) => ({ c, s: pathScore(want, c) }))
@@ -97,17 +104,22 @@ function fmtSize(n: number): string {
   return n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / 1024 / 1024).toFixed(1)} MiB`;
 }
 
+/** Directory to pass to readdir/lstat for an already-open handle: on Linux the pinned fd itself, else the path. */
+const fdDir = (fh: FileHandle, fallback: string): string =>
+  process.platform === "linux" ? `/proc/self/fd/${fh.fd}` : fallback;
+
 /** Directory listing returned instead of an error when `read` is pointed at a directory. Names only from lstat (no symlink following). */
-async function dirListing(abs: string, rel: string): Promise<string> {
+async function dirListing(fh: FileHandle, abs: string, rel: string): Promise<string> {
   let entries;
-  try { entries = await readdir(abs, { withFileTypes: true }); } catch { return `"${rel}" is a directory (listing unavailable)`; }
+  const dir = fdDir(fh, abs);
+  try { entries = await readdir(dir, { withFileTypes: true }); } catch { return `"${rel}" is a directory (listing unavailable)`; }
   entries.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
   const MAX = 100;
   const rows: string[] = [];
   for (const e of entries.slice(0, MAX)) {
     let kind = "file";
     try {
-      const st = await lstat(join(abs, e.name));
+      const st = await lstat(join(dir, e.name));
       kind = st.isDirectory() ? "directory" : st.isSymbolicLink() ? "symlink" : st.isFile() ? fmtSize(st.size) : "special file";
     } catch { kind = "broken symlink"; }
     rows.push(`- ${e.name}${kind === "directory" ? "/" : ""} (${kind})`);
@@ -189,26 +201,57 @@ export async function resolveInside(projectDir: string, p: string): Promise<{ ab
   return { abs: real, rel: relative(root, real) || "." };
 }
 
-async function looksBinary(path: string): Promise<boolean> {
-  const fh = await open(path, "r");
+async function looksBinary(fh: FileHandle): Promise<boolean> {
+  const buf = Buffer.alloc(4096);
+  const { bytesRead } = await fh.read(buf, 0, 4096, 0);
+  return buf.subarray(0, bytesRead).includes(0);
+}
+
+/** Lexical validation + segments for an Architect (project-relative) path; same refusals as resolveInside. */
+function architectSegments(p: string): string[] {
+  if (typeof p !== "string" || p === "" || p.includes("\0")) throw new ConfineError("path must be a non-empty string");
+  if (isAbsolute(p) || p.startsWith("~") || /^[A-Za-z]:/.test(p) || p.startsWith("\\")) throw new ConfineError(`"${p}" is an absolute path; use a path relative to the project`);
+  if (p.split(/[\\/]/).includes("..")) throw new ConfineError(`"${p}" contains ".."; paths must stay inside the project`);
+  return p.split(/[\\/]+/).filter((s) => s !== "" && s !== ".");
+}
+
+const architectOpts = (p: string) => ({
+  escapeMessage: `"${p}" resolves outside the project (symlink); refused`,
+  missingMessage: `"${p}" does not exist`,
+});
+
+/** Open an Architect path; a missing path keeps main's nearest-match suggestion in the message. */
+async function openArchitect(projectDir: string, p: string) {
   try {
-    const buf = Buffer.alloc(4096);
-    const { bytesRead } = await fh.read(buf, 0, 4096, 0);
-    return buf.subarray(0, bytesRead).includes(0);
-  } finally {
-    await fh.close();
+    return await openConfinedFile([projectDir], architectSegments(p), architectOpts(p));
+  } catch (e) {
+    if (e instanceof ConfineNotFoundError) throw new ConfineError(await notExistMessage(projectDir, p));
+    throw e;
   }
+}
+
+/** Read a whole already-open confined handle (up to `cap` bytes) from offset 0. */
+async function readHandle(fh: FileHandle, cap: number): Promise<Buffer> {
+  const st = await fh.stat();
+  const size = Math.min(st.size, cap);
+  const buf = Buffer.alloc(size);
+  let total = 0;
+  while (total < size) {
+    const { bytesRead } = await fh.read(buf, total, size - total, total);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+  }
+  return buf.subarray(0, total);
 }
 
 /** An image file read for the model: base64 data in the shape of pi-ai's ImageContent. */
 export interface ImageRead { rel: string; mimeType: ImageMime; data: string; size: number }
 
-/** The image an already-resolved path holds (png/jpeg/webp/gif by magic bytes, max 8 MB), or null when it is not one. */
-async function imageAt(abs: string, rel: string): Promise<ImageRead | null> {
-  const st = await stat(abs);
-  if (!st.isFile()) return null;
-  const fh = await open(abs, "r");
+/** The image an already-open confined handle holds (png/jpeg/webp/gif by magic bytes, max 8 MB), or null when it is not one. Takes ownership of the handle. */
+async function imageFromHandle(fh: FileHandle, rel: string): Promise<ImageRead | null> {
   try {
+    const st = await fh.stat();
+    if (!st.isFile()) return null;
     const head = Buffer.alloc(16);
     const { bytesRead } = await fh.read(head, 0, 16, 0);
     const MAX_UPLOAD_BYTES = runSettings().uploadMaxBytes;
@@ -217,9 +260,8 @@ async function imageAt(abs: string, rel: string): Promise<ImageRead | null> {
     if (st.size > MAX_UPLOAD_BYTES) {
       throw new ConfineError(`"${rel}" is an image of ${(st.size / 1024 / 1024).toFixed(1)} MB, larger than the ${MAX_UPLOAD_BYTES / 1024 / 1024} MB limit`);
     }
-    const buf = Buffer.alloc(st.size);
-    const { bytesRead: n } = await fh.read(buf, 0, st.size, 0);
-    return { rel, mimeType, data: buf.subarray(0, n).toString("base64"), size: n };
+    const buf = await readHandle(fh, st.size);
+    return { rel, mimeType, data: buf.toString("base64"), size: buf.length };
   } finally {
     await fh.close();
   }
@@ -227,8 +269,8 @@ async function imageAt(abs: string, rel: string): Promise<ImageRead | null> {
 
 /** The image a project path holds (png/jpeg/webp/gif by magic bytes, max 8 MB), or null when it is not one. Confined like every read. */
 export async function readImageTool(projectDir: string, p: string): Promise<ImageRead | null> {
-  const { abs, rel } = await resolveInside(projectDir, p);
-  return imageAt(abs, rel);
+  const { fh, rel } = await openArchitect(projectDir, p);
+  return imageFromHandle(fh, rel);
 }
 
 /**
@@ -311,21 +353,34 @@ export async function resolveInRoots(roots: readonly string[], p: string, forWri
     : `"${p}" is outside your workspace and declared mounts`);
 }
 
-/** One text read: at most the spec-max read window from the start of the file, then the configured output budget and line slice. */
-async function readTextWindow(abs: string, fileSize: number, offset?: number, limit?: number): Promise<string> {
+/**
+ * Which root holds a node path, as segments beneath it. resolveInRoots only picks the root and
+ * names; the actual open re-walks those names from the pinned root fd, so a swap after this
+ * check is caught by the walk, never followed.
+ */
+async function nodeSegments(roots: readonly string[], p: string, forWrite: boolean, cwd?: string): Promise<{ root: string; segments: string[] }> {
+  const real = await resolveInRoots(roots, p, forWrite, cwd);
+  for (const rootRaw of roots) {
+    const root = await realpath(rootRaw).catch(() => undefined);
+    if (root && inside(root, real)) return { root: rootRaw, segments: relative(root, real) ? relative(root, real).split(sep) : [] };
+  }
+  throw new ConfineError(forWrite ? `"${p}" is outside your workspace and writable mounts` : `"${p}" is outside your workspace and declared mounts`);
+}
+
+const nodeOpts = (p: string, forWrite: boolean) => ({
+  escapeMessage: forWrite ? `"${p}" is outside your workspace and writable mounts` : `"${p}" is outside your workspace and declared mounts`,
+  missingMessage: `"${p}" does not exist`,
+});
+
+/** One text read from an already-open pinned handle: at most the spec-max read window from the start of the file, then the configured output budget and line slice. */
+async function readTextWindow(fh: FileHandle, fileSize: number, offset?: number, limit?: number): Promise<string> {
   const { MAX_READ_BYTES, MAX_READ_LINES } = limits();
   // The window must cover the whole configured output budget (a smaller hard cap makes any readMaxBytes
   // above it silently unreachable) yet stay at the spec max when readMaxBytes is small, so an offset slice
   // of a file larger than one call's output still lands in-window.
-  const size = Math.min(fileSize, RUN_NUMBER_SPECS.readMaxBytes.max);
-  const fh = await open(abs, "r");
-  let text: string;
-  let bytesRead = 0;
-  try {
-    const buf = Buffer.alloc(size);
-    ({ bytesRead } = await fh.read(buf, 0, size, 0));
-    text = buf.subarray(0, bytesRead).toString("utf8");
-  } finally { await fh.close(); }
+  const buf = await readHandle(fh, Math.min(fileSize, RUN_NUMBER_SPECS.readMaxBytes.max));
+  const bytesRead = buf.length;
+  const text = buf.toString("utf8");
   const lines = text.split("\n");
   const start = Math.max(1, Math.floor(offset ?? 1));
   const max = Math.min(MAX_READ_LINES, Math.max(1, Math.floor(limit ?? MAX_READ_LINES)));
@@ -348,12 +403,15 @@ async function readTextWindow(abs: string, fileSize: number, offset?: number, li
 export async function nodeReadFile(conversationId: number, p: string, offset?: number, limit?: number, cwd?: string): Promise<string> {
   const roots = nodeRoots.get(conversationId);
   if (!roots) throw new ConfineError("this node has no confined file roots");
-  const abs = await resolveInRoots(roots.readRoots, p, false, cwd);
-  const st = await stat(abs);
-  if (st.isDirectory()) return dirListing(abs, p);
-  if (!st.isFile()) throw new ConfineError(`"${p}" is not a regular file`);
-  if (await looksBinary(abs)) throw new ConfineError(`"${p}" looks like a binary file`);
-  return readTextWindow(abs, st.size, offset, limit);
+  const { root, segments } = await nodeSegments(roots.readRoots, p, false, cwd);
+  const { fh } = await openConfinedFile([root], segments, nodeOpts(p, false));
+  try {
+    const st = await fh.stat();
+    if (st.isDirectory()) return await dirListing(fh, join(root, ...segments), p);
+    if (!st.isFile()) throw new ConfineError(`"${p}" is not a regular file`);
+    if (await looksBinary(fh)) throw new ConfineError(`"${p}" looks like a binary file`);
+    return await readTextWindow(fh, st.size, offset, limit);
+  } finally { await fh.close(); }
 }
 
 // Write through an O_NOFOLLOW fd: that makes the final-component check atomic with open.
@@ -374,30 +432,32 @@ export async function writeNoFollow(abs: string, content: string, p: string): Pr
 export async function nodeWriteFile(conversationId: number, p: string, content: string, cwd?: string): Promise<string> {
   const roots = nodeRoots.get(conversationId);
   if (!roots) throw new ConfineError("this node has no confined file roots");
-  const abs = await resolveInRoots(roots.writeRoots, p, true, cwd);
-  await mkdir(dirname(abs), { recursive: true });
-  // Re-resolve after mkdir: parents now exist, so realpath catches an intermediate dir swapped
-  // for a symlink between the first resolve and mkdir.
-  const abs2 = await resolveInRoots(roots.writeRoots, p, true, cwd);
-  await writeNoFollow(abs2, content, p);
+  const { root, segments } = await nodeSegments(roots.writeRoots, p, true, cwd);
+  if (!segments.length) throw new ConfineError(`"${p}" is outside your workspace and writable mounts`);
+  const { fh } = await openConfinedFile([root], segments, { ...nodeOpts(p, true), mode: "write", createDirs: true });
+  try { await fh.writeFile(content, "utf8"); } finally { await fh.close(); }
   return `Wrote ${p}`;
 }
 
 export async function nodeEditFile(conversationId: number, p: string, oldText: string, newText: string, cwd?: string): Promise<string> {
   const roots = nodeRoots.get(conversationId);
   if (!roots) throw new ConfineError("this node has no confined file roots");
-  const abs = await resolveInRoots(roots.writeRoots, p, true, cwd);
+  const { root, segments } = await nodeSegments(roots.writeRoots, p, true, cwd);
   if (!oldText) throw new ConfineError("oldText must not be empty");
-  const text = await readFile(abs, "utf8");
-  const at = text.indexOf(oldText);
-  if (at < 0) throw new ConfineError(`oldText was not found in "${p}". Hint: ${editAnchorHint(text, oldText)}`);
-  const second = text.indexOf(oldText, at + oldText.length);
-  if (second !== -1) {
-    const lineOf = (idx: number) => text.slice(0, idx).split("\n").length;
-    throw new ConfineError(`oldText is not unique in "${p}"; it occurs at lines ${lineOf(at)} and ${lineOf(second)} (add surrounding context to disambiguate)`);
-  }
-  const abs2 = await resolveInRoots(roots.writeRoots, p, true, cwd);
-  await writeNoFollow(abs2, text.slice(0, at) + newText + text.slice(at + oldText.length), p);
+  // Read-modify-write through one pinned handle: the file checked is the file rewritten.
+  const { fh } = await openConfinedFile([root], segments, { ...nodeOpts(p, true), mode: "modify" });
+  try {
+    const text = (await readHandle(fh, Number.MAX_SAFE_INTEGER)).toString("utf8");
+    const at = text.indexOf(oldText);
+    if (at < 0) throw new ConfineError(`oldText was not found in "${p}". Hint: ${editAnchorHint(text, oldText)}`);
+    const second = text.indexOf(oldText, at + oldText.length);
+    if (second !== -1) {
+      const lineOf = (idx: number) => text.slice(0, idx).split("\n").length;
+      throw new ConfineError(`oldText is not unique in "${p}"; it occurs at lines ${lineOf(at)} and ${lineOf(second)} (add surrounding context to disambiguate)`);
+    }
+    await fh.truncate(0);
+    await fh.writeFile(text.slice(0, at) + newText + text.slice(at + oldText.length), "utf8");
+  } finally { await fh.close(); }
   return `Edited ${p}`;
 }
 
@@ -413,8 +473,10 @@ export async function nodeReadFileOrImage(
 ): Promise<FileOrImage> {
   const roots = nodeRoots.get(conversationId);
   if (!roots) throw new ConfineError("this node has no confined file roots");
-  const abs = await resolveInRoots(roots.readRoots, p, false, cwd);
-  const image = await imageAt(abs, relative(cwd ?? roots.readRoots[0] ?? ".", abs) || p);
+  const { root, segments } = await nodeSegments(roots.readRoots, p, false, cwd);
+  const abs = join(root, ...segments);
+  const { fh } = await openConfinedFile([root], segments, nodeOpts(p, false));
+  const image = await imageFromHandle(fh, relative(cwd ?? roots.readRoots[0] ?? ".", abs) || p);
   if (image) {
     if (!vision.canSee) return { type: "text", text: `${image.rel} is an image but the model ${vision.model} cannot read images` };
     return { type: "image", image };
@@ -438,12 +500,16 @@ export async function readFileOrImage(
 }
 
 export async function readFileTool(projectDir: string, p: string, offset?: number, limit?: number): Promise<string> {
-  const { abs, rel } = await resolveInside(projectDir, p);
-  const st = await stat(abs);
-  if (st.isDirectory()) return dirListing(abs, rel);
-  if (!st.isFile()) throw new ConfineError(`"${rel}" is not a regular file`);
-  if (await looksBinary(abs)) throw new ConfineError(`"${rel}" looks like a binary file`);
-  return readTextWindow(abs, st.size, offset, limit);
+  const { fh, rel } = await openArchitect(projectDir, p);
+  try {
+    const st = await fh.stat();
+    if (st.isDirectory()) return await dirListing(fh, join(projectDir, rel), rel);
+    if (!st.isFile()) throw new ConfineError(`"${rel}" is not a regular file`);
+    if (await looksBinary(fh)) throw new ConfineError(`"${rel}" looks like a binary file`);
+    return await readTextWindow(fh, st.size, offset, limit);
+  } finally {
+    await fh.close();
+  }
 }
 
 function git(cwd: string, args: string[]): Promise<string | null> {
@@ -466,8 +532,13 @@ export async function listProjectFiles(projectDir: string, walkMax: number = run
     files = [];
     const walk = async (dir: string): Promise<void> => {
       if (files.length >= MAX_WALK) { truncated = true; return; }
+      // Pinned open per directory: a subdir swapped for an outside symlink is never walked into.
+      let fh;
+      try { ({ fh } = await openConfinedFile([root], dir ? dir.split("/") : [])); } catch { return; }
       let entries;
-      try { entries = await readdir(join(root, dir), { withFileTypes: true }); } catch { return; }
+      try { entries = await readdir(fdDir(fh, join(root, dir)), { withFileTypes: true }); }
+      catch { return; }
+      finally { await fh.close().catch(() => {}); }
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const e of entries) {
         const rel = dir ? `${dir}/${e.name}` : e.name;
@@ -557,16 +628,17 @@ export async function searchFiles(projectDir: string, pattern: string, opts: { r
   for (const f of files) {
     if (!match(f)) continue;
     if (++scanned > MAX_SEARCH_FILES) { matches.push(`… stopped after ${MAX_SEARCH_FILES} files; narrow with glob`); break; }
-    let real: string;
-    try { real = await realpath(join(root, f)); } catch { continue; }
-    if (!inside(root, real)) continue;
-    let st;
-    try { st = await stat(real); } catch { continue; }
-    if (!st.isFile() || st.size > MAX_FILE_BYTES) continue;
-    if (await looksBinary(real).catch(() => true)) continue;
-    const fh = await open(real, "r");
+    let fh: FileHandle;
+    try {
+      ({ fh } = await openConfinedFile([root], f.split(/[\\/]+/).filter((s) => s !== "" && s !== ".")));
+    } catch { continue; }
     let text: string;
-    try { text = (await fh.readFile("utf8")); } finally { await fh.close(); }
+    try {
+      const st = await fh.stat();
+      if (!st.isFile() || st.size > MAX_FILE_BYTES) continue;
+      if (await looksBinary(fh).catch(() => true)) continue;
+      text = (await readHandle(fh, MAX_FILE_BYTES)).toString("utf8");
+    } finally { await fh.close(); }
     const lines = text.split("\n");
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;

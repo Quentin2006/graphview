@@ -6,7 +6,7 @@ import type { LibrarySummary } from "../shared/library.ts";
 import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
 import { graphAccessFlags, type AccessFlag } from "./proposalDiff.ts";
 import { PlanDiagram } from "./PlanDiagram.tsx";
-import type { ArchitectAction, GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
+import type { ArchitectAction, GraphPrInfo, LiveInboxItem, LiveNode, NodeEvidence } from "../shared/runstate.ts";
 import { nodeKind, validateGraph } from "../shared/validate.ts";
 import { duplicateNode as duplicateNodeOp, removeNodes } from "../shared/graphEdit.ts";
 import { attemptLabel, conditionChoice, conditionRoutesLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, pickByLabel, pickQuestionOptions, usageLabel, usageTitle, type LiveConditionFields } from "./kinds.ts";
@@ -1559,6 +1559,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           {isCondition && <ConditionResult node={node} live={live} />}
           {nodeKind(node) === "join" && <JoinResult node={node} live={live} />}
           {nodeKind(node) === "milestone" && <MilestoneResult live={live} />}
+          {status === "done" && <EvidenceBundle node={node} live={live} />}
           {legacyCommand && <LegacyTaskDetails node={node} live={live} />}
           {status === "skipped" && <SkippedNote />}
           {hasSession ? <>
@@ -1601,4 +1602,32 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
       </div></div>}
     </aside>
   );
+}
+
+function EvidenceBundle({ node, live }: { node: GraphNode; live?: LiveNode | null }) {
+  const evidence = live?.evidence;
+  const expected = live?.outputFiles ?? node.output.files;
+  const outputByPath = new Map<string, NodeEvidence["outputs"][number]>();
+  const outputCount = new Map<string, number>();
+  for (const output of evidence?.outputs ?? []) {
+    outputByPath.set(output.path, output);
+    outputCount.set(output.path, (outputCount.get(output.path) ?? 0) + 1);
+  }
+  const verified = evidence?.verified === true && evidence.outputs.length === expected.length
+    && expected.every((path) => outputCount.get(path) === 1)
+    && evidence.outputs.every((o) => /^[a-f0-9]{64}$/.test(o.sha256))
+    && evidence.reports.every((r) => r.failed === 0 && r.passed === r.tests)
+    && (!node.output.check || evidence.checks.some((c) => c.command === node.output.check && c.exitCode === 0));
+  return <section className="card evidence-bundle" aria-label="Evidence bundle">
+    <div className="chead"><I.Shield /><h4>Evidence bundle</h4><span className="cmeta">{verified ? "verified" : "unverified"}</span></div>
+    <div className="cbody">
+      {evidence?.checks.map((check, i) => <div key={`${i}-${check.command}`}><code>{check.command}</code> · exit {check.exitCode} · {check.durationMs} ms<pre>{check.outputTail}</pre></div>)}
+      {expected.map((path) => {
+        const output = outputByPath.get(path);
+        return <div key={path}>{path}: {output?.sha256 ?? "unverified"}</div>;
+      })}
+      {evidence?.reports.map((report) => <div key={report.path}>{report.path}: {report.passed}/{report.tests} passed, {report.failed} failed{report.failed > 0 ? " · failed" : ""}</div>)}
+      {!evidence && <div>Evidence is missing.</div>}
+    </div>
+  </section>;
 }

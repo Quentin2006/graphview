@@ -7,8 +7,10 @@
 ### Graph root
 
 ```jsonc
-{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "services": Service[]?, "nodes": Node[], "edges": Edge[] }
+{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "repoMap": boolean?, "services": Service[]?, "nodes": Node[], "edges": Edge[] }
 ```
+
+`repoMap` (optional, default `false`) adds a compact, token-budgeted repo map (file paths with top-level symbols, ranked by references and recency) to every agent and condition node prompt in this graph. The Architect always gets the map in its own prompt; the map is built from git's file list (so `.gitignore` is honored), skips `.git`, `.graph`, `node_modules` and build output, never follows a symlink out of the project, and is cached by HEAD sha (`app/src/server/engine/repomap.ts`).
 
 `services` declares seeded sidecars (`{ "kind": "postgres" | "redis", "seed"?: string }`, at most one per kind and 2 total). A `seed` is a repo-relative literal file path (no glob or directory; `.sql` for postgres). Services need at least one container agent or join and are rejected on host nodes.
 

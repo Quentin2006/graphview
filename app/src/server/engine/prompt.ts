@@ -1,6 +1,7 @@
 import type { Models } from "@earendil-works/pi-ai";
 import type { LibrarySummary } from "../../shared/library.ts";
 import type { SkillSummary } from "../../shared/skills.ts";
+import { repoMapSection } from "./repomap.ts";
 
 /** A skill included in full in the Architect's system prompt (Architect-only skills). */
 export interface ArchitectSkillBody {
@@ -57,7 +58,7 @@ ${lines.join("\n")}${available.length > shown.length ? `\n(${available.length - 
 
 /** The Architect's system prompt. `graphName` is the graph this conversation designs; `availableModels` the models nodes may use.
  * `architectSkills` are Architect-only skills, included IN FULL (they are never applied to nodes). */
-export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkillBody[] = [], library: readonly LibrarySummary[] = [], subgraph?: { node: string; goal: string }): string {
+export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkillBody[] = [], library: readonly LibrarySummary[] = [], subgraph?: { node: string; goal: string }, repoMap = ""): string {
   const MAX_LISTED_SKILLS = 60;
   const shownSkills = skills.slice(0, MAX_LISTED_SKILLS);
   const flags = (s: SkillSummary) => [s.default ? "default" : "", s.architect ? "Architect-only" : ""].filter(Boolean);
@@ -129,6 +130,9 @@ Pass the complete graph object, not a string, as \`graph\`: name (exactly "${gra
 - Omit \`kind\` for a normal agent. Only a condition sets \`condition: { routes: [{ name, description }, ...], default? }\`; the optional default names a declared route. Give each route a destination.
 - Only a join sets \`join: { mode: "merge-all" }\` or \`join: { mode: "pick-one", pickBy, criteria? }\`. For pick-one, set pickBy to "user" or "agent"; include criteria only for (and always with) "agent".
 - Edges have \`from\`, \`to\`, and \`label\`; optionally \`fork: true\` to start a branch or \`route\` to name a condition's route.
+- Optionally set \`repoMap: true\` on the graph when its nodes would benefit from the repo map in their prompts (for example nodes that must find where code lives). Off by default: it costs prompt tokens.
+
+${repoMapSection(repoMap)}
 
 ${modelsSection(availableModels)}
 

@@ -158,6 +158,8 @@ export interface Graph {
   goal: string;
   version: number;
   defaultModel?: string;
+  /** Include the compact repo map in agent and condition node prompts. Off by default (it costs prompt tokens). */
+  repoMap?: boolean;
   nodes: GraphNode[];
   edges: GraphEdge[];
   /** At most one per kind, at most 2 total. Absent means no services (old graphs stay valid). */

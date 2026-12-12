@@ -57,6 +57,7 @@ import {
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
+import { buildRepoMap, nodeRepoMap, repoMapSection } from "./repomap.ts";
 import {
   createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
 } from "./github.ts";
@@ -4274,11 +4275,16 @@ export function createRunEngine(opts: RunEngineOptions): {
         return;
       }
       const workspaceDir = rec.workspaceDir && rec.workspaceDir !== projectDir ? rec.workspaceDir : undefined;
+      let instructions = await withSkills(node, opts.instructions ?? nodePrompt(node, workspaceDir, refsDir(name)));
+      // The repo map is opt-in per graph (graph.repoMap) and only for kinds that work on the code.
+      if (nodeRepoMap(graph, node)) {
+        instructions += `\n\n${repoMapSection(await buildRepoMap(projectDir))}`;
+      }
       const conv = await harness.createConversation({
         ownership: { kind: "ownerless" },
         agent: {
           model,
-          instructions: await withSkills(node, opts.instructions ?? nodePrompt(node, workspaceDir, refsDir(name))),
+          instructions,
           cwd: rec.workspaceDir ?? projectDir,
           extensions: [opts.extension ?? nodeExtension] as any,
           // spawn_subagent is agent-kind only: removed here for join (the default-toolset path);

@@ -1404,7 +1404,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     </div>;
   } else if (question) {
     const sendAnswer = (value: string) => {
-      if (value.trim()) void act(async () => { await client.answer(graph.name, node.id, question.taskId!, value.trim()); setAnswer(""); });
+      if (value.trim()) void act(async () => { await client.answer(graph.name, question.node, question.taskId!, value.trim()); setAnswer(""); });
     };
     composer = <>
       <div className="card attn">
@@ -1423,8 +1423,8 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
       <div className="chead"><I.Shield /><h4>{held.reason === "graph PR merge" ? "Wants to merge the graph PR" : "Wants to run a command"}</h4></div>
       <pre className="cmd"><code>{held.text}</code></pre>
       <div className="cactions">
-        <button className="primary sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, node.id, held.taskId!, true))}>Allow once</button>
-        <button className="danger sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, node.id, held.taskId!, false))}>Deny</button>
+        <button className="primary sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, held.node, held.taskId!, true))}>Allow once</button>
+        <button className="danger sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, held.node, held.taskId!, false))}>Deny</button>
       </div>
     </div>;
   } else if (raised?.to !== "architect" && (status === "failed" || (failed && status !== "running"))) {

@@ -143,6 +143,17 @@ const post = (path: string, body?: unknown) => json(path, {
   method: "POST", headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
 });
 const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.live as LiveRunState | null;
+/** Mutate a graph's stored run doc directly (the engine does not own it while the run is paused). */
+async function withRunDoc(name: string, edit: (doc: any) => void): Promise<void> {
+  const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models: flaky.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    await harness.commit(async (tx) => edit(await tx.doc(RunDoc, name, name)), BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => undefined);
+  }
+}
 /** The raw stored node record (submitted/seq are not part of the live view). */
 async function storedNode(name: string, node: string): Promise<any> {
   const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
@@ -549,6 +560,92 @@ describe("node conversation resume", () => {
     expect(done.nodes.a.conversationId).toBe(id);
     const items = (await engine!.items(id)).items as any[];
     expect(items.some((i) => i.kind === "user" && /run was paused and has resumed/i.test(i.text ?? ""))).toBe(true);
+  }, 60_000);
+
+  it("pause then Run keeps the spec fingerprint the conversation was started with", async () => {
+    await setup(graphOf([agent("a", "BASH sleep 3; WRITE result.txt|ok; SUBMIT", ["result.txt"])]));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const started = await until("node started with a spec fingerprint", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.specFp ? v : null;
+    });
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    expect((await view("g"))?.nodes.a?.specFp).toBe(started.nodes.a.specFp);
+    // The graph changes while paused, but the conversation (and its resolved instructions) does not.
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const graphJson = JSON.parse(readFileSync(graphPath, "utf8"));
+    graphJson.nodes[0].prompt = "DIRECTIVE: WRITE result.txt|changed; SUBMIT";
+    writeFileSync(graphPath, JSON.stringify(graphJson, null, 2));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.specFp).toBe(started.nodes.a.specFp);
+  }, 60_000);
+
+  it("an automatic retry that continues the conversation keeps its spec fingerprint", async () => {
+    // The node writes and then ends its turn without submitting: recordFailure retries it in the SAME conversation.
+    await setup(graphOf([agent("a", "BASH sleep 1; WRITE result.txt|ok", ["result.txt"])]));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const started = await until("node started with a spec fingerprint", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.specFp ? v : null;
+    });
+    const firstFp = started.nodes.a.specFp;
+    // Edit the graph while the first attempt still runs: the conversation keeps the prompt it was created with,
+    // so re-fingerprinting the retry would record a graph that conversation never saw.
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const graphJson = JSON.parse(readFileSync(graphPath, "utf8"));
+    graphJson.nodes[0].prompt = "DIRECTIVE: BASH sleep 1; WRITE result.txt|ok; ASK parked?; SUBMIT";
+    writeFileSync(graphPath, JSON.stringify(graphJson, null, 2));
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("needs-user");
+    expect(done.nodes.a.specFp).toBe(firstFp);
+  }, 60_000);
+
+  it("a start clears an invalidated node's stale reasons through clearProvenance", async () => {
+    await setup(graphOf([agent("a", "BASH sleep 2; WRITE result.txt|ok; SUBMIT", ["result.txt"])]));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("node started", async () => (await view("g"))?.nodes.a?.status === "running" ? true : null);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    // Seed while no engine owns the doc: an invalidated record from a downstream re-run.
+    await engine!.close();
+    await withRunDoc("g", (doc) => {
+      doc.nodes.a.invalidated = true;
+      doc.nodes.a.staleReasons = ["upstream"];
+      doc.nodes.a.materialization = { fpVersion: 1, specFp: "old", inputFp: "old", outputFp: "old", commit: "c", tree: "t", outputBlobs: [], attempt: 1, route: null, routeReason: null, containerFp: null, recordedAt: "now" };
+    });
+    engine = await createEngine({ projectDir: dir, dataDir, models: flaky.models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: flaky.model });
+    expect((await view("g"))?.nodes.a?.staleReasons).toEqual(["upstream"]);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // Starting clears the previous pass's invalidation asynchronously (after the running status commits),
+    // so wait for the cleared view instead of sampling it the instant the node is first seen running.
+    const started = await until("node started again with cleared invalidation", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.staleReasons === undefined ? v : null;
+    });
+    expect(started.nodes.a.staleReasons).toBeUndefined();
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.staleReasons).toBeUndefined();
+  }, 60_000);
+
+  it("Retry clears the previous attempt's fingerprints", async () => {
+    await setup(graphOf([agent("a", "BASH sleep 3; WRITE result.txt|ok; SUBMIT", ["result.txt"])]));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const started = await until("node started with a spec fingerprint", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.specFp ? v : null;
+    });
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    expect((await view("g"))?.nodes.a?.specFp).toBe(started.nodes.a.specFp);
+    // The graph stays paused, so the cleared record is observable before the next attempt starts.
+    expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    const retried = (await view("g"))!;
+    expect(retried.nodes.a.status).toBe("waiting");
+    expect(retried.nodes.a.specFp).toBeUndefined();
+    expect(retried.nodes.a.inputFp).toBeUndefined();
+    expect(retried.nodes.a.outputFp).toBeUndefined();
   }, 60_000);
 
   it("a resumed node whose model is unavailable fails instead of submitting into the abandoned conversation", async () => {

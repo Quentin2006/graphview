@@ -131,11 +131,21 @@ export interface LiveNode {
   usage?: NodeUsage;
   /** "warn" when this node's totalTokens passed the tokenWarnAt run setting. Stop is graph-level only. */
   budget?: "warn" | "stop";
+  /** View-only rollup for an inline child graph. */
+  subgraph?: { depth: number; counts: Record<string, number> };
   /** Lane checkpoint commit shas (start of current attempt / last boundary). Absent on old runs and host nodes. */
   checkpointStartSha?: string | null;
   checkpointLastSha?: string | null;
   /** True when the user stopped this single node; it stays waiting until Retry/Resume. */
   stopped?: boolean;
+  /** Incremental re-run provenance: fingerprints of the spec, the inputs and the output. Absent on old runs. */
+  specFp?: string;
+  inputFp?: string;
+  outputFp?: string;
+  /** True when this node's result was reused instead of executed. */
+  cached?: boolean;
+  /** Why this node can no longer be reused (reason codes only; cleared when it runs again). */
+  staleReasons?: string[];
   /** Set when this node's result was seeded from a continued run or a grafted donor. */
   origin?: NodeOrigin;
 }

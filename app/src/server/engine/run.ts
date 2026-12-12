@@ -25,7 +25,7 @@ import {
   type NodeToolContext, type NodeToolHost, type ToolResult,
 } from "./tools-core.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
-import { outputEvidence, outputTail } from "./evidence.ts";
+import { MAX_CHECKS, outputEvidence, outputTail } from "./evidence.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeEvidence, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
@@ -708,8 +708,9 @@ function normalizeEvidence(raw: unknown): NodeEvidence | null {
   const checks = e.checks.filter((c) => c && typeof c.command === "string" && Number.isInteger(c.exitCode) && Number.isFinite(c.durationMs) && typeof c.outputTail === "string");
   const outputs = e.outputs.filter((o) => o && typeof o.path === "string" && /^[a-f0-9]{64}$/.test(o.sha256));
   const reports = e.reports.filter((r) => r && typeof r.path === "string" && (r.kind === "junit" || r.kind === "vitest") && Number.isInteger(r.tests) && Number.isInteger(r.passed) && Number.isInteger(r.failed));
-  if (checks.length !== e.checks.length || outputs.length !== e.outputs.length || reports.length !== e.reports.length) return null;
-  return { checks, outputs, reports, verified: e.verified };
+  const notes = e.notes === undefined ? undefined : Array.isArray(e.notes) && e.notes.every((n) => typeof n === "string") ? e.notes : null;
+  if (notes === null || checks.length !== e.checks.length || outputs.length !== e.outputs.length || reports.length !== e.reports.length) return null;
+  return { checks, outputs, reports, verified: e.verified, ...(notes ? { notes } : {}) };
 }
 
 export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, nodeId = "", projectDir = ""): NodeRunRec {
@@ -4404,7 +4405,8 @@ export function createRunEngine(opts: RunEngineOptions): {
           const current = (await runDoc(tx, name)).nodes[node.id];
           if (!current || current.seq !== rec.seq) return;
           current.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
-          current.evidence.checks.push({ command: node.output.check!, exitCode: result.code, durationMs: Math.max(0, Date.now() - checkStarted), outputTail: outputTail(result.out) });
+          current.evidence.checks.push({ command: node.output.check!, exitCode: result.code, durationMs: Math.max(0, Date.now() - checkStarted), outputTail: outputTail(String(redactSecrets(result.out))) });
+          if (current.evidence.checks.length > MAX_CHECKS) current.evidence.checks.splice(0, current.evidence.checks.length - MAX_CHECKS);
         }, ctx);
         const failure = checkFailure(node.output.check, result);
         if (failure) {

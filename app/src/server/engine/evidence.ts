@@ -4,10 +4,11 @@ import { open, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { NodeEvidence } from "../../shared/runstate.ts";
 
+// A file is only a CANDIDATE report by name; its content decides whether it is one.
 const REPORT = /(?:junit|test-results?|test-|vitest).*\.(?:xml|json)$/i;
 // Caps keep a huge output, report or check list from exhausting memory or bloating the run doc.
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
-const MAX_REPORT_BYTES = 8 * 1024 * 1024;
+const MAX_REPORT_BYTES = 5 * 1024 * 1024;
 export const MAX_OUTPUTS = 100;
 export const MAX_CHECKS = 20;
 
@@ -32,6 +33,9 @@ const attr = (attrs: string, name: string): number => Number(attrs.match(new Reg
 
 /** JUnit suites nest, and a parent repeats its children's totals, so only leaf suites are counted. */
 function junitCounts(body: string): { tests: number; failed: number } {
+  // Standard JUnit repeats totals on the root element; prefer them over summing nested suites.
+  const root = body.match(/<\s*(?:[\w.-]+:)?(?:testsuite|testsuites)\b([^>]*)>/i);
+  if (root && /\btests="/.test(root[1])) return { tests: attr(root[1], "tests"), failed: attr(root[1], "failures") + attr(root[1], "errors") };
   const stack: Array<{ attrs: string; children: number }> = [];
   let tests = 0, failed = 0;
   const leaf = (suite: { attrs: string; children: number }) => {
@@ -54,30 +58,54 @@ function junitCounts(body: string): { tests: number; failed: number } {
   return { tests, failed };
 }
 
-export async function outputEvidence(dir: string, files: string[]): Promise<Pick<NodeEvidence, "outputs" | "reports" | "verified">> {
+type ReportSummary = NodeEvidence["reports"][number];
+
+/**
+ * Summarize a report only when its content declares one (a JUnit root element or Vitest fields).
+ * Returns null for ordinary outputs that merely matched the file name. Throws when the content
+ * clearly claims to be a report but is malformed, so a broken report stays fail-closed.
+ */
+function summarizeReport(path: string, body: string): ReportSummary | null {
+  if (/\.xml$/i.test(path)) {
+    const tag = body.match(/<\s*(?:[\w.-]+:)?([A-Za-z_][\w.-]*)/)?.[1];
+    if (tag !== "testsuite" && tag !== "testsuites") return null;
+    if (!new RegExp(`<\\/(?:[\\w.-]+:)?${tag}\\s*>`, "i").test(body)) throw new Error("invalid JUnit XML");
+    const { tests, failed } = junitCounts(body);
+    return { path, kind: "junit", tests, passed: Math.max(0, tests - failed), failed };
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(body); } catch {
+    if (/\bnum(?:Total|Passed|Failed)Tests\b/.test(body)) throw new Error("invalid Vitest JSON");
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const json = parsed as Record<string, unknown>;
+  if (!("numTotalTests" in json) && !("numPassedTests" in json) && !("numFailedTests" in json)) return null;
+  if (typeof json.numTotalTests !== "number" || typeof json.numPassedTests !== "number" || typeof json.numFailedTests !== "number") throw new Error("invalid Vitest JSON");
+  return { path, kind: "vitest", tests: json.numTotalTests, passed: json.numPassedTests, failed: json.numFailedTests };
+}
+
+export async function outputEvidence(dir: string, files: string[]): Promise<Pick<NodeEvidence, "outputs" | "reports" | "verified" | "notes">> {
   const outputs: NodeEvidence["outputs"] = [];
   const reports: NodeEvidence["reports"] = [];
+  const notes: string[] = [];
   let verified = files.length <= MAX_OUTPUTS;
   for (const path of files.slice(0, MAX_OUTPUTS)) {
     try {
       const full = resolve(dir, path);
       outputs.push({ path, sha256: await hashFile(full, MAX_OUTPUT_BYTES) });
       if (!REPORT.test(path)) continue;
-      const body = await readCapped(full, MAX_REPORT_BYTES);
-      if (/\.xml$/i.test(path)) {
-        const root = body.match(/<(?:[\w.-]+:)?(testsuite|testsuites)\b[^>]*>/i)?.[1];
-        if (!root || !new RegExp(`<\\/(?:[\\w.-]+:)?${root}\\s*>`, "i").test(body)) throw new Error("invalid JUnit XML");
-        const { tests, failed } = junitCounts(body);
-        reports.push({ path, kind: "junit", tests, passed: Math.max(0, tests - failed), failed });
-      } else {
-        const json = JSON.parse(body) as { numTotalTests?: number; numPassedTests?: number; numFailedTests?: number; testResults?: unknown[] };
-        if (typeof json.numTotalTests !== "number" || typeof json.numPassedTests !== "number" || typeof json.numFailedTests !== "number") throw new Error("invalid Vitest JSON");
-        reports.push({ path, kind: "vitest", tests: json.numTotalTests, passed: json.numPassedTests, failed: json.numFailedTests });
+      const info = await stat(full);
+      if (info.size > MAX_REPORT_BYTES) {
+        notes.push(`${path}: report skipped (${info.size} bytes > ${MAX_REPORT_BYTES})`);
+        continue;
       }
+      const summary = summarizeReport(path, await readCapped(full, MAX_REPORT_BYTES));
+      if (summary) reports.push(summary);
     } catch { verified = false; }
   }
   if (outputs.length !== files.length) verified = false;
-  return { outputs, reports, verified };
+  return { outputs, reports, verified, ...(notes.length ? { notes } : {}) };
 }
 
 export function outputTail(text: string, max = 2000): string {

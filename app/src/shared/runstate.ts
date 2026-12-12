@@ -80,6 +80,8 @@ export type NodeEvidence = {
   reports: Array<{ path: string; kind: "junit" | "vitest"; tests: number; passed: number; failed: number }>;
   /** False when a report or output could not be read and verified. */
   verified: boolean;
+  /** Non-fatal skipped work (e.g. a report above the size cap), shown next to the bundle. */
+  notes?: string[];
 }
 
 export interface LiveNode {

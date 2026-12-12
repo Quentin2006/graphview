@@ -105,6 +105,26 @@ describe("automations API", () => {
     expect((await app.request(`${scoped}/${rec.id}`, json("DELETE"))).status).toBe(404);
   });
 
+  it("authenticates a webhook by its URL token and fires the automation", async () => {
+    const pid = (await (await app.request("/api/projects")).json())[0].id as string;
+    const created = await app.request(`/api/projects/${pid}/automations`, json("POST", {
+      name: "hook", target: { kind: "graph", name: "g1" }, event: { type: "webhook" },
+    }));
+    expect(created.status).toBe(201);
+    const rec = await created.json();
+    expect(rec.schedule).toBeUndefined();
+    expect(rec.nextRunAt).toBeNull();
+    const token = rec.event.token as string;
+    expect(token).toBeTruthy();
+
+    const bad = await app.request("/api/automations/webhook/nope", { method: "POST", body: "{}" });
+    expect(bad.status).toBe(404);
+    const ok = await app.request(`/api/automations/webhook/${token}`, { method: "POST", body: "{}" });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ ok: true, outcome: { kind: "started", trigger: "webhook", graphName: "g1" } });
+    expect(started).toEqual(["g1"]);
+  });
+
   it("answers 503 when no automation service was given to the server", async () => {
     const bare = createApp({ projectDir });
     const res = await bare.request("/api/automations");

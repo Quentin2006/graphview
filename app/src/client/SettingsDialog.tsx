@@ -9,7 +9,7 @@ import {
   endpointProbeInput, listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
 } from "./settingsApi.ts";
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
-import { checkAutomation } from "../shared/automations.ts";
+import { automationEventText, checkAutomation } from "../shared/automations.ts";
 import { HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
 import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
@@ -1703,7 +1703,8 @@ function SkillForm({ scope, initial, client, projectName, onDone, onClose }: {
 
 const AUTOMATION_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-function automationScheduleText(s: AutomationSchedule): string {
+function automationScheduleText(s?: AutomationSchedule): string {
+  if (!s) return "Event trigger";
   if (s.type === "interval") return s.everyMinutes % 60 === 0 ? `Every ${s.everyMinutes / 60}h` : `Every ${s.everyMinutes} min`;
   const days = s.weekdays?.length ? ` (${[...s.weekdays].sort((a, b) => a - b).map((d) => AUTOMATION_WEEKDAYS[d]).join(", ")})` : "";
   return `Daily ${s.time}${days}`;
@@ -1815,8 +1816,10 @@ export function AutomationsTab({ projectId, projectName }: { projectId: string; 
     setEditingId(rec.id); setName(rec.name); setEnabled(rec.enabled);
     setKind(rec.target.kind); setTargetName(rec.target.name); setUserEditedTarget(false);
     setGoal(rec.goal ?? ""); setTried(false); setFormError("");
-    if (rec.schedule.type === "interval") { setSchedType("interval"); setEveryMinutes(String(rec.schedule.everyMinutes)); }
-    else { setSchedType("daily"); setDailyTime(rec.schedule.time); setWeekdays(rec.schedule.weekdays ?? []); }
+    const s = rec.schedule;
+    if (s?.type === "interval") { setSchedType("interval"); setEveryMinutes(String(s.everyMinutes)); }
+    else if (s?.type === "daily") { setSchedType("daily"); setDailyTime(s.time); setWeekdays(s.weekdays ?? []); }
+    else { setSchedType("interval"); setEveryMinutes("60"); } // event-only: the form edits the schedule side
   };
 
   const create = async (e: FormEvent) => {
@@ -1863,7 +1866,7 @@ export function AutomationsTab({ projectId, projectName }: { projectId: string; 
             <span className={`pill${rec.enabled ? " ok" : ""}`}>{rec.enabled ? "enabled" : "disabled"}</span>
           </div>
           <div className="set-help">
-            {automationScheduleText(rec.schedule)} · Next run: {automationWhen(rec.nextRunAt)}
+            {rec.schedule ? automationScheduleText(rec.schedule) : rec.event ? automationEventText(rec.event) : "No trigger"} · Next run: {automationWhen(rec.nextRunAt)}
           </div>
           {rec.goal && (
             <div className="set-help" title={rec.goal}

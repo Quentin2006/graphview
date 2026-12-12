@@ -304,7 +304,7 @@ export class NodeToolService {
         const r = d.nodes[where.node];
         if (!r || r.seq !== rec.seq) return;
         r.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
-        r.evidence.checks.push({ command, exitCode: result.code, durationMs: Math.max(0, Date.now() - started), outputTail: outputTail(String(redactSecrets(result.out))) });
+        r.evidence.checks.push({ command: String(redactSecrets(command)), exitCode: result.code, durationMs: Math.max(0, Date.now() - started), outputTail: outputTail(String(redactSecrets(result.out))) });
         if (r.evidence.checks.length > MAX_CHECKS) r.evidence.checks.splice(0, r.evidence.checks.length - MAX_CHECKS);
       }, context);
     };

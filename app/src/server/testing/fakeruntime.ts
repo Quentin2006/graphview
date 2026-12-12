@@ -1,6 +1,7 @@
 // Test-only injectable Podman/git runners. No real container ever starts: the fake
 // records every CLI call and applies the effects the engine cares about (run/exec/port).
 // Production code never imports this module.
+import { readFileSync } from "node:fs";
 import type { CliResult, CliRunner, ContainerRuntime } from "../engine/podman.ts";
 import type { GhRunner, GhResult } from "../engine/github.ts";
 import type { GitRunner } from "../engine/gitflow.ts";
@@ -11,6 +12,10 @@ export interface FakePodman {
   calls: string[][];
   /** Commands executed via `podman exec` (including the container name). */
   execs: string[][];
+  /** Contents of every `exec --env-file` read while the file existed (per-node env scoping). */
+  execEnvFiles: Array<{ name: string; cmd: string[]; content: string }>;
+  /** Mutable exec failure predicate, for tests that decide after construction. */
+  failExec?: (cmd: string[]) => boolean;
   /** Extra stderr returned by the next `podman run` (port collision simulation). */
   failNextRuns: string[];
   containers: Map<string, { image: string; labels: Record<string, string>; stopped?: boolean }>;
@@ -63,17 +68,24 @@ export function fakePodman(opts: {
       }
       case "container": return containers.has(args[2] ?? "") ? ok() : bad(runtime === "docker" ? "Error response from daemon: No such container" : "no such container", runtime === "docker" ? 1 : 125);
       case "exec": {
-        // Like the real CLIs: exec options (-w DIR) come before the container name, the command after it.
+        // Like the real CLIs: exec options (-w DIR, --env-file FILE) come before the container name, the command after it.
         let i = 1;
-        while (args[i] === "-w") i += 2;
+        let envFile: string | undefined;
+        while (args[i] === "-w" || args[i] === "--env-file") {
+          if (args[i] === "--env-file") envFile = args[i + 1];
+          i += 2;
+        }
         if (args[i]?.startsWith("-")) return bad(`fake ${runtime}: unexpected exec option ${args[i]} (options must precede the container name)`, 125);
         const name = args[i]!;
         const cmd = args.slice(i + 1);
         if (cmd[0]?.startsWith("-")) return bad(`crun: executable file \`${cmd[0]}\` not found in $PATH`, 127);
         execs.push([name, ...cmd]);
+        if (envFile) {
+          try { fake.execEnvFiles.push({ name, cmd, content: readFileSync(envFile, "utf8") }); } catch { /* already gone */ }
+        }
         if (!containers.has(name)) return bad(`no container ${name}`);
         if (containers.get(name)?.stopped) return bad("can only create exec sessions on running containers: container state improper");
-        if (opts.execFail?.(cmd)) return bad("exec failed", 1);
+        if (opts.execFail?.(cmd) || fake.failExec?.(cmd)) return bad(`exec failed: ${cmd.at(-1) ?? ""}`, 1);
         // A test command can produce output via a special marker; otherwise nothing.
         const echoed = cmd.at(-1) ?? "";
         return ok(echoed.startsWith("echo ") ? `${echoed.slice(5)}\n` : "");
@@ -101,7 +113,8 @@ export function fakePodman(opts: {
       default: return ok("");
     }
   };
-  const fake: FakePodman = { runner, calls, execs, containers, failNextRuns: [] };
+  const execEnvFiles: Array<{ name: string; cmd: string[]; content: string }> = [];
+  const fake: FakePodman = { runner, calls, execs, execEnvFiles, containers, failNextRuns: [] };
   return fake;
 }
 

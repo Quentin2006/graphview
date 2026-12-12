@@ -25,6 +25,13 @@ The sections below are the specification. Where the implementation deliberately 
 * **`.graph/container.env`:** the engine adds `container.env` to `.graph/.gitignore` when a lane
   container is started with an env file (a fresh entry is appended; an existing entry is kept).
   This keeps injected secrets out of `git add -A` in every lane clone.
+* **Per-node secrets and env layers:** project secrets live in the per-project data dir
+  (`secrets.json`, mode `0600`), never the repo or a lane clone. A node declares the names it
+  needs (`secrets`), and each `podman exec` gets a short-lived `0600` host env file with only that
+  node's values (removed after the command); host nodes get the same map in their process env.
+  Env layers apply to every node, lowest first: `.env` < `.env.graphview` < `.graph/<graph>/env`.
+  Known secret values are redacted (raw, JSON/URL/base64 forms) from transcripts, run views,
+  exports and notifications.
 * **Mount paths:** `~` mount paths are expanded to the host home before being passed to Podman
   and before file-tool roots are computed, so the container path and the host tool path agree.
 * **Integration tests (§11.2):** the real-Podman suite (gated behind `GV_PODMAN_TESTS=1`) covers

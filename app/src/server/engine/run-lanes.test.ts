@@ -17,6 +17,7 @@ import { resetTestFakePodman, RunDoc, testFakePodman } from "./run.ts";
 import * as gitflow from "./gitflow.ts";
 import { dockerfileHash, resetPodmanCache } from "./podman.ts";
 import { projectDataDir } from "./paths.ts";
+import { forgetSecretValues, setSecret } from "./secrets.ts";
 import { getNodeFileRoots, setNodeFileRoots, ConfineError, resolveInRoots } from "./confined.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -82,6 +83,7 @@ afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
   app = undefined;
+  forgetSecretValues();
   vi.restoreAllMocks();
   for (const k of ["GV_TEST_HOST_ISOLATION", "GV_TEST_FAKE_PODMAN", "GV_TEST_RETRY_HOLD_MS", "GRAPHVIEW_DATA_DIR"]) delete process.env[k];
 });
@@ -322,6 +324,68 @@ describe("lane engine", () => {
     expect(cmds.some((c) => c.includes("echo host"))).toBe(false);
     const hostLane = done.lanes![Object.keys(done.lanes!).find((k) => done.lanes![k]!.isolation === "host")!]!;
     expect(existsSync(join(hostLane.dir, "src/h.ts"))).toBe(true);
+  }, 90_000);
+
+  it("injects only a node's declared secrets and redacts their values from transcript and run view", async () => {
+    const A = "sk-test-EXAMPLE-alpha-123456";
+    const B = "sk-test-EXAMPLE-bravo-987654";
+    const fake = await setup({ name: "g", goal: "secrets", version: 1, edges: [], nodes: [
+      node("a", `BASH echo ${A}; WRITE a.txt|A; SUBMIT`, ["a.txt"], { secrets: ["A_ONLY"] }),
+      node("b", `BASH echo ${B}; WRITE b.txt|B; SUBMIT`, ["b.txt"], { secrets: ["B_ONLY"] }),
+    ] });
+    setSecret(dir, "A_ONLY", A);
+    setSecret(dir, "B_ONLY", B);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a).toMatchObject({ status: "done" });
+    expect(done.nodes.b).toMatchObject({ status: "done" });
+    // Each exec carries only its own node's secret, through a host env file (never the lane clone).
+    const entry = (literal: string) => fake.execEnvFiles.find((e) => e.cmd.join(" ").includes(literal));
+    const aEnv = entry(A)!;
+    const bEnv = entry(B)!;
+    expect(aEnv.content).toContain(`A_ONLY=${A}`);
+    expect(aEnv.content).not.toContain("B_ONLY");
+    expect(bEnv.content).toContain(`B_ONLY=${B}`);
+    expect(bEnv.content).not.toContain("A_ONLY");
+    // The agent echoed the value into its transcript: every read is redacted.
+    const aItems = JSON.stringify((await engine!.items(done.nodes.a.conversationId!)).items);
+    expect(aItems).not.toContain(A);
+    expect(aItems).toContain("[redacted]");
+    // Not just reads: the bash tool result was stored redacted (write-time hook), not as plaintext.
+    const storedEntries = await withStoredRun(async (harness) => {
+      const conv = await harness.conversation(done.nodes.a.conversationId! as never, BACKGROUND_CONTEXT);
+      const page = await conv!.entries({} as any, 100, undefined, BACKGROUND_CONTEXT);
+      return page.items as unknown[];
+    });
+    const bashResults = storedEntries.filter((e) => JSON.stringify(e).includes('"toolName":"bash"'));
+    expect(bashResults.length).toBeGreaterThan(0);
+    for (const e of bashResults) {
+      expect(JSON.stringify(e)).not.toContain(A);
+      expect(JSON.stringify(e)).toContain("[redacted]");
+    }
+    const viewText = JSON.stringify(done);
+    expect(viewText).not.toContain(A);
+    expect(viewText).not.toContain(B);
+  }, 90_000);
+
+  it("redacts a secret from a failed node's stored run record", async () => {
+    const A = "sk-test-EXAMPLE-charlie-246810";
+    const fake = await setup({ name: "g", goal: "secret failure", version: 1, edges: [], nodes: [
+      node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"], {
+        secrets: ["A_ONLY"],
+        output: { files: ["a.txt"], summary: true, check: `echo ${A}; exit 1` },
+      }),
+    ] });
+    setSecret(dir, "A_ONLY", A);
+    // The fake runtime does not run a shell: fail the declared check so its command text (with A) is the failure.
+    fake.failExec = (cmd) => cmd.join(" ").includes("exit 1");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.failure).toBeTruthy();
+    expect(JSON.stringify(done)).not.toContain(A);
+    // The run doc itself is stored redacted, not only the view.
+    const stored = JSON.stringify(await storedRun("g"));
+    expect(stored).not.toContain(A);
   }, 90_000);
 
   it("file tools are confined to the clone plus mounts (realpath-checked)", async () => {

@@ -135,6 +135,22 @@ export const runAutomationNow = (projectId: string, id: string) =>
 export const listAutomationTemplates = (projectId: string, signal?: AbortSignal) =>
   send("GET", `/api/projects/${enc(projectId)}/library?kind=template`, undefined, signal).then((r) => json<LibraryListResult>(r));
 
+/* --- project secrets: names only, values write-only ------------------------- */
+
+const secretsBase = (projectId: string | null) => projectId ? `/api/projects/${enc(projectId)}/secrets` : "/api/secrets";
+
+export interface SecretsView { names: string[] }
+
+export const listSecrets = (projectId: string | null, signal?: AbortSignal) =>
+  send("GET", secretsBase(projectId), undefined, signal).then((r) => json<SecretsView>(r));
+
+/** Store (or replace) one secret. The server never returns the value. */
+export const putSecret = (projectId: string | null, name: string, value: string) =>
+  send("PUT", `${secretsBase(projectId)}/${enc(name)}`, { value }).then((r) => json<{ name: string }>(r));
+
+export const deleteSecret = (projectId: string | null, name: string) =>
+  send("DELETE", `${secretsBase(projectId)}/${enc(name)}`).then((r) => json<{ ok: true }>(r));
+
 /* --- useModels: GET /models loaded once, cached module-level ---------------- */
 
 let cache: ModelOption[] | null = null;

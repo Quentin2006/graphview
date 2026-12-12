@@ -41,6 +41,7 @@ import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./it
 import { formatModel, parseModel, type ModelRef } from "./settings.ts";
 import { readJson, canonical } from "../fsutil.ts";
 import { redactSecrets } from "../export.ts";
+import { nodeEnvFor, readSecretStore, redactKnownSecretValues, redactKnownSecretValuesDeep, rememberSecretValues } from "./secrets.ts";
 import type { SkillStore } from "../skills.ts";
 import type { KnowledgeStore } from "../knowledge.ts";
 import { knowledgeSection } from "../../shared/knowledge.ts";
@@ -2069,8 +2070,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.sameCommandCount = 0;
       r.status = "waiting";
       r.stopped = false;
-      r.failure = why;
-      r.nextNotes = repairNotes(why, r.kind);
+      r.failure = redactKnownSecretValues(why);
+      r.nextNotes = repairNotes(redactKnownSecretValues(why), r.kind);
       r.submitted = false;
       r.freshNext = r.conversationId === null || /context (?:window|length)|maximum context length|prompt is too long/i.test(why);
       r.resumes = 0;
@@ -2179,12 +2180,13 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.noProgressChecks = noProgress ? (r.noProgressChecks ?? 0) + 1 : 0;
       }
       const escalate = noProgress && r.noProgressChecks >= 2;
+      const safeWhy = redactKnownSecretValues(why);
       const detail = escalate
-        ? `${why}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`
-        : why;
+        ? `${safeWhy}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`
+        : safeWhy;
       r.nextNotes = noProgress && !escalate
-        ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${why}`
-        : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
+        ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${safeWhy}`
+        : `The output check failed. Repair the problem and call submit_output again.\n${safeWhy}`;
       if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raiseHeld(d, nodeId, "check-failed", detail);
       else if (r.conversationId !== null) {
         // The attempt continues in a new stretch: this one ends at the failed check, not across the wait.
@@ -2192,7 +2194,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.status = "waiting";
         r.stopped = false;
         r.submitted = false;
-        r.failure = why;
+        r.failure = safeWhy;
       }
     }, ctx);
     await wakeRun(name);
@@ -2210,7 +2212,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     closeSegment(rec, "done");
     rec.status = "done";
     rec.stopped = false;
-    rec.summary = summary;
+    rec.summary = redactKnownSecretValues(summary);
     rec.outputFiles = files;
     rec.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
     rec.finishedAt = new Date().toISOString();
@@ -3088,50 +3090,66 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
   }
 
-  /** Every shell execution for a container node goes through `podman exec`; host nodes keep runShell. */
+  /** Every shell execution for a container node goes through `podman exec`; host nodes keep runShell.
+   *  A node's env is scoped here: layered env files plus only the project secrets it declares. The
+   *  container gets them through a 0600 host env file (never written into the lane clone). */
   async function execForNode(name: string, nodeId: string, command: string, timeoutMs: number, signal?: AbortSignal,
     onOutput?: (chunk: string) => void): Promise<{ ok: boolean; out: string; code: number; killed: boolean; groupAlive: boolean; pid?: number }> {
     const rec = (await readRun(name))?.nodes[nodeId];
+    const graph = await readGraph(name).catch(() => null);
+    const nodeEnv = nodeEnvFor(projectDir, graph, graph?.nodes.find((n) => n.id === nodeId));
     if (rec?.isolation !== "container" || !rec.lane) {
-      const r = await runShell(command, timeoutMs, signal, rec?.workspaceDir ?? projectDir);
+      const r = await runShell(command, timeoutMs, signal, rec?.workspaceDir ?? projectDir, undefined, { ...nodeShellEnv(), ...nodeEnv.vars });
       return { ...r, killed: r.killed };
     }
-    let handle: LaneHandle;
+    let envFile: string | undefined;
+    if (Object.keys(nodeEnv.vars).length) {
+      const envDir = join(dataDir, "node-env");
+      await mkdir(envDir, { recursive: true, mode: 0o700 });
+      envFile = join(envDir, `${process.pid}-${randomUUID()}.env`);
+      await writeFile(envFile, Object.entries(nodeEnv.vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n", { mode: 0o600 });
+    }
     try {
-      const graph = await readGraph(name);
-      if (!graph) throw new Error("The graph is unreadable.");
-      handle = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
-      // The lane's mount set was just (re)resolved and the container recreated on a change: keep
-      // the file tools' roots in step with it (a mount can be added or removed mid-run). Re-read
-      // the graph after the await: a concurrent syncGraph may have removed a mount meanwhile, and
-      // installing the pre-await roots would re-grant it.
-      await refreshNodeFileRoots(name, nodeId, rec);
-    } catch (err) {
-      return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
-    }
-    signal?.throwIfAborted();
-    const argv = ["bash", "-lc", command];
-    const execute = (container: LaneHandle) => container.exec(argv, { cmd: argv, timeoutMs, signal, onOutput, cwd: rec.workspaceDir });
-    let result = await execute(handle);
-    if (result.code === 125 && !result.killed && /container state improper|no (?:such )?container|container .*not running/i.test(result.out)) {
-      // Podman never started this command: the container stopped between the probe and exec.
-      // Do not retry command failures or aborts, which may already have changed the working tree.
-      const graph = await readGraph(name);
-      if (graph && !signal?.aborted) {
-        try {
-          const retry = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
-          // The retry may have recreated the container from a changed mount set: refresh the
-          // file tools' roots too, otherwise a removed rw mount stays writable. Re-read the graph
-          // after the await (as above): a concurrent syncGraph may have removed a mount meanwhile,
-          // and installing the pre-await roots would re-grant it.
-          await refreshNodeFileRoots(name, nodeId, rec);
-          result = await execute(retry);
-        }
-        catch { /* return the original exec failure */ }
+      let handle: LaneHandle;
+      try {
+        if (!graph) throw new Error("The graph is unreadable.");
+        handle = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
+        // The lane's mount set was just (re)resolved and the container recreated on a change: keep
+        // the file tools' roots in step with it (a mount can be added or removed mid-run). Re-read
+        // the graph after the await: a concurrent syncGraph may have removed a mount meanwhile, and
+        // installing the pre-await roots would re-grant it.
+        await refreshNodeFileRoots(name, nodeId, rec);
+      } catch (err) {
+        return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
       }
+      signal?.throwIfAborted();
+      const argv = ["bash", "-lc", command];
+      const execute = (container: LaneHandle) => container.exec(argv, { cmd: argv, timeoutMs, signal, onOutput, cwd: rec.workspaceDir, ...(envFile ? { envFile } : {}) });
+      let result = await execute(handle);
+      if (result.code === 125 && !result.killed && /container state improper|no (?:such )?container|container .*not running/i.test(result.out)) {
+        // Podman never started this command: the container stopped between the probe and exec.
+        // Do not retry command failures or aborts, which may already have changed the working tree.
+        const retryGraph = await readGraph(name);
+        if (retryGraph && !signal?.aborted) {
+          try {
+            const retry = await ensureLaneRunning(name, retryGraph, rec.lane, rec.workspaceDir);
+            // The retry may have recreated the container from a changed mount set: refresh the
+            // file tools' roots too, otherwise a removed rw mount stays writable. Re-read the graph
+            // after the await (as above): a concurrent syncGraph may have removed a mount meanwhile,
+            // and installing the pre-await roots would re-grant it.
+            await refreshNodeFileRoots(name, nodeId, rec);
+            result = await execute(retry);
+          }
+          catch { /* return the original exec failure */ }
+        }
+      }
+      return { ok: result.ok, out: result.out, code: result.code, killed: result.killed, groupAlive: false };
+    } finally {
+      // The env file exists only for this exec: no secret is left on disk after the command.
+      if (envFile) await rm(envFile, { force: true }).catch(() => {});
     }
-    return { ok: result.ok, out: result.out, code: result.code, killed: result.killed, groupAlive: false };
   }
+
 
   interface MilestoneCheckResult {
     ok: boolean; out: string; code: number; killed: boolean; groupAlive: boolean;
@@ -3986,18 +4004,22 @@ export function createRunEngine(opts: RunEngineOptions): {
           }));
           return deny ? { block: `Blocked by a tool_pre hook: ${deny}` } : undefined;
         },
-        afterTool: async (call, _result, api, context) => {
-          if (call.name !== "bash" && call.name !== "submit_output") return undefined;
-          if (await isContainerConversation(Number(api.conversationId))) return undefined;
+        afterTool: async (call, result, api, context) => {
+          // Write-time redaction: a tool result is stored after this hook, so scrub injected secrets here.
+          const safe = redactKnownSecretValuesDeep(result);
+          const changed = JSON.stringify(safe) !== JSON.stringify(result);
+          const done = () => (changed ? safe : undefined);
+          if (call.name !== "bash" && call.name !== "submit_output") return done();
+          if (await isContainerConversation(Number(api.conversationId))) return done();
           const command = String((call.arguments as { command?: string }).command ?? "");
-          if (call.name !== "submit_output" && !classify(command).lock) return undefined;
+          if (call.name !== "submit_output" && !classify(command).lock) return done();
           const where = await lookupNode(api.conversationId);
           if (where) {
             // afterTool also runs on abort: wait for the tracked check before handing off its lock.
             await activeChecks.get(Number(api.conversationId))?.catch(() => {});
             await lockFor(where.graph).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
           }
-          return undefined;
+          return done();
         },
       }),
     ],
@@ -4407,7 +4429,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           const current = (await runDoc(tx, name)).nodes[node.id];
           if (!current || current.seq !== rec.seq) return;
           current.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
-          current.evidence.checks.push({ command: node.output.check!, exitCode: result.code, durationMs: Math.max(0, Date.now() - checkStarted), outputTail: outputTail(result.out) });
+          current.evidence.checks.push({ command: redactKnownSecretValues(node.output.check!), exitCode: result.code, durationMs: Math.max(0, Date.now() - checkStarted), outputTail: redactKnownSecretValues(outputTail(result.out)) });
         }, ctx);
         const failure = checkFailure(node.output.check, result);
         if (failure) {
@@ -5992,7 +6014,7 @@ Do the work now.`;
           : usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
         subgraph: { depth: info.depth, counts } };
     }
-    return {
+    return redactKnownSecretValuesDeep({
       status: doc.status,
       ...(doc.runId ? { runId: doc.runId } : {}),
       ...(doc.startedAt ? { startedAt: doc.startedAt } : {}),
@@ -6013,7 +6035,7 @@ Do the work now.`;
       ...(doc.nodeProposals?.length ? { proposalCounts: { pending: doc.nodeProposals.filter((p) => p.status === "pending").length } } : {}),
       ...(Object.keys(doc.providerCooldowns ?? {}).filter((k) => Date.parse(doc.providerCooldowns[k]!) > Date.now()).length
         ? { providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns).filter(([, v]) => Date.parse(v) > Date.now())) } : {}),
-    };
+    }) as LiveRunState;
   };
 
   /**

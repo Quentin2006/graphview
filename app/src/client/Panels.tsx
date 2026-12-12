@@ -26,6 +26,8 @@ import { ContainerView, PrChip } from "./ContainerView.tsx";
 import { HtmlPreview } from "./HtmlPreview.tsx";
 import { containerShortName, effectiveIsolation } from "./container.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
+import { latestOpenInterview, stripPlanningBlock } from "../shared/planning.ts";
+import { PlanningInterviewForm, ProposalHistory } from "./Planning.tsx";
 
 const errText = (e: unknown): string => humanError(e);
 
@@ -197,7 +199,7 @@ function ArchLine({ item, uploadUrl, skillNames = [] }: { item: PlainItem; uploa
       {item.queued && <div className="qlabel"><I.Clock />Queued</div>}
     </div>;
     }
-    case "ai": return <div className="msg ai"><Markdown text={item.text} /></div>;
+    case "ai": return <div className="msg ai"><Markdown text={stripPlanningBlock(item.text)} /></div>;
     case "sys": return <div className="msg sys">{item.text}</div>;
   }
 }
@@ -635,8 +637,27 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
     catch (e) { setError(errText(e)); }
     finally { setActing(false); }
   };
-  const send = async (ids: string[], mode: "queue" | "interrupt" = sendMode): Promise<boolean> => {
-    const t = text.trim();
+  // Structured planning interview: the latest unanswered Architect message with a questions block.
+  const openInterview = useMemo(() => latestOpenInterview(items), [items]);
+  const [submittedInterview, setSubmittedInterview] = useState<string | null>(null);
+  const showInterview = !readOnly && hasArchitect && openInterview && submittedInterview !== openInterview.itemId ? openInterview : null;
+  const [showHistory, setShowHistory] = useState(false);
+  const [history, setHistory] = useState<Proposal[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  useEffect(() => {
+    if (!showHistory) return;
+    let dead = false;
+    setHistoryLoading(true); setHistoryError("");
+    client.proposalHistory(graph.name)
+      .then((h) => { if (!dead) setHistory(h); })
+      .catch((e) => { if (!dead) setHistoryError(errText(e)); })
+      .finally(() => { if (!dead) setHistoryLoading(false); });
+    return () => { dead = true; };
+  }, [client, graph.name, showHistory, proposal?.createdAt]);
+
+  const send = async (ids: string[], mode: "queue" | "interrupt" = sendMode, override?: string): Promise<boolean> => {
+    const t = (override ?? text).trim();
     if (readOnly || !t || sending) return false;
     if (!navigator.onLine) { setError("You're offline — message not sent"); return false; }
     if (noModel) { setError("no model configured: open Settings"); return false; }
@@ -648,7 +669,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
     // Busy + queue: the server queues it for the next turn; show it right away as a dimmed "Queued" bubble.
     // Interrupt bypasses the local queue: it goes to the server at once, whose inbox item shows in the stream.
     const key = busy && mode === "queue" ? queue.add(t) : null;
-    if (key) setText("");
+    if (key && override === undefined) setText("");
     scroll.follow();
     try {
       await client.architectMessage(graph.name, t, ids, nodes, mode === "interrupt" ? "interrupt" : undefined);
@@ -656,10 +677,11 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
         if (onRemoveReferenced) for (const id of nodes) onRemoveReferenced(id);
         else onClearReferenced?.();
       }
-      setText(""); return true;
+      if (override === undefined) setText("");
+      return true;
     }
     catch (e) {
-      if (key) { queue.remove(key); setText((cur) => (cur.trim() ? cur : t)); }
+      if (key) { queue.remove(key); if (override === undefined) setText((cur) => (cur.trim() ? cur : t)); }
       setError(errText(e));
       return false;
     }
@@ -701,11 +723,18 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
           {chip}
         </div>
         {!proposal && graph.nodes.length > 0 && <div className="meta">{graph.nodes.length} nodes</div>}
+        {hasArchitect && <button type="button" className="sm" aria-expanded={showHistory} onClick={() => setShowHistory((v) => !v)}>{showHistory ? "Hide proposal history" : "Proposal history"}</button>}
       </div>
       <div className="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
         <div className="col">
           {items.length === 0 && !actions?.length && queue.visible.length === 0 && <div className="msg sys">{readOnly ? "No Architect history." : busy ? "The Architect is reading the project…" : "Send a message to plan your graph."}</div>}
           <Conversation items={items} actions={actions} raises={raises} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} />
+          {showInterview && <PlanningInterviewForm interview={showInterview.interview} busy={sending}
+            onSubmit={async (formatted) => {
+              const ok = await send([], sendMode, formatted);
+              if (ok) setSubmittedInterview(showInterview.itemId);
+              return ok;
+            }} />}
           {skillProposals.map((p) => <SkillProposalCard key={p.id} proposal={p} busy={acting || readOnly}
             onDecide={(approve) => decideSkill(p, approve)} />)}
           {proposal && (
@@ -730,6 +759,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
               </div>
             </div>
           )}
+          {showHistory && <ProposalHistory history={history} loading={historyLoading} error={historyError} />}
           {notice && <div className="msg sys">{notice}</div>}
           {error && noModel && isNoModelError(error)
             ? <NoModelError onOpenSettings={onOpenSettings} />

@@ -1,4 +1,5 @@
 import type { Models } from "@earendil-works/pi-ai";
+import { PLANNING_QUESTIONS_FORMAT } from "../../shared/planning.ts";
 import type { LibrarySummary } from "../../shared/library.ts";
 import type { SkillSummary } from "../../shared/skills.ts";
 import { repoMapSection } from "./repomap.ts";
@@ -112,7 +113,7 @@ The graphview-architect skill below is the reference for node kinds, edges, opti
 # How to work
 1. Look at the project first. Use list_files, search, read and inspect_run (all read-only, confined to the project folder or to this graph's run state). Learn the language, test setup, layout and conventions before planning. You can run host commands in the project folder via run_command (full permissions, streamed stdout and stderr, default timeout 600 seconds). Prefer read-only commands unless the user asks for an action, and never write project code yourself.
    When the user asks what happened in a run, why a node failed or what a node did, call inspect_run FIRST — an overview of all nodes, then inspect_run with that node's id for its transcript — and quote the actual failure or summary text from the tool result instead of guessing.
-2. If the goal is ambiguous in a way that changes the design, ask the user concise clarifying questions IN CHAT and wait for the answer before proposing. Do not ask what you can find out by reading the project. If the user tells you to use your best judgment, decide and go on.
+2. If the goal is ambiguous in a way that changes the design, ask the user concise clarifying questions IN CHAT and wait for the answer before proposing. ${PLANNING_QUESTIONS_FORMAT} Do not ask what you can find out by reading the project. If the user tells you to use your best judgment, decide and go on.
 3. When you are ready, call propose_graph with the complete graph. Never describe the graph only in chat, and do not paste it as text: the tool is how the user sees it.
 4. propose_graph checks the graph. If it returns errors, fix every one and call it again with the corrected COMPLETE graph. Only when it answers "proposal shown to the user" is the proposal visible; after that, say briefly in chat what you proposed and why, and stop. Do not call propose_graph again until the user replies.
 5. The user may Apply or Discard the proposal, or ask for changes in chat. When asked for changes, propose the full updated graph again. The currently approved graph (if any) is shown to you when you read ".graph/${graphName}/graph.json".

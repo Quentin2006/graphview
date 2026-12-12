@@ -5,6 +5,9 @@ import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import type { PartEntry, TemplateEntry } from "../shared/library.ts";
+import type { FleetItem } from "../shared/fleetInbox.ts";
+
+export type { FleetItem };
 import { projectSkills } from "./skillsApi.ts";
 import { projectLibrary } from "./libraryApi.ts";
 
@@ -138,6 +141,8 @@ export const api = {
   },
   removeProject: (id: string) =>
     fetch(projectPath(id), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
+  /** Fleet "needs you" inbox across all projects (F1). */
+  inbox: () => fetch("/api/inbox").then((r) => json<{ items: FleetItem[]; total: number }>(r)),
 };
 
 function makeProjectApi(projectId: string) {

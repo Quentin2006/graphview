@@ -44,6 +44,7 @@ import { setIsolationSettingsProvider } from "./engine/run.ts";
 import { systemGitRunner } from "./engine/gitflow.ts";
 import { analyzeLanes } from "../shared/lanes.ts";
 import { fetchGraphFromUrl } from "./url-import.ts";
+import { collectFleetInbox } from "./fleet-inbox.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -1873,6 +1874,19 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   if (settings) setIsolationSettingsProvider(() => settings.settings.isolation());
 
   app.get("/api/projects", async (c) => c.json(await registry.list()));
+
+  // Fleet "needs you" inbox: every item waiting on the user across all projects (F1).
+  // /api/v1 additionally honours a token's project allowlist (null = all projects).
+  const fleetInbox = async (allowed: readonly string[] | null) => {
+    const summaries = (await registry.list()).filter((p) => !p.missing && (!allowed || allowed.includes(p.id)));
+    const handles = await Promise.all(summaries.map(async (s) => {
+      try { return await registry.get(s.id); } catch { return null; }
+    }));
+    const items = await collectFleetInbox(handles.filter((h) => h !== null), skills);
+    return { items, total: items.length };
+  };
+  app.get("/api/inbox", async (c) => c.json(await fleetInbox(null)));
+  app.get("/api/v1/inbox", async (c) => c.json(await fleetInbox(c.get("apiToken")?.projects ?? null)));
 
   // Read-only folder browser for the "add project" dialog.
   app.get("/api/fs/dirs", async (c) => {

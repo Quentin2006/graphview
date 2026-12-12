@@ -1,0 +1,21 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Graphview API",
+    "version": "1.0.0",
+    "description": "Versioned Graphview HTTP API. Project operations are scoped under /api/v1/projects/{pid}."
+  },
+  "servers": [{ "url": "/api/v1" }],
+  "x-graphview-registered-routes": ["GET /api/v1/health", "GET /api/v1/openapi.json", "ALL /api/v1/projects/:pid/*"],
+  "paths": {
+    "/health": { "get": { "summary": "Check server health", "security": [], "responses": { "200": { "description": "Server is healthy" } } } },
+    "/openapi.json": { "get": { "summary": "Retrieve this OpenAPI document", "responses": { "200": { "description": "OpenAPI 3.1 document" } } } },
+    "/projects/{pid}/{resource}": { "get": { "summary": "Project API routes", "description": "Forwards to the existing project API. Supported resources include graphs, nodes, proposals, runs, streams, uploads, and exports.", "parameters": [{ "name": "pid", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[0-9a-f]{16}$" } }, { "name": "resource", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Project API response" }, "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" } } }, "post": { "summary": "Mutate project resources", "parameters": [{ "name": "pid", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[0-9a-f]{16}$" } }, { "name": "resource", "in": "path", "required": true, "schema": { "type": "string" } }], "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": "object", "additionalProperties": true } } } }, "responses": { "200": { "description": "Project API response" }, "202": { "description": "Accepted" }, "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" } } } }
+  },
+  "components": {
+    "securitySchemes": { "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "Graphview token" } },
+    "responses": { "Error": { "description": "Versioned API error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } } },
+    "schemas": { "Error": { "type": "object", "required": ["error"], "properties": { "error": { "type": "object", "required": ["code", "message"], "properties": { "code": { "type": "string", "enum": ["validation", "not_found", "conflict", "unauthorized", "forbidden", "engine_unavailable", "legacy_graph"] }, "message": { "type": "string" }, "details": { "type": "array", "items": {} } } } } } }
+  },
+  "security": [{ "bearerAuth": [] }]
+}

@@ -1835,6 +1835,12 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   forwardProjectApi("/api/v1/projects");
 
   app.get("/api/v1/health", (c) => c.json({ status: "ok", apiVersion: 1, pkgVersion: PKG_VERSION }));
+  app.get("/api/v1/openapi.json", async (c) => {
+    const spec = readFileSync(new URL("../../openapi.json", import.meta.url), "utf8");
+    c.header("content-type", "application/json; charset=utf-8");
+    c.header("cache-control", "public, max-age=300");
+    return c.body(spec);
+  });
 
   // Providers, models and settings (only when the server was given a settings service).
   if (settingsApi) app.route("/api", settingsApi);

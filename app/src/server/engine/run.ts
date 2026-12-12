@@ -1831,9 +1831,12 @@ export function createRunEngine(opts: RunEngineOptions): {
     // server user's home (which holds the credential store at ~/.config/graphview/credentials.json).
     if (home !== undefined) {
       env.HOME = home;
-      // XDG_CONFIG_HOME defaults to ~/.config; keep it under the same dir when the server sets it,
-      // or the credential store stays reachable through it.
+      // The XDG dirs default under HOME; scope them to the same dir too, or the credential store
+      // (and whatever else the user's real home holds) stays reachable through them.
       env.XDG_CONFIG_HOME = join(home, ".config");
+      env.XDG_DATA_HOME = join(home, ".local", "share");
+      env.XDG_CACHE_HOME = join(home, ".cache");
+      env.XDG_STATE_HOME = join(home, ".local", "state");
     }
     for (const [key, value] of Object.entries(source))
       if ((key.startsWith("GV_") || key.startsWith("GRAPHVIEW_")) && value !== undefined) env[key] = value;
@@ -1843,7 +1846,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** Run bash in its own process group; abort/timeout kills the whole group, TERM then KILL. */
   const runShell = (command: string, timeoutMs: number, signal?: AbortSignal, cwd = projectDir,
-    loginOutput?: (chunk: string) => void, env: NodeJS.ProcessEnv = nodeShellEnv()): Promise<{
+    loginOutput?: (chunk: string) => void, env: NodeJS.ProcessEnv = nodeShellEnv(process.env, cwd)): Promise<{
     ok: boolean; out: string; code: number; pid: number | undefined; groupAlive: boolean; killed: boolean; timedOut: boolean;
   }> =>
     new Promise((resolve) => {
@@ -2502,7 +2505,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const rec = (await readRun(name))?.nodes[nodeId];
     if (rec?.isolation !== "container" || !rec.lane) {
       const dir = rec?.workspaceDir ?? projectDir;
-      const r = await runShell(command, timeoutMs, signal, dir, undefined, nodeShellEnv(process.env, dir));
+      const r = await runShell(command, timeoutMs, signal, dir);
       return { ...r, killed: r.killed };
     }
     let handle: LaneHandle;
@@ -2570,7 +2573,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     try {
       await addWorktree(projectDir, dir, head);
       await seedCheckDeps(dir);
-      return await runShell(command, checkTimeoutMs(), signal, dir, undefined, nodeShellEnv(process.env, dir));
+      return await runShell(command, checkTimeoutMs(), signal, dir);
     } catch (err) {
       signal?.throwIfAborted();
       return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };

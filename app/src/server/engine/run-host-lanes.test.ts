@@ -190,14 +190,17 @@ describe("host-lane engine", () => {
     const fakeHome = mkdtempSync(join(tmpdir(), "gv-host-home-"));
     mkdirSync(join(fakeHome, ".config", "graphview"), { recursive: true });
     writeFileSync(join(fakeHome, ".config", "graphview", "credentials.json"), '{"secret":"sk-test-should-not-leak"}');
-    const realHome = process.env.HOME;
-    const realXdgConfig = process.env.XDG_CONFIG_HOME;
+    const realEnv = Object.fromEntries(["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"]
+      .map((k) => [k, process.env[k]]));
     process.env.HOME = fakeHome;
     process.env.XDG_CONFIG_HOME = join(fakeHome, ".config");
+    process.env.XDG_DATA_HOME = join(fakeHome, ".local", "share");
+    process.env.XDG_CACHE_HOME = join(fakeHome, ".cache");
+    process.env.XDG_STATE_HOME = join(fakeHome, ".local", "state");
     try {
       await setup({ name: "g", goal: "host home", version: 1, edges: [],
         nodes: [
-          hostNode("a", "BASH echo \"$HOME\" > probe.txt && cat ~/.config/graphview/credentials.json \"$XDG_CONFIG_HOME/graphview/credentials.json\" >> probe.txt 2>&1 || true; SUBMIT", ["probe.txt"]),
+          hostNode("a", "BASH echo \"$HOME|$XDG_CONFIG_HOME|$XDG_DATA_HOME|$XDG_CACHE_HOME|$XDG_STATE_HOME\" > probe.txt && cat ~/.config/graphview/credentials.json \"$XDG_CONFIG_HOME/graphview/credentials.json\" >> probe.txt 2>&1 || true; SUBMIT", ["probe.txt"]),
         ] });
       expect((await post("/api/graphs/g/run")).status).toBe(200);
       const done = await waitDone("g");
@@ -205,10 +208,14 @@ describe("host-lane engine", () => {
       const lane = done.lanes![Object.keys(done.lanes!)[0]!]!;
       const probe = readFileSync(join(lane.dir, "probe.txt"), "utf8");
       expect(probe).not.toContain("sk-test-should-not-leak");
-      expect(probe.split("\n")[0]).not.toBe(fakeHome);
+      const [home, xdgConfig, xdgData, xdgCache, xdgState] = probe.split("\n")[0]!.split("|") as [string, string, string, string, string];
+      expect(home).not.toBe(fakeHome);
+      expect(xdgConfig).toBe(join(home, ".config"));
+      expect(xdgData).toBe(join(home, ".local", "share"));
+      expect(xdgCache).toBe(join(home, ".cache"));
+      expect(xdgState).toBe(join(home, ".local", "state"));
     } finally {
-      if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;
-      if (realXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = realXdgConfig;
+      for (const [k, v] of Object.entries(realEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     }
   }, 90_000);
 

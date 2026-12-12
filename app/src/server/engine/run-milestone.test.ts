@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createRegistry, Harness, UsageDoc } from "@earendil-works/pi-durable";
@@ -476,9 +477,16 @@ it("runs the milestone-resolver check in an ephemeral container over the resolve
   expect(fixture.podman.calls).toContainEqual(["rm", "-f", execs[0]![0]]);
 });
 
-it("runs the resolver check on the host in the resolver dir only after the held-check-host Allow when no container is available", async () => {
+it("runs the resolver check on the host in the resolver dir only after the held-check-host Allow when no container is available, with the credential store out of reach", async () => {
   setRunSettings({ mergeNeedsApproval: false });
-  fixture = deliveryFixture(conflictGraph("grep -qx RESOLVED same.txt && echo resolver-host-ran"));
+  // The resolver host fallback must get the same scoped HOME/XDG dirs as other host shells.
+  const fakeHome = mkdtempSync(join(tmpdir(), "gv-resolver-home-"));
+  mkdirSync(join(fakeHome, ".config", "graphview"), { recursive: true });
+  writeFileSync(join(fakeHome, ".config", "graphview", "credentials.json"), '{"secret":"sk-test-should-not-leak"}');
+  vi.stubEnv("HOME", fakeHome);
+  vi.stubEnv("XDG_CONFIG_HOME", join(fakeHome, ".config"));
+  fixture = deliveryFixture(conflictGraph(
+    `grep -qx RESOLVED same.txt && [ "$HOME" != '${fakeHome}' ] && ! grep -qs sk-test-should-not-leak "$HOME/.config/graphview/credentials.json" && ! grep -qs sk-test-should-not-leak "$XDG_CONFIG_HOME/graphview/credentials.json" && echo resolver-host-ran`));
   vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
   await fixture.open();
   await fixture.start();

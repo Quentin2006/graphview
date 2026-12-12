@@ -33,6 +33,8 @@ beforeEach(async () => {
       received.push({ method: req.method, url: req.url, headers: req.headers, body });
       res.setHeader("content-type", "text/html");
       res.setHeader("set-cookie", "dev=1");
+      const location = new URL(req.url ?? "/", "http://127.0.0.1").searchParams.get("location");
+      if (location !== null) res.setHeader("location", location);
       res.end(`upstream ${req.method} ${req.url}`);
     });
   });
@@ -102,6 +104,52 @@ describe("preview portal", () => {
     expect(received[0]!.headers.authorization).toBeUndefined();
     expect(received[0]!.headers.cookie).toBeUndefined();
     expect(res.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("rewrites only upstream redirects that point back at the configured loopback port", async () => {
+    const app = await appWith({ port: upstreamPort });
+    const location = async (value: string) => {
+      const res = await app.request(`${base()}/redirect?location=${encodeURIComponent(value)}`);
+      return res.headers.get("location");
+    };
+    expect(await location("/login?next=1")).toBe(`${base()}/login?next=1`);
+    expect(await location(`http://127.0.0.1:${upstreamPort}/login`)).toBe(`${base()}/login`);
+    expect(await location(`http://localhost:${upstreamPort}/a#b`)).toBe(`${base()}/a#b`);
+    // Off-site redirects are left untouched, never turned into a portal path.
+    expect(await location("//evil.example/x")).toBe("//evil.example/x");
+    expect(await location("https://evil.example/x")).toBe("https://evil.example/x");
+    expect(await location("http://127.0.0.1:1/x")).toBe("http://127.0.0.1:1/x");
+  });
+
+  it("caps a streamed request body and rejects a declared oversized one", async () => {
+    const app = await appWith({ port: upstreamPort });
+    const declared = await app.request(`${base()}/upload`, {
+      method: "POST", headers: { "content-length": String(11 * 1024 * 1024) }, body: "small",
+    });
+    expect(declared.status).toBe(413);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent++;
+        if (sent > 11) { controller.close(); return; }
+        controller.enqueue(new Uint8Array(1024 * 1024));
+      },
+    });
+    const streamed = await app.request(`${base()}/upload`, { method: "POST", body, duplex: "half" } as RequestInit);
+    expect(streamed.status).toBe(413);
+  });
+
+  it("requires the token scope that matches the forwarded method", async () => {
+    const tokens = new TokenStore({ path: join(config, "tokens.json") });
+    const read = (await tokens.create({ name: "read", scopes: ["read"] })).token;
+    const admin = (await tokens.create({ name: "admin", scopes: ["admin"] })).token;
+    const app = await appWith({ port: upstreamPort, tokens });
+    const auth = (token: string) => ({ authorization: `Bearer ${token}` });
+    expect((await app.request(`${base()}/page`, { headers: auth(read) })).status).toBe(200);
+    expect((await app.request(`${base()}/save`, { method: "POST", headers: auth(read), body: "{}" })).status).toBe(403);
+    expect((await app.request(`${base()}/delete-everything`, { method: "DELETE", headers: auth(read) })).status).toBe(403);
+    expect(received.map((r) => r.method)).toEqual(["GET"]);
+    expect((await app.request(`${base()}/delete-everything`, { method: "DELETE", headers: auth(admin) })).status).toBe(200);
   });
 
   it("rejects a bad bearer token instead of proxying it", async () => {

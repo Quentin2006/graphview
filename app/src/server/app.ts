@@ -1811,6 +1811,10 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     if (!bearer) return v1Error(c, 401, "unauthorized", "expected an Authorization: Bearer token");
     const principal = tokens ? await tokens.verify(bearer) : null;
     if (!principal) return v1Error(c, 401, "unauthorized", "invalid, expired or revoked API token");
+    // The portal forwards any method to the dev server, so the token's scope must cover it too:
+    // a read token may not POST/DELETE through it.
+    const needed = requiredScope(c.req.method, c.req.path);
+    if (!scopeAllows(principal.scopes, needed)) return v1Error(c, 403, "forbidden", `this token needs the "${needed}" scope`);
     return principal;
   };
   app.get("/preview/:pid", (c) => c.redirect(`/preview/${c.req.param("pid")}/`));

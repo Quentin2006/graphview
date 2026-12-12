@@ -18,8 +18,25 @@ const DROP_RESPONSE = new Set(["set-cookie", "content-encoding", "content-length
 
 const isPrivateRequestHeader = (name: string): boolean => PRIVATE_REQUEST.has(name) || name.startsWith("x-graphview-");
 
-/** The proxy buffers a request body to forward it; keep that bounded. */
+/** Cap on a forwarded request body: it is streamed, so this bounds memory, not just the response. */
 const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
+
+const bodyTooLarge = () => new Response("request body too large for the preview proxy\n", { status: 413, headers: { "content-type": "text/plain; charset=utf-8" } });
+
+/**
+ * Pass a request body through, failing as soon as more than `max` bytes have gone by.
+ * The body is never buffered whole: only one chunk at a time is in memory.
+ */
+function boundedBody(body: ReadableStream<Uint8Array>, max: number, onExceeded: () => void): ReadableStream<Uint8Array> {
+  let seen = 0;
+  return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      seen += chunk.byteLength;
+      if (seen > max) { onExceeded(); controller.error(new Error("request body too large")); }
+      else controller.enqueue(chunk);
+    },
+  }));
+}
 
 /** Keep redirects inside the portal instead of leaking the loopback origin to the browser. */
 function rewriteLocation(location: string, port: number, prefix: string): string {
@@ -51,14 +68,21 @@ export async function proxyToDevServer(request: Request, port: number, prefix: s
   }
 
   const method = request.method;
-  const body = method === "GET" || method === "HEAD" ? undefined : await request.arrayBuffer();
-  if (body && body.byteLength > MAX_REQUEST_BYTES) {
-    return new Response("request body too large for the preview proxy\n", { status: 413, headers: { "content-type": "text/plain; charset=utf-8" } });
-  }
+  // Reject a body that declares itself too large before reading any of it.
+  if (Number(request.headers.get("content-length")) > MAX_REQUEST_BYTES) return bodyTooLarge();
+  let exceeded = false;
+  const body = method === "GET" || method === "HEAD" || request.body === null
+    ? undefined
+    : boundedBody(request.body, MAX_REQUEST_BYTES, () => { exceeded = true; });
   let upstream: Response;
   try {
-    upstream = await fetch(target, { method, headers, body, redirect: "manual", signal: request.signal });
+    upstream = await fetch(target, {
+      method, headers, body, redirect: "manual", signal: request.signal,
+      ...(body ? { duplex: "half" } : {}),
+    } as RequestInit);
   } catch {
+    // A chunked body that crossed the cap aborts the fetch; report that, not a dead dev server.
+    if (exceeded) return bodyTooLarge();
     return new Response(`the dev server is not reachable on 127.0.0.1:${port}\n`, { status: 502, headers: { "content-type": "text/plain; charset=utf-8" } });
   }
 

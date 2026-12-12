@@ -10,7 +10,7 @@
 { "name": string, "goal": string, "version": integer, "defaultModel": string?, "nodes": Node[], "edges": Edge[] }
 ```
 
-A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate.ts` ships at [`docs/schemas/graph.schema.json`](schemas/graph.schema.json). Paste `"$schema": "../../docs/schemas/graph.schema.json"` (relative to `.graph/<name>/graph.json`) at the top of a hand-edited `graph.json` for editor autocomplete; the app ignores the extra field — `checkShape` rejects unknown fields only inside mounts, conditions, routes and egress. Node `isolation`, `mounts` and `egress` are real fields (see the table below); edges have no egress/network field. Graph-wide rules (cycles, fork/join closure, upstream-produced inputs, overlapping parallel outputs, route/edge matching) are not expressible in JSON Schema and remain `validateGraph`'s job.
+A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate.ts` ships at [`docs/schemas/graph.schema.json`](schemas/graph.schema.json). Paste `"$schema": "../../docs/schemas/graph.schema.json"` (relative to `.graph/<name>/graph.json`) at the top of a hand-edited `graph.json` for editor autocomplete; the app ignores the extra field — `checkShape` rejects unknown fields inside mounts, conditions, routes and egress, and rejects every global Run-setting name on a graph or node. Node `isolation`, `mounts` and `egress` are real fields (see the table below); edges have no egress/network field. Graph-wide rules (cycles, fork/join closure, upstream-produced inputs, overlapping parallel outputs, route/edge matching) are not expressible in JSON Schema and remain `validateGraph`'s job.
 
 ### Nodes (base fields)
 
@@ -185,7 +185,7 @@ Every action is logged with its reasoning and shown as a card in the Architect p
 
 ### Global limits (never graph fields)
 
-All numeric bounds live in **Run settings** (`settings.json`, global, not per-project). The Architect must not be able to set these on any graph or node.
+All numeric bounds live in **Run settings** (`settings.json`, global, not per-project). The Architect must not be able to set these on any graph or node: `checkShape` rejects every Run-setting name (and its old alias) on a graph or node, so a proposal carrying one is invalid.
 
 | Setting | Default |
 |---|---|
@@ -236,7 +236,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 
 ```jsonc
 {
-  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "checkTimeoutSec": 600,
+  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "globalSchedulerEnabled": false, "checkTimeoutSec": 600,
   "mergeNeedsApproval": true, "replanOnDone": false, "allowNodeProposals": false,
   "resumeDelaysMs": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],

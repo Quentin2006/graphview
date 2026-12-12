@@ -27,10 +27,11 @@ The sections below are the specification. Where the implementation deliberately 
   This keeps injected secrets out of `git add -A` in every lane clone.
 * **Mount paths:** `~` mount paths are expanded to the host home before being passed to Podman
   and before file-tool roots are computed, so the container path and the host tool path agree.
-* **Integration tests (§11.2):** the real-Podman suite currently covers (1) two lane containers
-  serving port 3000 at once through freshly read host ports and (2) background processes dying
-  with their container. The file-ownership and Finish/Reopen integration cases are not automated;
-  their behavior follows from the rootless `podman run` mount and the Finish implementation.
+* **Integration tests (§11.2):** the real-Podman suite (gated behind `GV_PODMAN_TESTS=1`) covers
+  (1) two lane containers serving port 3000 at once through freshly read host ports, (2) background
+  processes dying with their container, and (3) file ownership is automated: a file created inside
+  the bind-mounted lane directory is owned by the host user. The Finish/Reopen integration case is not
+  automated; its behavior follows from the Finish implementation.
 * **Milestone legacy compatibility:** `scope: "working-tree"` is ignored by graph-PR milestones;
   the old commit-tool candidate logic remains only for replaying pre-existing run states.
   `approve` is a removed field (`loadGraph` drops it); the `mergeNeedsApproval` run setting alone
@@ -292,6 +293,9 @@ In `app/src/shared/validate.ts`, using the existing `checkShape` shape checks:
     must not be a **parent** of any of those absolute protected paths (i.e. the resolved path
     must not be a prefix directory of one). Sibling directories under `/home` (e.g.
     `/home/alice`) are fine for that user's own home; the check is about parents.
+    `/run` (and its legacy alias `/var/run`) is refused at any depth, because it holds host
+    runtime sockets and state (session D-Bus, Wayland, keyring/gnupg agents, podman/libpod):
+    `/run/user/<uid>` and `/var/run/user/<uid>` are rejected too.
   * `mode`: `"ro"` or `"rw"`.
   * `why`: non-empty sentence (trimmed length >= 8, contains at least one space) shown at approval.
   * No two mounts with the same path; a mount that is a strict parent of another mount is

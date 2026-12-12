@@ -5,7 +5,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { basename, join, resolve } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
-import { loadGraph, validateGraph } from "../shared/validate.ts";
+import { loadGraph, stripGlobalRunSettings, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
@@ -27,6 +27,7 @@ import { formatModel, parseModel, type ModelRef, type SettingsService } from "./
 import { humanizeGraphId } from "../shared/graphTitle.ts";
 import { generateGraphTitle, isReservedGraphName, sanitizeName, uniqueName, unreservedSlug } from "./engine/titles.ts";
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
+import { createPushApi, type PushApiDeps } from "./push-api.ts";
 import { SkillStore, skillProposalsPath } from "./skills.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
@@ -101,6 +102,8 @@ export interface AppOptions {
   projects?: Projects;
   /** Providers/settings API (/api/settings, /models, /providers, /logins, /endpoints). Omitted: those routes are not mounted. */
   settings?: SettingsApiDeps;
+  /** Web Push API (/api/push). Omitted: a file-backed store under the config dir. */
+  push?: PushApiDeps;
   /** Skill store; a new SkillStore() (global config dir) is used when omitted. */
   skills?: SkillStore;
   /** Library store; a new LibraryStore() (global config dir) is used when omitted. */
@@ -618,7 +621,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         try { source = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")); }
         catch (e) { return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422); }
         if (!source) return c.json({ errors: ["no such graph"] }, 404);
-        const src = source;
+        const src = stripGlobalRunSettings(source);
         return allocate(async () => {
           const wanted = wantedName ?? (sanitizeName(`${name}-copy`) || `${name}-copy`);
           const newName = uniqueName(wanted, await graphNames());
@@ -710,7 +713,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       let wanted = unreservedSlug(sanitizeName(fromName) || sanitizeName(fromGoal) || "imported-graph");
       return allocate(async () => {
         const newName = uniqueName(wanted, await graphNames());
-        const checked = validateGraph({ ...rec, name: newName });
+        const checked = validateGraph({ ...stripGlobalRunSettings(rec), name: newName });
         if (!checked.ok) return c.json({ errors: checked.errors }, 400);
         const title = humanizeGraphId(newName);
         const destDir = join(projectDir, ".graph", newName);
@@ -1521,6 +1524,32 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     });
 
+    // Stop ONE running node (cooperatively, via the engine's pause machinery); other nodes keep running.
+    api.post("/graphs/:name/nodes/:node/stop", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
+      if (typeof engine.run.stopNode !== "function") return c.json({ errors: ["stopping a node is not available"] }, 409);
+      return keyed(name, async () => {
+        const stopped = await engine.run.stopNode(name, node);
+        return stopped.ok ? c.json({ ok: true, live: await engine.run.runView(name) }) : c.json({ errors: [stopped.error] }, stopped.unknown ? 404 : 409);
+      });
+    });
+
+    // Skip a waiting/held node; dead downstream settles as skipped in the engine.
+    api.post("/graphs/:name/nodes/:node/skip", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
+      if (typeof engine.run.skipNode !== "function") return c.json({ errors: ["skipping a node is not available"] }, 409);
+      return keyed(name, async () => {
+        const skipped = await engine.run.skipNode(name, node);
+        return skipped.ok ? c.json({ ok: true, skipped: skipped.skipped, live: await engine.run.runView(name) }) : c.json({ errors: [skipped.error] }, skipped.unknown ? 404 : 409);
+      });
+    });
+
     // Run from here: reset the node and its transitive downstream to waiting, then start the run (upstream kept).
     api.post("/graphs/:name/nodes/:node/run-from-here", async (c) => {
       const name = c.req.param("name");
@@ -1640,7 +1669,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1676,6 +1705,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   app.use("/api/*", (c, next) => (c.req.method === "POST" && UPLOAD_POST_PATH.test(c.req.path) ? uploadLimit()(c, next) : jsonLimit(c, next)));
 
   const settingsApi = settings ? createSettingsApi(settings) : undefined;
+  const pushApi = createPushApi(push ?? {});
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
@@ -1838,6 +1868,9 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
 
   // Providers, models and settings (only when the server was given a settings service).
   if (settingsApi) app.route("/api", settingsApi);
+
+  // Web Push (design _11 PR3): mounted before the default project's /api so /api/push is global.
+  app.route("/api", pushApi);
 
   // Global skills live in the config dir, under /api/global. They must not share the
   // legacy /api prefix: that is the default project's mount below, so /api/skills there

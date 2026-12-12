@@ -37,6 +37,7 @@ import { buildExportBundle } from "./export.ts";
 import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
 import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
+import { runDoctor, type DoctorSeams } from "./doctor.ts";
 import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
@@ -118,6 +119,8 @@ export interface AppOptions {
   omarchyThemeDir?: string;
   /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
   importFetch?: typeof fetch;
+  /** Command/detector overrides for GET /api/doctor; tests inject stubs so no real binaries run. */
+  doctor?: DoctorSeams;
 }
 
 /** A steering message to a node is at most this long. */
@@ -1782,7 +1785,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1851,6 +1854,20 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
         ...(detection.error ? { error: detection.error } : {}),
       }),
     });
+  });
+
+  // Environment doctor: one report of the tools, paths, project repo and optional services.
+  app.get("/api/doctor", async (c) => {
+    const requested = c.req.query("project");
+    const summary = requested ? (await registry.list()).find((p) => p.id === requested) : undefined;
+    const url = new URL(c.req.url);
+    return c.json(await runDoctor({
+      ...doctor,
+      projectDir: summary?.path ?? projectDir,
+      port: Number(url.port || process.env.PORT || 4317),
+      host: c.req.header("host") ?? url.host,
+      refresh: c.req.query("refresh") === "1",
+    }));
   });
 
   if (settings) setIsolationSettingsProvider(() => settings.settings.isolation());

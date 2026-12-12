@@ -153,13 +153,15 @@ const ASK_OPTION_LABEL_MAX = 120;
 /**
  * Validate ask_user `args.options`. Legacy string ids pass through unvalidated beyond non-empty/unique
  * (branch root ids and old callers may not match the typed id rule); typed {id,label} options must use
- * `^[a-z0-9][a-z0-9-]{0,63}$` ids with non-empty labels of at most 120 chars. At most 8 options in any form.
- * An empty/absent list means "no constraint" (free-text answer), matching the pre-options behaviour.
+ * `^[a-z0-9][a-z0-9-]{0,63}$` ids with non-empty labels of at most 120 chars. At most 8 options in any form,
+ * and at most one may be marked recommended. An empty/absent list means "no constraint" (free-text answer),
+ * matching the pre-options behaviour.
  */
 export function normalizeAskOptions(raw: unknown): { options?: Array<string | AskOption>; error?: string } {
   if (!Array.isArray(raw) || raw.length === 0) return {};
   if (raw.length > ASK_OPTION_MAX) return { error: `ask_user options: at most ${ASK_OPTION_MAX} options are allowed (got ${raw.length}). Retry with fewer options, or none for a free-text question.` };
   const seen = new Set<string>();
+  let recommendedSeen = false;
   const options: Array<string | AskOption> = [];
   for (const o of raw) {
     if (typeof o === "string") {
@@ -181,6 +183,10 @@ export function normalizeAskOptions(raw: unknown): { options?: Array<string | As
       return { error: `ask_user options: option ${JSON.stringify(id)} consequence must be a string of at most 500 characters.` };
     if (recommended !== undefined && typeof recommended !== "boolean")
       return { error: `ask_user options: option ${JSON.stringify(id)} recommended must be a boolean.` };
+    if (recommended === true) {
+      if (recommendedSeen) return { error: `ask_user options: only one option may be marked recommended (option ${JSON.stringify(id)} is a second). Pick a single preferred option and retry.` };
+      recommendedSeen = true;
+    }
     if (seen.has(id)) return { error: `ask_user options: duplicate option id ${JSON.stringify(id)}.` };
     seen.add(id);
     options.push({ id, label, ...(consequence !== undefined ? { consequence } : {}), ...(recommended !== undefined ? { recommended } : {}) });

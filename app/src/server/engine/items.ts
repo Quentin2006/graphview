@@ -78,7 +78,7 @@ const KINDS: Record<string, ToolKind> = {
   propose_graph: "propose", ask_user: "ask", submit_output: "submit",
   inspect_run: "other",
   pause_run: "other", resume_run: "other", edit_graph: "other", restart_node: "other", message_node: "other",
-  release_node: "other", notify_user: "other",
+  release_node: "other", answer_question: "other", notify_user: "other",
 };
 const kindOf = (name: string): ToolKind => KINDS[name] ?? "other";
 
@@ -149,7 +149,7 @@ function summarize(name: string, args: any): string {
     case "pause_run": case "resume_run": return name;
     case "edit_graph": return `edit_graph (${Array.isArray(a.graph?.nodes) ? a.graph.nodes.length : "?"} nodes)`;
     case "restart_node": return `restart_node ${a.node ?? ""}${a.fresh ? " (fresh)" : ""}`;
-    case "message_node": case "release_node": return `${name} ${a.node ?? ""}`;
+    case "message_node": case "release_node": case "answer_question": return `${name} ${a.node ?? ""}`;
     case "notify_user": return `notify_user${a.node ? ` ${a.node}` : ""}`;
     case "inspect_run": return a.node ? `inspect_run ${a.node}` : "inspect_run (all nodes)";
     case "list_skills": return "list_skills";

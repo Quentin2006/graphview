@@ -156,7 +156,7 @@ export type AskOption = {
   label: string;
   /** Short consequence shown beneath the option in decision cards. */
   consequence?: string;
-  /** Architect's preferred option, when it has made a recommendation. */
+  /** The question's preferred option, at most one per question. */
   recommended?: boolean;
 };
 

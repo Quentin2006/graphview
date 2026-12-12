@@ -1390,16 +1390,12 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     const delegateToArchitect = () => void act(async () => {
       const context = `A node is waiting for a decision. Question: ${question.text}\nOptions: ${questionOpts.map((o) => `${o.id}: ${o.label}${o.consequence ? ` — ${o.consequence}` : ""}`).join("; ") || "free-form answer"}. Please choose the best option and explain your reasoning.`;
       await client.architectMessage(graph.name, context, undefined, [question.node]);
-      await client.answer(graph.name, question.node, question.taskId!, "Use your best judgment and proceed with the option that best serves the graph goal.");
-      setAnswer("");
     });
     const requestChanges = () => void act(async () => {
       const reason = changeReason.trim();
       if (!reason) return;
       await client.architectMessage(graph.name, `The user requests changes to this decision. Question: ${question.text}\nRequested changes and reason: ${reason}`, undefined, [question.node]);
-      await client.answer(graph.name, question.node, question.taskId!, `Please revise your proposal based on this user feedback: ${reason}`);
       setChangeReason("");
-      setAnswer("");
     });
     composer = <>
       <div className="card attn">
@@ -1408,7 +1404,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
         <div className="cbody"><Markdown text={question.text} /></div>
         {questionOpts.length > 0 && <div className="pick-options">
           {questionOpts.map((o, i) => <button key={`${o.id}-${i}`} className={`sm decision-option${o.recommended ? " recommended" : ""}`} disabled={busy}
-            onClick={() => sendAnswer(o.id)}><span>{o.label}{o.recommended && <b className="recommend-tag">Architect recommends</b>}</span>{o.consequence && <small>{o.consequence}</small>}</button>)}
+            onClick={() => sendAnswer(o.id)}><span>{o.label}{o.recommended && <b className="recommend-tag">Recommended</b>}</span>{o.consequence && <small>{o.consequence}</small>}</button>)}
         </div>}
         <div className="decision-actions">
           <button className="sm" disabled={busy} onClick={delegateToArchitect}>Let the Architect handle it</button>

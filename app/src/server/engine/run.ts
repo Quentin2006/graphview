@@ -2787,7 +2787,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   const askUser = defineTool({
     name: "ask_user",
-    description: "Ask the user a question and wait for the answer. The question appears in their inbox; the reply comes back as this tool's result. Optional options constrain the reply to one of the given ids: pass at most 8 options, each a string id or an object with id and label; objects may include a short consequence (at most 500 characters) and recommended: true for the Architect's preferred pick. With options, the answer is the chosen id; without them, any text.",
+    description: "Ask the user a question and wait for the answer. The question appears in their inbox; the reply comes back as this tool's result. Optional options constrain the reply to one of the given ids: pass at most 8 options, each a string id or an object with id and label; objects may include a short consequence (at most 500 characters) and recommended: true for a single preferred pick. With options, the answer is the chosen id; without them, any text.",
     parameters: obj({ question: str(), options: opt(arr(union([str(), obj({ id: str(), label: str(), consequence: opt(str()), recommended: opt(bool()) })]))) }),
     replay: "safe",
     execute: async (args, api, context) =>

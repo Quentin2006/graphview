@@ -14,7 +14,7 @@ import { acquireFileLock, LockHeldError } from "./filelock.ts";
 import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
-import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
+import { askOptionIds, createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
 import type { GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
 import { capReport, formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
@@ -507,6 +507,20 @@ Do not write a chat reply for the user unless you need to say something that not
       const r = await run.api.releaseNode(g, String(a.node));
       return r.ok ? { title: `Released node ${a.node}`, details: "", reply: `node ${a.node} continues` } : { error: r.error };
     });
+  const answerQuestionTool = controlTool("answer_question",
+    "Answer a node's parked ask_user question so it continues. When the question has option ids the answer must be exactly one of them; a free-text question accepts any non-empty text. Use inspect_run to see the question and its options.",
+    obj({ node: nodeArg, answer: str({ description: "An option id, or the free-text answer when the question has no options." }), reasoning: reasoningArg }), async (g, a) => {
+      const view = await run.api.runView(g);
+      if (!view) return { error: "this graph has no run yet" };
+      const item = view.inbox.find((i) => i.kind === "question" && i.node === String(a.node) && !i.resolved);
+      if (!item || item.taskId == null) return { error: `node ${a.node} has no open question` };
+      const answer = String(a.answer ?? "").trim();
+      const ids = askOptionIds(item.options);
+      if (ids.length && !ids.includes(answer)) return { error: `answer for node ${a.node} must be one of: ${ids.join(", ")}` };
+      if (!ids.length && !answer) return { error: "answer must not be empty" };
+      if (!(await run.api.answerQuestion(g, String(a.node), item.taskId, answer))) return { error: `the question for node ${a.node} is no longer open` };
+      return { title: `Answered node ${a.node}`, details: answer, reply: `node ${a.node} received the answer` };
+    });
   const notifyUserTool = controlTool("notify_user",
     "Tell the user something they must act on (a problem you cannot fix): adds a needs-you item to the graph's inbox and sends a desktop notification. Use it for raises you cannot resolve.",
     obj({ message: str({ description: "What happened, what you tried, what you need." }), node: opt(str({ description: "The node it is about; default: the node in question." })), reasoning: reasoningArg }), async (g, a) => {
@@ -518,7 +532,7 @@ Do not write a chat reply for the user unless you need to say something that not
 
   const registry = createRegistry();
   // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
-  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
+  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, answerQuestionTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
     ...(opts.skills ? { skills: opts.skills } : {}),

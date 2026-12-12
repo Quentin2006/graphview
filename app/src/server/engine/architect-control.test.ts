@@ -142,6 +142,41 @@ it("the Architect resolves a raise with release_node and the action is logged wi
   });
 });
 
+it("the Architect answers a node's parked question with an option id and with free text", async () => {
+  const t = await setup(graphOf([agent("a", "ASKOPT keep or change?|keep,change; ASK anything else?; WRITE a.txt|ok; SUBMIT", ["a.txt"])]));
+  await t.fixture.start();
+  const first = await t.fixture.inbox("a", "question");
+  let calls = 0;
+  const call = async (args: unknown) => {
+    t.plan("answer_question", args);
+    calls++;
+    await t.fixture.engine.sendMessage(t.architectId, `answer ${calls}`);
+    await until(`turn ${calls} answered`, async () => (await t.fixture.engine.items(t.architectId)).items.filter((i) => i.kind === "ai" && i.text === "Handled.").length >= calls);
+    return t.tool("answer_question");
+  };
+  // A constrained question only accepts one of its option ids.
+  const rejected = await call({ node: "a", answer: "nope", reasoning: "guess" });
+  expect(rejected.status).toBe("error");
+  expect(rejected.result).toContain("must be one of: keep, change");
+  expect((await t.fixture.view()).inbox.find((i) => i.id === first.id)?.resolved).toBe(false);
+  const accepted = await call({ node: "a", answer: "keep", reasoning: "keep the plan" });
+  expect(accepted.status).toBe("done");
+  // The next question has no options, so it takes typed text; empty text is refused.
+  const second = await t.fixture.inbox("a", "question", first.id);
+  expect(second.text).toBe("anything else?");
+  const empty = await call({ node: "a", answer: "  ", reasoning: "nothing" });
+  expect(empty.status).toBe("error");
+  expect(empty.result).toContain("must not be empty");
+  const typed = await call({ node: "a", answer: "go ahead", reasoning: "proceed" });
+  expect(typed.status).toBe("done");
+  expect((await t.fixture.done()).status).toBe("done");
+  const run = await t.fixture.view();
+  expect(run.actions!.map((a) => [a.tool, a.title, a.details])).toEqual([
+    ["answer_question", "Answered node a", "keep"],
+    ["answer_question", "Answered node a", "go ahead"],
+  ]);
+});
+
 it("edit_graph rejects a changed goal and leaves graph.json and the log alone", async () => {
   const graph = graphOf([agent("a", "ASK keep going"), fine()]);
   const t = await setup(graph);

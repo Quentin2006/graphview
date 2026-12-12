@@ -88,21 +88,23 @@ describe("NodePanel answer draft", () => {
     expect(textarea().value).toBe("");
   });
 
-  it("shows consequences and recommendation, and delegates through Architect plus answer endpoints", async () => {
+  it("shows consequences and a recommendation, and delegates to the Architect without answering the node", async () => {
     await act(async () => {
       root!.render(createElement(NodePanel, {
         client, graph, node, status: "failed", live: null,
         inbox: [{ ...question, options: [{ id: "keep", label: "Keep plan", consequence: "Fastest", recommended: true }] }], onAction: noop, onBack: noop,
       }));
     });
-    expect(container!.textContent).toContain("Architect recommends");
+    expect(container!.textContent).toContain("Recommended");
+    expect(container!.textContent).not.toContain("Architect recommends");
     expect(container!.textContent).toContain("Fastest");
     await click(button("Let the Architect handle it")!);
     expect(architectMessage).toHaveBeenCalledWith("graph", expect.stringContaining("Which one?"), undefined, ["ask"]);
-    expect(answer).toHaveBeenCalledWith("graph", "ask", 7, expect.stringContaining("Use your best judgment"));
+    // A constrained question only accepts an option id, so the node stays parked until the Architect answers it.
+    expect(answer).not.toHaveBeenCalled();
   });
 
-  it("sends a reasoned change request to Architect and resumes the waiting node with that reason", async () => {
+  it("sends a reasoned change request to the Architect without answering the node", async () => {
     await act(async () => {
       root!.render(createElement(NodePanel, {
         client, graph, node, status: "failed", live: null,
@@ -113,6 +115,6 @@ describe("NodePanel answer draft", () => {
     await type(reason, "Keep the interface accessible");
     await click(button("Send feedback")!);
     expect(architectMessage).toHaveBeenCalledWith("graph", expect.stringContaining("Keep the interface accessible"), undefined, ["ask"]);
-    expect(answer).toHaveBeenCalledWith("graph", "ask", 7, expect.stringContaining("Keep the interface accessible"));
+    expect(answer).not.toHaveBeenCalled();
   });
 });

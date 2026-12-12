@@ -205,7 +205,7 @@ describe("JSON schemas vs code", () => {
     const perKind: Record<string, Record<string, unknown>> = {
       agent: {},
       condition: { kind: "condition", prompt: "", output: { files: [], summary: true },
-        condition: { routes: [{ name: "yes-route", description: "yes" }], default: "yes-route" } },
+        condition: { routes: [{ name: "yes-route", description: "yes" }, { name: "no-route", description: "no" }], default: "yes-route" } },
       join: { kind: "join", prompt: "", output: { files: [], summary: true } },
       milestone: { kind: "milestone", prompt: "", output: { files: [], summary: true } },
       subgraph: { kind: "subgraph", prompt: "", output: { files: [], summary: true },

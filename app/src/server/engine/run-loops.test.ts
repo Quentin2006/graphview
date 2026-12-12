@@ -12,6 +12,10 @@ import type { Graph, GraphNode } from "../../shared/types.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { setRunSettings } from "./settings.ts";
 
+// A whole engine run (start, model passes, loop re-prompt, compaction, publish) can take far
+// longer than a few seconds on a loaded CI runner, so every wait shares one generous budget.
+const RUN_WAIT = { timeout: 30_000 } as const;
+
 let engine: Engine | undefined;
 const tempDirs: string[] = [];
 afterEach(async () => {
@@ -115,7 +119,7 @@ it("loops in a real lane, compacts before re-prompting, and takes the forward ro
   const events: string[] = [];
   const { run, view } = await setup(loop, runModel(events), true);
   expect((await run.startRun(loop.name)).ok).toBe(true);
-  await vi.waitFor(async () => expect(await view()).toMatchObject({ status: "done" }), { timeout: 3_000 });
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ status: "done" }), RUN_WAIT);
   const v = (await view())!;
   expect(v.nodes.gate).toMatchObject({ status: "done", route: "pass", routeReason: "Ready", loopPasses: { build: 1 } });
   expect(v.nodes.build.lane).toBe(v.nodes.gate.lane);
@@ -123,6 +127,32 @@ it("loops in a real lane, compacts before re-prompting, and takes the forward ro
   expect(v.nodes.publish.status).toBe("done");
   expect(events.indexOf("compact")).toBeGreaterThan(events.indexOf("gate:first"));
   expect(events.indexOf("build:loop")).toBeGreaterThan(events.indexOf("compact"));
+});
+
+it("waits out a slow model pass instead of timing out after three seconds", { timeout: 30_000 }, async () => {
+  const graph: Graph = { ...loop, name: "slow", nodes: [agent("build"), agent("review")], edges: [
+    { label: "", from: "build", to: "review" },
+  ] };
+  let releaseSlow: (() => void) | undefined;
+  const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+  const { run, view } = await setup(graph, async ({ messages }) => {
+    const sys = getSystemMessageText(messages.find((m) => m.role === "system")! as any);
+    const id = /Role: (\w+)/.exec(sys)?.[1] ?? "";
+    const user = messages.findLastIndex((m) => m.role === "user");
+    const tail = messages.slice(user + 1).filter((m) => m.role === "toolResult");
+    // Hold review's first pass until the wait below has started, then take longer than 3s.
+    if (id === "review" && !tail.length) {
+      await slowGate;
+      await new Promise((resolve) => setTimeout(resolve, 3_200));
+    }
+    if (!tail.length) return call("write", { path: `${id}.txt`, content: "ok" });
+    if (tail.length === 1) return call("submit_output", { files: [`${id}.txt`], summary: id });
+    return fauxAssistantMessage("Done.");
+  });
+  expect((await run.startRun(graph.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: { build: { status: "done" } } }), RUN_WAIT);
+  releaseSlow!();
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ status: "done" }), RUN_WAIT);
 });
 
 it("takes a forward edge that shares a looping route instead of dropping it", async () => {
@@ -138,7 +168,7 @@ it("takes a forward edge that shares a looping route instead of dropping it", as
   // The loop keeps going to the budget, but the forward branch must have run from the first pass.
   await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
     gate: { status: "held", loopPasses: { build: 2 } }, publish: { status: "done" },
-  } }), { timeout: 3_000 });
+  } }), RUN_WAIT);
 });
 
 it("resets a deferred loop when a graph edit removes its forward target", async () => {
@@ -161,7 +191,7 @@ it("resets a deferred loop when a graph edit removes its forward target", async 
   // Deferred: gate is done with its route live, publish cannot start (park is still asking).
   await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
     gate: { status: "done", route: "again", loopPasses: { build: 1 } }, publish: { status: "waiting" },
-  } }), { timeout: 10_000 });
+  } }), RUN_WAIT);
   // A graph edit drops the forward target mid-run: the deferred reset must still complete.
   const saved = JSON.parse(readFileSync(join(projectDir, ".graph", graph.name, "graph.json"), "utf8"));
   writeFileSync(join(projectDir, ".graph", graph.name, "graph.json"), JSON.stringify({
@@ -173,7 +203,7 @@ it("resets a deferred loop when a graph edit removes its forward target", async 
   // Gate leaves done and loops to the budget instead of staying done with a pending reset forever.
   await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
     gate: { status: "held", loopPasses: { build: 2 } },
-  } }), { timeout: 15_000 });
+  } }), RUN_WAIT);
   expect((await view())!.nodes.publish).toBeUndefined();
   expect((await view())!.inbox.filter((i) => !i.resolved && i.kind === "raise")).toMatchObject([{ reason: "loop-exhausted", node: "gate" }]);
 });
@@ -191,7 +221,7 @@ it("does not fire the node_done hook for a deferred loop reset", async () => {
   expect((await run.startRun(graph.name)).ok).toBe(true);
   await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
     gate: { status: "held", loopPasses: { build: 2 } }, publish: { status: "done" },
-  } }), { timeout: 10_000 });
+  } }), RUN_WAIT);
   const payloads = readFileSync(join(projectDir, "node-done.log"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   // The deferred markDone is not a terminal completion: no node_done for gate, while real ones still fire.
   expect(payloads.filter((p) => p.node === "gate")).toEqual([]);
@@ -211,7 +241,7 @@ it("holds at loopBudget (ignoring raiseAfter) and raises again on the next pass 
   await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
     gate: { status: "held", loopPasses: { build: 2 } }, build: { status: "done" },
     review: { status: "done" }, independent: { status: "done" }, publish: { status: "waiting" },
-  } }), { timeout: 3_000 });
+  } }), RUN_WAIT);
   expect((await view())!.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", reason: "loop-exhausted", node: "gate" }]);
   expect(events.indexOf("independent:first")).toBeGreaterThan(events.indexOf("gate:first"));
   await fixture.restart();
@@ -220,13 +250,13 @@ it("holds at loopBudget (ignoring raiseAfter) and raises again on the next pass 
   // Pass 3 (gate route 3) loops again, so it must raise again rather than run uncapped past the budget.
   await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
     gate: { status: "held", loopPasses: { build: 3 } }, publish: { status: "waiting" },
-  } }), { timeout: 3_000 });
+  } }), RUN_WAIT);
   expect((await view())!.inbox.filter((i) => i.reason === "loop-exhausted" && !i.resolved)).toHaveLength(1);
   expect((await fixture.run.retryNode(graph.name, "gate")).ok).toBe(true);
   // Route 4 passes forward and finishes with the count intact.
   await vi.waitFor(async () => expect(await view()).toMatchObject({ status: "done", nodes: {
     gate: { status: "done", route: "pass", loopPasses: { build: 3 } }, publish: { status: "done" },
-  } }), { timeout: 3_000 });
+  } }), RUN_WAIT);
 });
 
 it("raises on the next pass after loopBudget is lowered mid-run below the existing count", async () => {
@@ -243,7 +273,7 @@ it("raises on the next pass after loopBudget is lowered mid-run below the existi
   expect((await fixture.run.startRun(loop.name)).ok).toBe(true);
   await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
     gate: { status: "held", loopPasses: { build: 2 } }, publish: { status: "waiting" },
-  } }), { timeout: 3_000 });
+  } }), RUN_WAIT);
   expect((await view())!.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", reason: "loop-exhausted", node: "gate" }]);
 });
 
@@ -255,12 +285,12 @@ it("runFromNode clears loop raise counters and handoff state so the re-run start
   expect((await fixture.run.startRun(loop.name)).ok).toBe(true);
   await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
     gate: { status: "held", loopPasses: { build: 2 } },
-  } }), { timeout: 3_000 });
+  } }), RUN_WAIT);
   const ran = await fixture.run.runFromNode(loop.name, "build");
   expect(ran).toMatchObject({ ok: true, reset: ["build", "review", "gate", "publish"] });
   // runFromNode resolves the old raise; the next one must come after two more passes, not one.
   await vi.waitFor(async () => expect((await view())!.inbox.filter((i) =>
-    i.kind === "raise" && i.reason === "loop-exhausted" && !i.resolved)).toHaveLength(1), { timeout: 3_000 });
+    i.kind === "raise" && i.reason === "loop-exhausted" && !i.resolved)).toHaveLength(1), RUN_WAIT);
   expect((await view())!.nodes.gate.loopPasses).toEqual({ build: 2 });
 });
 
@@ -281,7 +311,7 @@ it("uses the condition model override and rejects write and submit_output", asyn
     return fauxAssistantMessage("Done.");
   });
   expect((await run.startRun(graph.name)).ok).toBe(true);
-  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: { gate: { status: "done", route: "pass" } } }), { timeout: 3_000 });
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: { gate: { status: "done", route: "pass" } } }), RUN_WAIT);
   expect(existsSync(join(projectDir, "should-not-exist.txt"))).toBe(false);
   const items = (await engine!.items((await view())!.nodes.gate.conversationId!)).items;
   for (const name of ["write", "submit_output"]) expect(items).toContainEqual(expect.objectContaining({ kind: "tool", name, status: "error" }));
@@ -309,7 +339,7 @@ it("re-prompts a failing check within the same attempt and uses live settings to
   expect((await run.startRun(graph.name)).ok).toBe(true);
   await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
     build: { status: "held", attempt: 1, checkFailures: 2 }, independent: { status: "done" },
-  } }), { timeout: 3_000 });
+  } }), RUN_WAIT);
   expect(continuations).toBe(1);
   expect((await view())!.inbox).toMatchObject([{ kind: "raise", node: "build", reason: "check-failed" }]);
 });
@@ -325,7 +355,7 @@ it("stops at the live maxAttempts and feeds the desktop notification snapshot", 
   expect((await run.startRun(graph.name)).ok).toBe(true);
   await vi.waitFor(async () => expect(await view()).toMatchObject({ status: "attention", nodes: {
     build: { status: "needs-user", attempt: 2, maxAttempts: 2 },
-  } }), { timeout: 3_000 });
+  } }), RUN_WAIT);
   expect(calls).toBe(2);
   expect((await view())!.inbox).toMatchObject([{ kind: "raise", node: "build", reason: "max-attempts", resolved: false }]);
   const [listing] = await (await app.request("/api/graphs")).json() as Omit<GraphSnapshot, "key" | "failed">[];

@@ -176,6 +176,9 @@ export const RUN_NUMBER_SPECS = {
   toolResultChars: { default: 4000, min: 100, max: 500_000, unit: "chars", label: "Timeline: tool result length" },
   commandChars: { default: 2000, min: 100, max: 100_000, unit: "chars", label: "Timeline: shell command length" },
   diffSourceChars: { default: 300_000, min: 1_000, max: 10_000_000, unit: "chars", label: "Timeline: largest file diffed" },
+  // browser verification (output.verify)
+  verifyTimeoutSec: { default: 60, min: 5, max: 300, unit: "seconds", label: "Browser verify: capture timeout" },
+  verifyKeepPerNode: { default: 10, min: 1, max: 100, label: "Browser verify: evidence kept per node" },
   // uploads (screenshots)
   uploadMaxBytes: { default: 8 * 1024 * 1024, min: 1024, max: 100 * 1024 * 1024, unit: "bytes", label: "Screenshot upload: max size" },
   maxAttachments: { default: 5, min: 1, max: 20, label: "Screenshots per Architect message" },
@@ -214,13 +217,17 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   replanOnDone: boolean;
   /** Agent nodes may propose new nodes (the Architect still adopts them). */
   allowNodeProposals: boolean;
+  /** Admit new nodes through the server-wide scheduler. Off preserves legacy per-graph admission. */
+  globalSchedulerEnabled: boolean;
   /** Delay before each automatic resume after a crash or rate limit; its length is the number of resumes. */
   resumeDelaysMs: number[];
   /** Container ports published to the host (127.0.0.1, random host port). */
   publishedPorts: number[];
+  /** Run Postgres/Redis sidecars for graphs that declare services. Default false in PR1. */
+  serviceSidecars: boolean;
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "resumeDelaysMs", "publishedPorts"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
@@ -228,17 +235,20 @@ export function defaultRunSettings(): RunSettings {
   out.mergeNeedsApproval = true;
   out.replanOnDone = false;
   out.allowNodeProposals = false;
+  out.globalSchedulerEnabled = false;
   out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
   out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
+  out.serviceSidecars = false;
   return out as unknown as RunSettings;
 }
 
 /** Run settings whose value is a boolean. */
-export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals"];
+export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled"];
 
 /** Why `value` is not a valid value of run setting `key`, or null. */
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {
   if ((RUN_BOOLEAN_KEYS as readonly string[]).includes(key)) return typeof value === "boolean" ? null : `${key} must be true or false`;
+  if (key === "serviceSidecars") return typeof value === "boolean" ? null : `${key} must be true or false`;
   if (key === "resumeDelaysMs") {
     const b = RESUME_DELAYS_BOUNDS;
     if (!Array.isArray(value) || value.length < b.minCount || value.length > b.maxCount || value.some((n) => !Number.isInteger(n) || n < b.min || n > b.max))
@@ -283,9 +293,11 @@ export interface ModelSettings {
   defaultNodeModel: ModelRefString | null;
   titleModel: ModelRefString | null;
   subagentModel: ModelRefString | null;
+  /** The vision judge of browser verification (falls back to the node, then the Architect model). */
+  verifyModel: ModelRefString | null;
 }
 export type ModelRole = keyof ModelSettings;
-export const MODEL_ROLES: readonly ModelRole[] = ["architectModel", "defaultNodeModel", "titleModel", "subagentModel"];
+export const MODEL_ROLES: readonly ModelRole[] = ["architectModel", "defaultNodeModel", "titleModel", "subagentModel", "verifyModel"];
 
 /**
  * GET /settings. `effective` is what each role resolves to right now (null when no model is configured).
@@ -320,6 +332,7 @@ export interface SettingsPatch extends Partial<IsolationSettings> {
   defaultNodeModel?: ModelRefString | null;
   titleModel?: ModelRefString | null;
   subagentModel?: ModelRefString | null;
+  verifyModel?: ModelRefString | null;
 }
 
 /** GET /podman/status: cached availability plus setup instructions when missing. */

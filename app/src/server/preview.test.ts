@@ -9,7 +9,7 @@ import { createApp } from "./app.ts";
 import type { Engine } from "./engine/engine.ts";
 import { projectId } from "./engine/paths.ts";
 import { normalizeNodeRec } from "./engine/run.ts";
-import { PREVIEW_CSP, PREVIEW_MAX_BYTES } from "./preview.ts";
+import { PREVIEW_CSP, PREVIEW_MAX_BYTES, readPreviewFile } from "./preview.ts";
 
 let dir: string;
 let outside: string;
@@ -104,6 +104,47 @@ describe("preview route (project dir roots, no engine)", () => {
       expect(((await res.json()) as any).errors[0]).toMatch(/escapes/);
     }
   });
+
+  // Regression (Q-165): swapping sub/ for an outside symlink mid-request must never serve outside.
+  it("never serves outside content when a subdir is swapped for a symlink mid-request", async () => {
+    const { rename, symlink, unlink } = await import("node:fs/promises");
+    writeFileSync(join(outside, "page.html"), "<p>OUTSIDE</p>");
+    const sub = join(dir, "sub");
+    const parked = join(dir, "parked-sub");
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    let stop = false;
+    const swapper = (async () => {
+      while (!stop) {
+        try {
+          await sleep(2);
+          await rename(sub, parked);
+          await symlink(outside, sub, "dir");
+          await sleep(2);
+          await unlink(sub);
+          await rename(parked, sub);
+        } catch { /* inverse steps still run on the next pass */ }
+      }
+    })();
+    try {
+      const seen: string[] = [];
+      const pending: Promise<void>[] = [];
+      const until = Date.now() + 2500;
+      while (Date.now() < until) {
+        pending.push(readPreviewFile([dir], "sub/page.html").then((out) => {
+          seen.push(out.ok ? out.bytes.toString() : `status:${out.status}`);
+        }));
+        await sleep(1);
+      }
+      await Promise.all(pending);
+      expect(seen.some((s) => s.includes("OUTSIDE"))).toBe(false);
+      expect(seen.some((s) => s.includes("nested"))).toBe(true);
+    } finally {
+      stop = true;
+      await swapper;
+      await unlink(sub).catch(() => {});
+      await rename(parked, sub).catch(() => {});
+    }
+  }, 30_000);
 
   it("serves a symlink that stays inside the root", async () => {
     symlinkSync(join(dir, "index.html"), join(dir, "alias.html"));

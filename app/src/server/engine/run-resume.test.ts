@@ -42,6 +42,7 @@ function flakyModels(failFirst = 0, errorText: string | string[] = CONNECT_TIMEO
   const models = createModels();
   models.setProvider(faux.provider);
   let calls = 0;
+  let routeOverride: string | undefined;
   let failed = 0;
   const textOf = (c: unknown): string => typeof c === "string" ? c : Array.isArray(c)
     ? c.map((p: any) => (p?.type === "text" ? p.text : "")).join("") : "";
@@ -75,6 +76,10 @@ function flakyModels(failFirst = 0, errorText: string | string[] = CONNECT_TIMEO
     if (action?.startsWith("BASH ")) return fauxAssistantMessage(fauxToolCall("bash", { command: action.slice(5) }), { stopReason: "toolUse" });
     if (action === "HANG") return new Promise<any>((resolve) => { setTimeout(() => resolve(fauxAssistantMessage(fauxToolCall("submit_output", { files, summary: "done" }), { stopReason: "toolUse" })), 3_000); });
     if (action === "APPROVE") return fauxAssistantMessage(fauxToolCall("submit_output", { files: [], summary: "Looks good", verdict: "approve" }), { stopReason: "toolUse" });
+    if (action?.startsWith("SUBMIT_ROUTE ")) {
+      const tail = msgs.slice(msgs.findLastIndex((m) => m.role === "user") + 1).filter((m) => m.role === "toolResult");
+      if (!tail.length) return fauxAssistantMessage(fauxToolCall("submit_route", { route: routeOverride ?? action.slice(13).trim(), reason: "test route" }), { stopReason: "toolUse" });
+    }
     return fauxAssistantMessage("idle.");
   };
   faux.appendResponses(Array.from({ length: 2000 }, () => reply as any));
@@ -83,7 +88,7 @@ function flakyModels(failFirst = 0, errorText: string | string[] = CONNECT_TIMEO
   models.setProvider(other.provider);
   other.appendResponses(Array.from({ length: 2000 }, () => reply as any));
   const m = faux.getModel();
-  return { models, model: { provider: m.provider, modelId: m.id }, otherModel: { provider: other.getModel().provider, modelId: other.getModel().id }, state: () => calls };
+  return { models, model: { provider: m.provider, modelId: m.id }, otherModel: { provider: other.getModel().provider, modelId: other.getModel().id }, state: () => calls, setRoute: (route?: string) => { routeOverride = route; } };
 }
 
 let dir: string, dataDir: string;
@@ -783,6 +788,146 @@ describe("node conversation resume", () => {
     expect(res.body.reset).toEqual([]);
     const done = await waitDone("g");
     expect(done.nodes.a).toMatchObject({ status: "done", attempt: 1 });
+  }, 60_000);
+
+  it("stop stops ONE running node (others untouched), it stays stopped until retry, and the action is logged", async () => {
+    const graph = graphOf([
+      agent("a", "BASH sleep 3; WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ]);
+    graph.edges = [{ from: "a", to: "b", label: "a.txt" }];
+    await setup(graph);
+    expect((await post("/api/graphs/g/nodes/nope/stop", {})).status).toBe(404);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("a running", async () => (await view("g"))?.nodes.a?.status === "running" ? true : null);
+    expect((await post("/api/graphs/g/nodes/a/stop", {})).status).toBe(200);
+    const stopped = (await view("g"))!;
+    expect(stopped.nodes.a).toMatchObject({ status: "waiting", stopped: true });
+    expect(stopped.nodes.b.status).toBe("waiting");
+    expect(stopped.actions).toEqual(expect.arrayContaining([expect.objectContaining({ tool: "stop_node", title: "Stopped node a" })]));
+    // Not restarted by the still-running scheduler, and not stoppable twice.
+    await sleep(400);
+    expect((await view("g"))?.nodes.a).toMatchObject({ status: "waiting", stopped: true });
+    expect((await post("/api/graphs/g/nodes/a/stop", {})).status).toBe(409);
+    expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.b.status).toBe("done");
+    expect((await post("/api/graphs/g/nodes/a/stop", {})).status).toBe(409);
+    expect((await post("/api/graphs/g/nodes/a/skip", {})).status).toBe(409);
+  }, 60_000);
+
+  it("two running nodes: stopping one keeps the other running and the run stays running, until retry finishes both", async () => {
+    const graph = graphOf([
+      agent("a", "BASH sleep 3; WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "BASH sleep 5; WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ], 2);
+    await setup(graph);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("both running", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.b?.status === "running" ? true : null;
+    });
+    expect((await post("/api/graphs/g/nodes/a/stop", {})).status).toBe(200);
+    await sleep(500);
+    const mid = (await view("g"))!;
+    expect(mid.status).toBe("running");
+    expect(mid.nodes.a).toMatchObject({ status: "waiting", stopped: true });
+    expect(mid.nodes.b.status).toBe("running");
+    expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.status).toBe("done");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.b.status).toBe("done");
+  }, 60_000);
+
+  it("resume run after stopping the last running node clears stopped and finishes (finding 1)", async () => {
+    const graph = graphOf([
+      agent("a", "BASH sleep 3; WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ]);
+    graph.edges = [{ from: "a", to: "b", label: "a.txt" }];
+    await setup(graph);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("a running", async () => (await view("g"))?.nodes.a?.status === "running" ? true : null);
+    expect((await post("/api/graphs/g/nodes/a/stop", {})).status).toBe(200);
+    const attention = await waitDone("g");
+    expect(attention.status).toBe("attention");
+    expect(attention.nodes.a).toMatchObject({ status: "waiting", stopped: true });
+    // Run-level Resume (POST /run), not per-node Retry, must clear the stopped flag.
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.status).toBe("done");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.stopped).toBeFalsy();
+    expect(done.nodes.b.status).toBe("done");
+  }, 60_000);
+
+  it("route-skip settle and reopen clear stopped: a stopped branch node re-routed away settles skipped unstopped, and re-routed back runs again (finding 2)", async () => {
+    const cond = {
+      ...agent("c", "SUBMIT_ROUTE yes", []),
+      kind: "condition" as const,
+      condition: { routes: [{ name: "yes", description: "take w" }, { name: "no", description: "take z" }], default: "no" },
+    };
+    const graph = graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      cond,
+      agent("w", "BASH sleep 3; WRITE w.txt|W; SUBMIT; BASH sleep 3; WRITE w.txt|W; SUBMIT", ["w.txt"]),
+      agent("z", "WRITE z.txt|Z; SUBMIT", ["z.txt"]),
+    ]);
+    graph.edges = [
+      { from: "a", to: "c", label: "a.txt" },
+      { from: "c", to: "w", label: "w.txt", route: "yes" },
+      { from: "c", to: "z", label: "z.txt", route: "no" },
+    ];
+    await setup(graph);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("w running", async () => (await view("g"))?.nodes.w?.status === "running" ? true : null);
+    expect((await post("/api/graphs/g/nodes/w/stop", {})).status).toBe(200);
+    expect((await view("g"))?.nodes.w).toMatchObject({ status: "waiting", stopped: true });
+    // Retry the condition (fresh conversation, routed the other way): the scheduler route-skip settles w.
+    flaky.setRoute("no");
+    expect((await post("/api/graphs/g/nodes/c/retry", { fresh: true })).status).toBe(200);
+    const skipped = await until("w route-skipped and z done", async () => {
+      const v = await view("g");
+      return v?.nodes.w?.status === "skipped" && v.nodes.z?.status === "done" ? v : null;
+    });
+    expect(skipped.nodes.w.stopped).toBeFalsy();
+    expect(skipped.nodes.z.status).toBe("done");
+    // Retry the condition back to w's route: reopenSkipped reopens w and it must be startable.
+    flaky.setRoute("yes");
+    expect((await post("/api/graphs/g/nodes/c/retry", { fresh: true })).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.status).toBe("done");
+    expect(done.nodes.w.status).toBe("done");
+    expect(done.nodes.w.stopped).toBeFalsy();
+    expect(done.nodes.z.status).toBe("done");
+  }, 60_000);
+
+  it("skip skips a waiting node and propagates skipped down the branch, logged in actions", async () => {
+    const graph = graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "BASH sleep 3; WRITE b.txt|B; SUBMIT", ["b.txt"]),
+      agent("c", "WRITE c.txt|C; SUBMIT", ["c.txt"]),
+    ]);
+    graph.edges = [{ from: "a", to: "b", label: "a.txt" }, { from: "b", to: "c", label: "b.txt" }];
+    await setup(graph);
+    expect((await post("/api/graphs/g/nodes/nope/skip", {})).status).toBe(404);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("b running", async () => (await view("g"))?.nodes.b?.status === "running" ? true : null);
+    // A running node cannot be skipped (stop it first).
+    expect((await post("/api/graphs/g/nodes/b/skip", {})).status).toBe(409);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    const res = await post("/api/graphs/g/nodes/b/skip", {});
+    expect(res.status).toBe(200);
+    expect(res.body.skipped).toEqual(["b", "c"]);
+    const v = (await view("g"))!;
+    expect(v.nodes.a.status).toBe("done");
+    expect(v.nodes.b).toMatchObject({ status: "skipped" });
+    expect(v.nodes.b.summary).toMatch(/user skipped/);
+    expect(v.nodes.c).toMatchObject({ status: "skipped" });
+    expect(v.actions).toEqual(expect.arrayContaining([expect.objectContaining({ tool: "skip_node", title: "Skipped node b" })]));
+    expect((await post("/api/graphs/g/nodes/b/skip", {})).status).toBe(409);
   }, 60_000);
 
   it("a transient milestone review error resumes in the visible conversation and delivers only once", async () => {

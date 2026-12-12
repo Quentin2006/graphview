@@ -71,6 +71,8 @@ describe("browseDir", () => {
     expect(top.path).toBe("/");
     expect(top.parent).toBeNull();
     // Some top-level entries are symlinks elsewhere (/bin) or unreadable (/boot); use a real, readable one.
+    // Browsing every entry makes the test depend on the size and speed of the real root, which timed out
+    // under CI load: one readable entry is enough to prove a root-level dir's parent is "/".
     let checked = 0;
     for (const e of top.entries) {
       if (realpathSync(e.path) !== e.path) continue;
@@ -78,6 +80,7 @@ describe("browseDir", () => {
       if (!out.ok) continue;
       expect(out.result.parent).toBe("/");
       checked++;
+      break;
     }
     expect(checked).toBeGreaterThan(0);
   });

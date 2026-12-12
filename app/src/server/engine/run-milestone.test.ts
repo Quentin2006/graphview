@@ -85,11 +85,11 @@ it("checks the reviewed tree and re-prompts the milestone before raising at the 
 });
 
 it("raises a changes verdict once and rejects retry or Start fresh against an unchanged diff", async () => {
-  fixture = deliveryFixture(withReview(milestone("m", "changes", "Add the missing tests")));
+  fixture = deliveryFixture(withReview(milestone("m", "changes", "C2: Add the missing tests")));
   await fixture.open();
   await fixture.start();
   const raised = await fixture.inbox("m", "raise");
-  expect(raised).toMatchObject({ reason: "changes-requested", text: "Add the missing tests" });
+  expect(raised).toMatchObject({ reason: "changes-requested", text: "C2: Add the missing tests" });
   expect((await fixture.done()).nodes.m.status).toBe("held");
   for (const fresh of [false, true, false]) expect((await fixture.post("/nodes/m/retry", { fresh })).status).toBe(409);
   await fixture.close();
@@ -99,6 +99,18 @@ it("raises a changes verdict once and rejects retry or Start fresh against an un
   expect(run.nodes.m.conversationId).toBe(raised.conversationId);
   expect(run.inbox.filter((i) => i.kind === "raise")).toEqual([raised]);
   expect(existsSync(join(fixture.repo, "a.txt"))).toBe(false);
+});
+
+it("rejects a changes verdict that cites no review contract clause, then accepts a cited one", async () => {
+  const m = milestone("m");
+  m.prompt = "DIRECTIVE: VERDICT changes|missing citation; VERDICT changes|C2: cite the contract";
+  fixture = deliveryFixture(withReview(m));
+  await fixture.open();
+  await fixture.start();
+  const raised = await fixture.inbox("m", "raise");
+  expect(raised).toMatchObject({ reason: "changes-requested", text: "C2: cite the contract" });
+  const items = (await fixture.engine.items(raised.conversationId)).items;
+  expect(items.some((i) => JSON.stringify(i).includes("must cite a review contract clause"))).toBe(true);
 });
 
 it("pausing a milestone with a parked approval cannot leave a dead verdict or approval wait", async () => {
@@ -163,7 +175,7 @@ it("waits for unrelated ungated work and reviews it in the same graph diff", asy
 });
 
 it("re-reviews only after a repaired upstream lane changes the patch", async () => {
-  fixture = deliveryFixture(withReview(milestone("m", "changes", "Add the missing tests")));
+  fixture = deliveryFixture(withReview(milestone("m", "changes", "C2: Add the missing tests")));
   await fixture.open(); await fixture.start();
   const first = await fixture.inbox("m", "raise");
   const done = await fixture.done();
@@ -179,6 +191,21 @@ it("re-reviews only after a repaired upstream lane changes the patch", async () 
   const items = (await fixture.engine.items(second.conversationId)).items;
   const user = items.find((i) => i.kind === "user");
   expect(user && "text" in user && user.text).toContain("+added tests");
+
+  // Round 2: repair again. The third review is told both prior rounds and escalates to the user.
+  writeFileSync(join(lane, "test2.txt"), "more tests");
+  fixture.git(["add", "test2.txt"], lane);
+  fixture.git(["commit", "-qm", "Add more tests"], lane);
+  fixture.git(["fetch", lane, `${branch}:${branch}`]);
+  expect((await fixture.post("/nodes/m/retry")).status).toBe(200);
+  const third = await fixture.inbox("m", "raise", second.id);
+  expect(third.text).toContain("Escalated");
+  expect(third.text).toContain("Round 1: C2: Add the missing tests");
+  expect(third.text).toContain("Round 2: C2: Add the missing tests");
+  expect(third.to).toBe("user");
+  const thirdUser = (await fixture.engine.items(third.conversationId)).items.find((i) => i.kind === "user");
+  expect(thirdUser && "text" in thirdUser && thirdUser.text).toContain("# Prior review rounds");
+  expect(thirdUser && "text" in thirdUser && thirdUser.text).toContain("Round 2: C2: Add the missing tests");
 });
 
 it("resolves a milestone-parent merge conflict in a parked resolver worktree, then reviews", async () => {

@@ -20,6 +20,7 @@ export const Icon = {
   FolderPlus: () => <Svg><path d="M1.8 4.6c0-.7.5-1.2 1.2-1.2h3l1.4 1.6H13c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2V4.6Z" /><path d="M8 7.4v3.2M6.4 9h3.2" /></Svg>,
   Trash: () => <Svg><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.2c0 .4.4.8.8.8h4.2c.4 0 .8-.4.8-.8l.6-8.2M6.8 7v3.8M9.2 7v3.8" /></Svg>,
   X: () => <Svg><path d="m4 4 8 8M12 4l-8 8" /></Svg>,
+  External: () => <Svg><path d="M9.2 2.8H13v3.8M12.8 3.2 7.4 8.6M6.4 4H3.8c-.6 0-1 .4-1 1v7.2c0 .6.4 1 1 1h7.2c.6 0 1-.4 1-1V9.6" /></Svg>,
   Play: () => <Svg><path d="M5 3.2v9.6L12.5 8 5 3.2Z" /></Svg>,
   Pause: () => <Svg><path d="M5.5 3.5v9M10.5 3.5v9" /></Svg>,
   Check: () => <Svg><path d="m3 8.5 3.2 3.2L13 5" /></Svg>,
@@ -513,12 +514,17 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
   };
   const pickSnooze = (iso: string) => { setSnoozeOpen(false); setMenuOpen(false); void updateMeta({ snoozeUntil: iso }); };
   const startRename = () => { setDraftTitle(title); renameDoneRef.current = false; setRenaming(true); };
-  const finishRenameInput = (commit: boolean) => {
+  const finishRenameInput = (commit: boolean, restoreFocus = false) => {
     if (renameDoneRef.current) return;
     renameDoneRef.current = true;
     const next = draftTitle.trim();
     setRenaming(false);
-    requestAnimationFrame(() => rowRef.current?.focus({ preventScroll: true }));
+    // Only keyboard commit/cancel (or a blur that left focus on <body>) may
+    // pull focus back to the row; a click/Tab already moved it elsewhere.
+    requestAnimationFrame(() => {
+      if (restoreFocus || !document.activeElement || document.activeElement === document.body)
+        rowRef.current?.focus({ preventScroll: true });
+    });
     if (!commit || !next || next === title) return;
     setBusy(true); setError("");
     void client.renameGraph(g.name, next)
@@ -621,8 +627,8 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
                 onChange={(e) => setDraftTitle(e.target.value)}
                 onKeyDown={(e) => {
                   e.stopPropagation();
-                  if (e.key === "Enter") { e.preventDefault(); finishRenameInput(true); }
-                  else if (e.key === "Escape") { e.preventDefault(); finishRenameInput(false); }
+                  if (e.key === "Enter") { e.preventDefault(); finishRenameInput(true, true); }
+                  else if (e.key === "Escape") { e.preventDefault(); finishRenameInput(false, true); }
                 }}
                 onBlur={() => finishRenameInput(true)} />
             : <span className="ttitle">{title}</span>}
@@ -750,6 +756,40 @@ function ProjectMenu({ projects, currentProjectId, onSelect, onProjectAdded, onP
 }) {
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<ProjectSummary | null>(null);
+  const [preview, setPreview] = useState<{ project: ProjectSummary; port: string } | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  /** Open the project's preview portal, or its port editor when unset (or shift-clicked). */
+  const openPreview = async (project: ProjectSummary, change: boolean) => {
+    setPreviewError(null);
+    const client = projectApi(project.id);
+    try {
+      const { devServer } = await client.devServer();
+      if (devServer && !change) {
+        window.open(client.previewPortalUrl(), "_blank", "noopener");
+        return;
+      }
+      setPreview({ project, port: devServer ? String(devServer.port) : "" });
+    } catch (e) { setPreviewError(humanError(e)); }
+  };
+
+  const savePreview = async () => {
+    if (!preview) return;
+    const port = Number(preview.port.trim());
+    if (!Number.isInteger(port) || port < 1 || port > 65535) { setPreviewError("Enter a port between 1 and 65535"); return; }
+    setPreviewError(null);
+    setPreviewBusy(true);
+    try {
+      const client = projectApi(preview.project.id);
+      await client.setDevServer(port);
+      const url = client.previewPortalUrl();
+      setPreview(null);
+      window.open(url, "_blank", "noopener");
+    } catch (e) { setPreviewError(humanError(e)); }
+    finally { setPreviewBusy(false); }
+  };
+
   return (
     <>
       <div className="project-menu" role="menu" aria-label={heading}>
@@ -770,11 +810,27 @@ function ProjectMenu({ projects, currentProjectId, onSelect, onProjectAdded, onP
                     {project.missing && <span className="pmissing">(missing folder)</span>}
                   </span>
                 </button>
+                <button type="button" className="iconbtn" disabled={project.missing}
+                  title="Preview this project’s dev server (shift-click to change the port)"
+                  aria-label={`Preview ${project.name}`} onClick={(e) => void openPreview(project, e.shiftKey)}><Icon.External /></button>
                 {!project.isDefault && (
                   <button type="button" className="iconbtn danger" title="Remove project" aria-label={`Remove project ${project.name}`}
                     onClick={() => setRemoving(project)}><Icon.Trash /></button>
                 )}
               </div>
+              {preview?.project.id === project.id && (
+                <div className="pm-preview" role="group" aria-label={`Preview port for ${project.name}`}>
+                  <input className="pm-preview-port" aria-label="Dev server port" inputMode="numeric" placeholder="127.0.0.1 port"
+                    value={preview.port} autoFocus
+                    onChange={(e) => setPreview({ ...preview, port: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") { e.preventDefault(); void savePreview(); }
+                      if (e.key === "Escape") setPreview(null);
+                    }} />
+                  <button type="button" className="sm primary" disabled={previewBusy} onClick={() => void savePreview()}>{previewBusy ? "Saving…" : "Open"}</button>
+                  <button type="button" className="sm" onClick={() => setPreview(null)}>Cancel</button>
+                </div>
+              )}
               {removing?.id === project.id && (
                 <RemoveProject project={project} onCancel={() => setRemoving(null)} onRemoved={onProjectRemoved} />
               )}
@@ -782,6 +838,7 @@ function ProjectMenu({ projects, currentProjectId, onSelect, onProjectAdded, onP
           );
         })}
         {!projects.length && <div className="sb-note">No projects</div>}
+        {previewError && <div className="sb-note" role="alert">{previewError}</div>}
         <div className="pm-sep" role="separator" />
         <button type="button" role="menuitem" className="pm-add" aria-expanded={adding} onClick={() => setAdding((a) => !a)}>
           <Icon.FolderPlus /> Add project

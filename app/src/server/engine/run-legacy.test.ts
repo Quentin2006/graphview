@@ -217,10 +217,10 @@ describe("legacy run docs", () => {
     expect(migrated.joins).toEqual({});
     expect(migrated.pendingJoins).toEqual([]);
     expect(migrated.cleanedJoins).toEqual([]);
-    expect(migrated.nodes.a).toMatchObject({ kind: "agent", workspace: "main", workspaceDir: dir, attempt: 1, maxAttempts: 10, exitCode: null, commandTaskId: null, reviewSnapshot: null, acceptedSha: null, defHash: null, origin: null });
+    expect(migrated.nodes.a).toMatchObject({ kind: "agent", workspace: "main", workspaceDir: dir, attempt: 1, maxAttempts: 5, exitCode: null, commandTaskId: null, reviewSnapshot: null, acceptedSha: null, defHash: null, origin: null });
     expect(migrated.nodes.a).not.toHaveProperty("pr");
     expect(migrated.nodes.a).not.toHaveProperty("reviewRounds");
-    expect(migrated.nodes.b).toMatchObject({ kind: "agent", attempt: 1, maxAttempts: 10 });
+    expect(migrated.nodes.b).toMatchObject({ kind: "agent", attempt: 1, maxAttempts: 5 });
 
     expect((await post("/api/graphs/old/nodes/b/retry")).status).toBe(200);
     const done = await until("old graph to run again", async () => {

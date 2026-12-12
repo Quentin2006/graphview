@@ -4440,7 +4440,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       const current = d.nodes[node.id];
       const checks = current.evidence?.checks ?? [];
       current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && checks.at(-1)?.command === node.output.check && checks.at(-1)?.exitCode === 0)) };
-      d.joins[node.id] = plain(state);
+      // Clear historical conflicts with the done mark: remaining conflicts are reported
+      // via mergeConflict, and readiness must never block on a resolved join.
+      d.joins[node.id] = plain({ ...state, conflicts: [] });
       markDone(d, node.id, joinSummary(state), validated.files, materialization);
     }, ctx);
     await fireLifecycleHook("node_done", name, node.id);

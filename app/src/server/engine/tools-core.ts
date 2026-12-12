@@ -518,13 +518,18 @@ export class NodeToolService {
         const held = await lockFor(name).acquire(Number(api.taskId), "lock.submit", context);
         if (!held.granted) return park([Grant.key(held.key)]);
         try {
-          // The verify suite shares one check-timeout budget in total (the milestone's own
-          // check keeps its full timeout); a command already running stays bounded by its
-          // own timeout, so the suite holds the graph lock for ~one timeout, not one per entry.
-          const verifyStarted = Date.now();
+          // The verify suite gets one check-timeout budget counted from its first command
+          // (the milestone's own check keeps its full timeout and does not count). The
+          // budget only refuses to *start* a new verify command; a command already running
+          // stays bounded by its own timeout, so the suite can hold the lock for up to
+          // ~two check timeouts (one budget + the last command's own timeout).
+          let verifyStarted: number | undefined;
           for (const { command, isVerify } of gatedChecks) {
-            if (isVerify && Date.now() - verifyStarted > checkTimeoutMs())
-              return failCheck("Graph verify failed: the verify suite exceeded its total time budget (one check timeout for the whole suite).", false);
+            if (isVerify) {
+              verifyStarted ??= Date.now();
+              if (Date.now() - verifyStarted > checkTimeoutMs())
+                return failCheck("Graph verify failed: the verify suite exceeded its total time budget before starting this command (one check timeout from the first verify command; a running command keeps its own timeout).", false);
+            }
             const checkStarted = Date.now();
             let result = await trackCheck(Number(api.conversationId), runMilestoneCheck(command, reviewed.head, context.abortSignal,
               { graph: name, node: where.node, dockerfileRefs: [reviewed.head, reviewed.base] }));
@@ -581,8 +586,11 @@ export class NodeToolService {
         const r = doc.nodes[n.id];
         return [n.id, {
           id: n.id, title: n.title, status: r?.status ?? "waiting", hasCheck: !!n.output.check,
-          failure: r?.failure ?? null, checkFailures: r?.checkFailures ?? 0,
-          conflicts: [...(doc.joins[n.id]?.conflicts ?? []), ...(r?.mergeConflict?.files ?? [])],
+          failure: r?.failure ?? null, checkFailures: r?.checkFailures ?? 0, attempt: r?.attempt,
+          // Join conflicts are remaining-conflict state, cleared when the join completes;
+          // ignore any historical list a legacy done join still carries. mergeConflict
+          // (cleared on success) stays the remaining-conflict signal for done nodes.
+          conflicts: [...(r?.status === "done" ? [] : doc.joins[n.id]?.conflicts ?? []), ...(r?.mergeConflict?.files ?? [])],
           findings: doc.inbox.filter((i) => i.node === n.id && !i.resolved).length,
           routeSkipped: r?.status === "skipped" && r?.summary === "skipped: upstream route was not taken",
           evidenceVerified: r?.evidence ? r.evidence.verified : undefined,
@@ -764,6 +772,9 @@ export class NodeToolService {
         if (current?.status !== "running" || current.seq !== rec.seq) return;
         const checks = current.evidence?.checks ?? [];
         current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && checks.at(-1)?.command === node.output.check && checks.at(-1)?.exitCode === 0)) };
+        // A resolved join's conflicts are history, not remaining state: clear them in the
+        // same commit that marks it done so readiness never blocks on a resolved join.
+        if (d.joins[where.node]) d.joins[where.node]!.conflicts = [];
         markDone(d, where.node, args.summary, files, materialization ?? null);
       }, context);
       await fireLifecycleHook("node_done", name, where.node);

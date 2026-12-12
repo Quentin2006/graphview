@@ -151,7 +151,7 @@ describe("one graph with every node kind and edge type", () => {
       expect(v.nodes[id]?.status, `${id} status`).toBe("done");
     expect(v.nodes.nestedJoin.conversationId).toBeNull(); // clean nested merge: no LLM
     expect(v.nodes.mergeJoin.conversationId).not.toBeNull(); // conflict went to the resolver
-    expect(v.nodes.mergeJoin.conflicts).toEqual(["shared.md"]);
+    expect(v.nodes.mergeJoin.conflicts).toBeUndefined(); // resolved: historical conflicts cleared on completion
     expect(v.nodes.mergeJoin.mergedBranches).toEqual(["left", "right"]);
     expect(v.nodes.agentPick.picked).toBe("pickB");
     expect(v.nodes.agentPick.mergedBranches).toEqual(["pickB"]);

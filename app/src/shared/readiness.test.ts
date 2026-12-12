@@ -88,11 +88,12 @@ describe("mergeReadiness", () => {
     expect(neverRan.items.find((i) => i.id === "b")!.reasons.join(" ")).toContain("check has not run");
   });
 
-  it("reports conflicts and failures on finished nodes too", () => {
-    const r = mergeReadiness(graph, "m", nodes({ a: { conflicts: ["same.txt"], failure: "boom" } }));
+  it("reports failures on finished nodes too", () => {
+    // Remaining conflicts on a done node arrive via mergeConflict (the engine mapping);
+    // historical join conflicts are cleared when a join completes, so they never reach here.
+    const r = mergeReadiness(graph, "m", nodes({ a: { failure: "boom" } }));
     const a = r.items.find((i) => i.id === "a")!;
     expect(a.verified).toBe(false);
-    expect(a.reasons.join(" ")).toMatch(/merge conflict: same\.txt/);
     expect(a.reasons.join(" ")).toContain("last failure: boom");
   });
 
@@ -113,6 +114,17 @@ describe("mergeReadiness", () => {
     expect(swapped.blocked).toBe(true);
     expect(swapped.overridden).toBe(false);
     expect(swapped.fingerprint).not.toBe(first.fingerprint);
+  });
+
+  it("does not let an override cover the same blocker on a later attempt", () => {
+    const first = mergeReadiness(graph, "m", nodes({ b: { status: "failed", failure: "boom", attempt: 1 } }));
+    expect(first.blocked).toBe(true);
+    const override = { node: "m", fingerprint: first.fingerprint, at: "2026-01-01T00:00:00.000Z", reason: "known flake" };
+    // Same node, status and (truncation-identical) failure, but a new attempt after retry.
+    const retried = mergeReadiness(graph, "m", nodes({ b: { status: "failed", failure: "boom", attempt: 2 } }), [override]);
+    expect(retried.blocked).toBe(true);
+    expect(retried.overridden).toBe(false);
+    expect(retried.fingerprint).not.toBe(first.fingerprint);
   });
 
   it("carries the graph-level verify suite", () => {

@@ -10,6 +10,7 @@ import { RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import { systemGitRunner, type GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
+import { mergeReadiness } from "../../shared/readiness.ts";
 
 let fixture: ReturnType<typeof deliveryFixture>;
 afterEach(async () => { await fixture?.dispose(); vi.unstubAllEnvs(); });
@@ -1122,6 +1123,81 @@ it("does not apply a readiness override recorded for a different blocked set", a
   expect(run.readinessOverrides).toHaveLength(1);
   expect(run.readinessOverrides![0]!.fingerprint).not.toBe("stale-other-blocked-set");
 }, 30_000);
+
+it("merges past a resolved fork join upstream with no readiness gate or override", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    agent("root", "SUBMIT"),
+    agent("left", "WRITE common.txt|left; SUBMIT", ["common.txt"]),
+    agent("right", "WRITE common.txt|right; SUBMIT", ["common.txt"]),
+    agent("join", "WRITE common.txt|resolved; SUBMIT", ["common.txt"], {
+      kind: "join", join: { mode: "merge-all" }, output: { files: ["common.txt"], summary: true, check: "grep -qx resolved common.txt" },
+    }),
+    milestone("m"),
+  ], [{ ...edge("root", "left"), fork: true }, { ...edge("root", "right"), fork: true }, edge("left", "join"), edge("right", "join"), edge("join", "m")]));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(run.nodes.join).toMatchObject({ status: "done", mergedBranches: ["left", "right"] });
+  expect(run.nodes.join.conflicts).toBeUndefined();
+  expect(run.readinessOverrides ?? []).toEqual([]);
+  expect(run.inbox.some((i) => i.reason === "merge readiness")).toBe(false);
+  expect(fixture.git(["show", "main:common.txt"])).toBe("resolved");
+}, 60_000);
+
+it("re-parks at the readiness gate when the same blocker recurs on a later attempt", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const graph = graphOf([
+    agent("a", "WRITE a.txt|visible diff; SUBMIT", ["a.txt"]),
+    agent("b", "WRITE b.txt|other diff; SUBMIT", ["b.txt"]),
+    milestone("m"),
+  ], [edge("a", "m"), edge("b", "m")]);
+  fixture = deliveryFixture(graph);
+  // The override on record covers attempt 1 of this exact blocked set...
+  const fingerprintAttempt1 = mergeReadiness(graph, "m", {
+    a: { id: "a", title: "a", status: "skipped", hasCheck: false, failure: null, checkFailures: 0, attempt: 1, findings: 0 },
+    b: { id: "b", title: "b", status: "done", hasCheck: false, failure: null, checkFailures: 0, attempt: 1, findings: 0 },
+  }).fingerprint;
+  await seedRunDoc((doc) => {
+    // ...but the node was retried (attempt 2) and skipped by the user again, identically.
+    doc.nodes = { a: { status: "skipped", summary: "skipped: user skipped this node", attempt: 2 } };
+    doc.readinessOverrides = [{ node: "m", fingerprint: fingerprintAttempt1, at: "2026-01-01T00:00:00.000Z", reason: "old override" }];
+  });
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.reason).toBe("merge readiness");
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(run.readinessOverrides).toHaveLength(1);
+  expect(run.readinessOverrides![0]!.fingerprint).not.toBe(fingerprintAttempt1);
+}, 30_000);
+
+it("does not count the milestone's own check against the verify suite budget", async () => {
+  // One shared verify budget (5s here) counted from the first verify command: the slow
+  // milestone check (3s) must not make the second verify command exceed it. Before the
+  // fix the budget started at the milestone check, so verify #2 was refused without running.
+  setRunSettings({ checkTimeoutSec: 5, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "sleep 3; echo milestone-check";
+  fixture = deliveryFixture({ ...withReview(m), verify: ["sleep 3; echo verify-one", "echo verify-two"] });
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing"); // host fallback: each check needs its own gate Allow
+  await fixture.open();
+  await fixture.start();
+  for (const deadline = Date.now() + 45_000; Date.now() < deadline;) {
+    const v = await fixture.view();
+    if (v.status === "done" || v.status === "attention") break;
+    const held = v.inbox.find((x) => x.kind === "held" && !x.resolved && x.node === "m");
+    if (held) await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+    else await new Promise((r) => setTimeout(r, 100));
+  }
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(run.inbox.some((i) => i.text?.includes("total time budget"))).toBe(false);
+  expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+}, 60_000);
 
 it("runs a verify entry identical to the milestone check only once", async () => {
   setRunSettings({ mergeNeedsApproval: false });

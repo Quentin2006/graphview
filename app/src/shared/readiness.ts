@@ -25,6 +25,8 @@ export type ReadinessNode = {
   evidenceVerified?: boolean;
   /** Exit code of the last run of the node's declared check; null when it never ran. */
   lastCheckExitCode?: number | null;
+  /** Current attempt (engine/live `attempt`); changes when the node is retried, so a stale override cannot cover a new attempt. */
+  attempt?: number;
 };
 
 export type ReadinessItem = ReadinessNode & {
@@ -109,10 +111,11 @@ export function mergeReadiness(graph: Graph, milestone: string, nodes: Record<st
   const items = upstreamNodes(graph, milestone).map((id) =>
     itemOf(nodes[id] ?? { id, title: id, status: "waiting", hasCheck: false }));
   const blocked = items.some((i) => !i.verified);
-  // Fingerprint every item (identity, status, check, reasons), not just the blocked
-  // ones: swapping which node blocks must never collide with an earlier override.
+  // Fingerprint every item (identity, status, check, attempt, reasons), not just the
+  // blocked ones: swapping which node blocks, or retrying the same node to the same
+  // truncated failure, must never collide with an earlier override.
   const fingerprint = [...items].sort((a, b) => a.id.localeCompare(b.id))
-    .map((i) => `${i.id}=${i.status}:${i.check}:${i.reasons.join(";")}`).join("|");
+    .map((i) => `${i.id}=${i.status}:${i.check}:${i.attempt ?? ""}:${i.reasons.join(";")}`).join("|");
   const override = blocked ? overrides.find((o) => o.node === milestone && o.fingerprint === fingerprint) : undefined;
   return { node: milestone, blocked, overridden: !!override, ...(override ? { override } : {}), items,
     verify: graph.verify ?? [], fingerprint };
@@ -135,7 +138,10 @@ export function readinessFromRun(graph: Graph, run: LiveRunState | null, milesto
       hasCheck: !!n.output.check,
       failure: live?.failure ?? null,
       checkFailures: live?.checkFailures ?? 0,
-      conflicts: live?.conflicts ?? [],
+      attempt: live?.attempt,
+      // A done join's recorded conflicts are historical (cleared on completion; legacy
+      // docs may still carry them) and must not block its downstream milestone.
+      conflicts: live?.status === "done" ? [] : live?.conflicts ?? [],
       findings: run?.inbox.filter((i) => i.node === n.id && !i.resolved).length ?? 0,
       routeSkipped: live?.status === "skipped" && live?.summary === "skipped: upstream route was not taken",
       evidenceVerified: live?.evidence ? live.evidence.verified : undefined,

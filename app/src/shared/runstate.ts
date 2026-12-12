@@ -117,7 +117,7 @@ export interface LiveNode {
   picked?: string;
   /** Join: branches merged into the parent workspace. */
   mergedBranches?: string[];
-  /** Join: branches whose merge conflicted and was handed to the resolver agent. */
+  /** Join: files whose merge conflicted and await the resolver; cleared when the join completes. */
   conflicts?: string[];
   /** Transient model-error resumes used in the current attempt. */
   resumes?: number;

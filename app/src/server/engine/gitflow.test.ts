@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, ensureGraphBranch, ensureGraphBranchAt, fetchToHost,
   listRunRefs, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, systemGitRunner, type GitRunner } from "./gitflow.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const run = promisify(execFile);
 const git = (dir: string, ...args: string[]) => run("git", args, { cwd: dir });
@@ -22,7 +22,7 @@ let root: string;
 let host: string;
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), "graphview-gf-test-"));
+  root = tmpDir("graphview-gf-test-");
   host = join(root, "host");
   await mkdir(host, { recursive: true });
   await git(host, "init", "-q", "-b", "main");

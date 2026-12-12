@@ -3,8 +3,7 @@
 import { createServer, request as httpRequest } from "node:http";
 import { connect as netConnect, createServer as createTcpServer, type Socket } from "node:net";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import type { Browser, BrowserContext } from "playwright-core";
@@ -17,6 +16,7 @@ import {
   requestAllowed, resolveTarget, runBrowserVerify, SWEEP_MIN_AGE_MS, sweepBrowserProfiles, verifyPathProblem,
   type BrowserDriver, type CaptureInput, type LaunchOptions,
 } from "./verify.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 
@@ -24,9 +24,9 @@ let dir: string;
 let dataDir: string;
 let configDir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "graphview-verify-"));
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-verify-data-"));
-  configDir = mkdtempSync(join(tmpdir(), "graphview-verify-config-"));
+  dir = tmpDir("graphview-verify-");
+  dataDir = tmpDir("graphview-verify-data-");
+  configDir = tmpDir("graphview-verify-config-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
 });

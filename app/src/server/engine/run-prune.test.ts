@@ -1,8 +1,7 @@
 // The durable run doc keeps its history bounded: resolved inbox items and notes are capped like the
 // action log, while unresolved inbox items (live state) are always kept.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -10,6 +9,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { nodeModels } from "../testing/nodemodels.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { MAX_RESOLVED_INBOX, MAX_RUN_NOTES, RunDoc, pruneRunDocHistory, type InboxRec } from "./run.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const item = (id: string, resolved: boolean): InboxRec =>
   ({ id, kind: "raise", node: "a", conversationId: 1, taskId: null, text: id, resolved });
@@ -55,9 +55,9 @@ describe("run doc history pruning", () => {
   let engine: Engine | undefined;
 
   beforeEach(() => {
-    dataDir = mkdtempSync(join(tmpdir(), "graphview-prune-data-"));
+    dataDir = tmpDir("graphview-prune-data-");
     process.env.GRAPHVIEW_DATA_DIR = dataDir;
-    dir = mkdtempSync(join(tmpdir(), "graphview-prune-"));
+    dir = tmpDir("graphview-prune-");
     mkdirSync(join(dir, ".graph", "g"), { recursive: true });
     writeFileSync(join(dir, ".graph", "g", "graph.json"), JSON.stringify({ name: "g", goal: "prune", version: 1, nodes: [], edges: [] }));
   });

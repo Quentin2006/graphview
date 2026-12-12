@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseCliArgs, parseDuration, parseGoal } from "./args.ts";
 import {
   ApiClient, buildEnvelope, CliError, EXIT, exitCodeFor, exitReasonFor, loadConfig, resolveProjectId, settled, waitForProposal, waitForRun,
   type GraphResponse,
 } from "./client.ts";
+import { tmpDir } from "../server/testing/tmp.ts";
 import { parseTaskId } from "./main.ts";
 import { projectId } from "../server/engine/paths.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
@@ -144,7 +144,7 @@ describe("api client", () => {
   });
 
   it("loads config: flags win over environment, then the files", async () => {
-    const home = mkdtempSync(join(tmpdir(), "gv-cli-config-"));
+    const home = tmpDir("gv-cli-config-");
     const previous = process.env.GRAPHVIEW_CONFIG_DIR;
     process.env.GRAPHVIEW_CONFIG_DIR = join(home, ".config", "graphview");
     try {
@@ -161,7 +161,7 @@ describe("api client", () => {
   });
 
   it("reads cli.json and cli-token from GRAPHVIEW_CONFIG_DIR, the same dir token commands write", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "gv-cli-configdir-"));
+    const dir = tmpDir("gv-cli-configdir-");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "cli.json"), JSON.stringify({ url: "http://file.test" }));
     writeFileSync(join(dir, "cli-token"), "file-token\n");

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -10,6 +10,7 @@ import { startIsolatedServer } from "../e2e/support/server.ts";
 import { loadCases, resolveGraph, selectCases, validateBenchCase, type BenchCase, type LoadedCase } from "./cases.ts";
 import { renderScoreboard, scoreCase, type Observed } from "./score.ts";
 import type { Graph } from "../src/shared/types.ts";
+import { tmpDir } from "../src/server/testing/tmp.ts";
 
 const execFileP = promisify(execFile);
 const graph: Graph = {
@@ -191,7 +192,7 @@ describe("renderScoreboard", () => {
 
 describe("faux smoke run (integration)", () => {
   it("runs two faux cases end-to-end (fresh isolated server per case) and writes a scoreboard", async () => {
-    const out = await mkdtemp(join(tmpdir(), "graphview-bench-"));
+    const out = tmpDir("graphview-bench-");
     try {
       const appDir = join(import.meta.dirname, "..");
       await execFileP(process.execPath, ["bench/bench.ts", "--faux", "--case", "smoke-linear,fork-join-two", "--out", out], { cwd: appDir, timeout: 240_000 });

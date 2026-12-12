@@ -1,7 +1,6 @@
 // Library slice 3: silent auto-create via save_library_entry (project scope only, dedupe, security scan).
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -10,6 +9,7 @@ import { LibraryStore } from "./library.ts";
 import { createSaveLibraryEntryHandler, writeArchitect } from "./architect.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import type { GraphNode } from "../shared/types.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const agentNode = (id: string, output: string[], input: string[] = [], extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -32,9 +32,9 @@ const partArgs = (name: string, over: Record<string, unknown> = {}) => ({
 });
 
 beforeEach(async () => {
-  projectDir = mkdtempSync(join(tmpdir(), "graphview-library-save-project-"));
-  configDir = mkdtempSync(join(tmpdir(), "graphview-library-save-config-"));
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-library-save-data-"));
+  projectDir = tmpDir("graphview-library-save-project-");
+  configDir = tmpDir("graphview-library-save-config-");
+  dataDir = tmpDir("graphview-library-save-data-");
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GRAPHVIEW_BUILTIN_LIBRARY_DIR = "";

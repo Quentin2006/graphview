@@ -1,7 +1,6 @@
 // Library slice 2: the Architect prompt catalog, read-only library tools, and template-at-creation.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -13,6 +12,7 @@ import { createEngine, type Engine } from "./engine/engine.ts";
 import { architectPrompt } from "./engine/prompt.ts";
 import type { LibrarySummary } from "../shared/library.ts";
 import type { GraphNode } from "../shared/types.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const agentNode = (id: string, output: string[], input: string[] = []): GraphNode => ({
@@ -26,9 +26,9 @@ let store: LibraryStore;
 let engine: Engine | undefined;
 
 beforeEach(() => {
-  projectDir = mkdtempSync(join(tmpdir(), "graphview-library-arch-project-"));
-  configDir = mkdtempSync(join(tmpdir(), "graphview-library-arch-config-"));
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-library-arch-data-"));
+  projectDir = tmpDir("graphview-library-arch-project-");
+  configDir = tmpDir("graphview-library-arch-config-");
+  dataDir = tmpDir("graphview-library-arch-data-");
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GRAPHVIEW_BUILTIN_LIBRARY_DIR = "";

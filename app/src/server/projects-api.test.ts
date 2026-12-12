@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
 import { createProjects, type Projects } from "./projects.ts";
 import type { Engine } from "./engine/engine.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
-const tmp = (prefix: string) => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+const tmp = (prefix: string) => realpathSync(tmpDir(prefix));
 const model = { provider: "faux", modelId: "m" };
 
 interface Fake { engine: Engine; closed: boolean; forgotten: string[]; created: string[] }

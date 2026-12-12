@@ -1,13 +1,13 @@
 // Q-144: edit_graph must not silently overwrite a concurrent PUT/Apply of graph.json.
 // The edit is held inside its validation (a gated models lookup) while the user's PUT lands,
 // then released: it must be refused, and the PUT's version must survive untouched.
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import { createEditGraphHandler } from "./architect.ts";
 import { createApp } from "./app.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const node = (id: string): GraphNode => ({
   id, title: id, prompt: `Do ${id}.`, input: { files: [] }, output: { files: [`${id}.txt`], summary: true },
@@ -19,7 +19,7 @@ const graphPath = () => join(projectDir, ".graph", "g1", "graph.json");
 const onDisk = (): Graph => JSON.parse(readFileSync(graphPath(), "utf8")) as Graph;
 
 beforeEach(() => {
-  projectDir = mkdtempSync(join(tmpdir(), "graphview-edit-graph-"));
+  projectDir = tmpDir("graphview-edit-graph-");
   mkdirSync(join(projectDir, ".graph", "g1"), { recursive: true });
   const v1: Graph = { name: "g1", goal: "Ship it", version: 1, nodes: [node("a")], edges: [] };
   writeFileSync(graphPath(), JSON.stringify(v1, null, 2) + "\n");

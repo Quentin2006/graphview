@@ -1,7 +1,6 @@
 // The global run settings: persistence, the one accessor, and that engine limits read it at use time.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { FileCredentialStore } from "./credentials.ts";
@@ -14,10 +13,11 @@ import { normalizeRunDoc } from "./run.ts";
 import { defaultRunSettings } from "../../shared/settings.ts";
 import { maxUploadBytes, saveUpload } from "../uploads.ts";
 import { maxAttachments } from "../architect.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 let configDir: string;
 beforeEach(() => {
-  configDir = mkdtempSync(join(tmpdir(), "gv-run-settings-"));
+  configDir = tmpDir("gv-run-settings-");
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   resetRunSettings();
 });
@@ -92,7 +92,7 @@ describe("runSettings()", () => {
 
 describe("limits are read when used", () => {
   it("file tools", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "gv-run-settings-files-"));
+    const dir = tmpDir("gv-run-settings-files-");
     writeFileSync(join(dir, "a.txt"), Array.from({ length: 50 }, (_, i) => `line ${i + 1} match`).join("\n"));
     for (const n of ["x", "y", "z"]) writeFileSync(join(dir, `${n}.md`), n);
     expect((await readFileTool(dir, "a.txt")).split("\n").length).toBeGreaterThan(40);
@@ -113,7 +113,7 @@ describe("limits are read when used", () => {
   });
 
   it("honours a readMaxBytes above the old 4 MB window and marks a truncated read window", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "gv-run-settings-bigread-"));
+    const dir = tmpDir("gv-run-settings-bigread-");
     const line = "x".repeat(99) + "\n"; // 100 bytes per line
     writeFileSync(join(dir, "big.txt"), line.repeat(50_000)); // exactly 5,000,000 bytes
     writeFileSync(join(dir, "bigger.txt"), line.repeat(60_000)); // 6,000,000 bytes: past the read window
@@ -164,8 +164,8 @@ describe("limits are read when used", () => {
     setRunSettings({ uploadMaxBytes: 2048, maxAttachments: 2 });
     expect(maxUploadBytes()).toBe(2048);
     expect(maxAttachments()).toBe(2);
-    const dir = mkdtempSync(join(tmpdir(), "gv-run-settings-up-"));
-    process.env.GRAPHVIEW_DATA_DIR = mkdtempSync(join(tmpdir(), "gv-run-settings-data-"));
+    const dir = tmpDir("gv-run-settings-up-");
+    process.env.GRAPHVIEW_DATA_DIR = tmpDir("gv-run-settings-data-");
     try {
       await expect(saveUpload(dir, new Uint8Array(2049))).rejects.toMatchObject({ status: 413 });
     } finally { delete process.env.GRAPHVIEW_DATA_DIR; }

@@ -1,9 +1,9 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { assertQaOutput, qaOutputContent, waitForRunDone, type FetchLive } from "../scripts/qa-live-verify.ts";
 import type { LiveRunState } from "./shared/runstate.ts";
+import { tmpDir } from "./server/testing/tmp.ts";
 
 const live = (patch: Partial<LiveRunState> = {}): { live: LiveRunState } => ({
   live: { status: "running", nodes: { a: { status: "running", conversationId: 1 } }, inbox: [], ...patch },
@@ -51,7 +51,7 @@ describe("qaOutputContent (verified path is where the run writes)", () => {
   const read = (p: string) => (existsSync(p) ? readFileSync(p, "utf8") : null);
   // A run: host project tree vs the lane clone the node actually worked in.
   const dirs = () => {
-    const root = mkdtempSync(join(tmpdir(), "qa-live-verify-"));
+    const root = tmpDir("qa-live-verify-");
     const project = join(root, "project");
     const lane = join(root, "data", "lanes", "proj", "qa-live", "a");
     mkdirSync(project, { recursive: true });

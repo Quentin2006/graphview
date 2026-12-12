@@ -2,8 +2,7 @@
 import { agent as laneAgent, deliveryFixture, edge as laneEdge, graphOf } from "../testing/delivery.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -13,6 +12,7 @@ import { createEngine, type Engine } from "./engine.ts";
 import { runSettings, setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 90_000): Promise<T> {
@@ -79,7 +79,7 @@ let engine: Engine | undefined;
 let app: ReturnType<typeof createApp> | undefined;
 
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-join-data-"));
+  dataDir = tmpDir("graphview-join-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
 afterEach(async () => {
@@ -104,7 +104,7 @@ function joinNode(directive: string, opts: GraphNode["join"], outputs: string[] 
 async function setup(graph: Graph) {
   setRunSettings({ ...runSettings(), parallelCap: 6 }); // wide forks run all their branches at once
   const { models, model } = joinModels();
-  dir = mkdtempSync(join(tmpdir(), "graphview-join-"));
+  dir = tmpDir("graphview-join-");
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
   const gitCmd = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", env: {

@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveInRoots } from "../engine/confined.ts";
@@ -9,6 +8,7 @@ import { WORKER_ARTIFACT, parseWorkerRequest, resolveWorkerPath } from "./main.t
 import {
   WORKER_MAX_BUNDLE_BYTES, WORKER_MAX_FRAME_BYTES, WORKER_PROTOCOL_VERSION, parseWorkerRequest as parseSharedWorkerRequest,
 } from "../../shared/worker-protocol.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const mainPath = fileURLToPath(new URL("./main.ts", import.meta.url));
 
@@ -88,7 +88,7 @@ describe("worker path confinement", () => {
   });
 
   it("matches resolveInRoots for existing, missing, escaping and write paths", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-root-")));
+    const root = realpathSync(tmpDir("gv-worker-root-"));
     mkdirSync(join(root, "sub"));
     writeFileSync(join(root, "sub", "a.txt"), "x");
     const cases = ["sub/a.txt", join(root, "sub", "a.txt"), "missing.txt", "sub/../sub/a.txt", "../escape",
@@ -107,7 +107,7 @@ describe("worker path confinement", () => {
 
 describe("worker program", () => {
   it("handshakes, confines file tools to its root, and fences stale epochs", async () => {
-    home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
+    home = realpathSync(tmpDir("gv-worker-home-"));
     const root = join(home, ".local", "share", "graphview", "workers");
     const lane = join(root, "0123456789abcdef", "lane1");
     mkdirSync(join(root, "0123456789abcdef"), { recursive: true });
@@ -138,7 +138,7 @@ describe("worker program", () => {
   }, 180_000);
 
   it("rejects a lane outside <root>/<projectId16>/", async () => {
-    home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
+    home = realpathSync(tmpDir("gv-worker-home-"));
     const root = join(home, ".local", "share", "graphview", "workers");
     mkdirSync(join(root, "not-a-project"), { recursive: true });
     worker = startWorker(home);
@@ -147,7 +147,7 @@ describe("worker program", () => {
   }, 30_000);
 
   it("keeps lane.ensure monotonic and refuses a missing epoch file", async () => {
-    home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
+    home = realpathSync(tmpDir("gv-worker-home-"));
     const root = join(home, ".local", "share", "graphview", "workers");
     const project = join(root, "0123456789abcdef");
     const lane = join(project, "lane1");
@@ -166,7 +166,7 @@ describe("worker program", () => {
   }, 30_000);
 
   it("never lowers the stored epoch under concurrent ensures from several workers", async () => {
-    home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
+    home = realpathSync(tmpDir("gv-worker-home-"));
     const root = join(home, ".local", "share", "graphview", "workers");
     const project = join(root, "0123456789abcdef");
     const lane = join(project, "lane1");
@@ -190,7 +190,7 @@ describe("worker program", () => {
   }, 60_000);
 
   it("fences lane.gc on the caller's epoch", async () => {
-    home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
+    home = realpathSync(tmpDir("gv-worker-home-"));
     const root = join(home, ".local", "share", "graphview", "workers");
     const project = join(root, "0123456789abcdef");
     mkdirSync(project, { recursive: true });
@@ -217,7 +217,7 @@ describe("worker program", () => {
   }, 30_000);
 
   it("confines fs tools to the lane root, not just the worker root", async () => {
-    home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
+    home = realpathSync(tmpDir("gv-worker-home-"));
     const root = join(home, ".local", "share", "graphview", "workers");
     const laneA = join(root, "1111111111111111", "lane");
     const laneB = join(root, "2222222222222222", "lane");

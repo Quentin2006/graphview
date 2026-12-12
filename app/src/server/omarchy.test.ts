@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
 import { defaultOmarchyThemeDir, normalizeColor, omarchyThemeDirs, readOmarchyTheme } from "./omarchy.ts";
 import { createApp } from "./app.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const dirs: string[] = [];
 const tempRoot = (name: string): string => {
-  const root = mkdtempSync(join(tmpdir(), `omarchy-${name}-`));
+  const root = tmpDir(`omarchy-${name}-`);
   dirs.push(root);
   return root;
 };

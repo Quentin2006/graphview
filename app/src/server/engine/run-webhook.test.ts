@@ -1,7 +1,6 @@
 // Server-side notify webhook: needs-you (notifyUser) and node-done POSTs, exercised end-to-end with the faux model.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
@@ -13,6 +12,7 @@ import { validGraph } from "../testing/faux.ts";
 import type { PushEvent } from "../../shared/push.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false>, ms = 60_000): Promise<T> {
@@ -38,8 +38,8 @@ const agent = (directive: string): GraphNode => ({
 });
 
 beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-webhook-data-"));
-  configDir = mkdtempSync(join(tmpdir(), "graphview-webhook-config-"));
+  dataDir = tmpDir("graphview-webhook-data-");
+  configDir = tmpDir("graphview-webhook-config-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   posts = [];
@@ -50,7 +50,7 @@ beforeEach(async () => {
   // Presence of the stored URL enables webhooks; the engine reads it per fire from this same store file.
   await writeNotifyWebhookUrl(new FileCredentialStore(join(configDir, "credentials.json")), "https://ntf.sh/graphview-test-topic");
 
-  dir = mkdtempSync(join(tmpdir(), "graphview-webhook-"));
+  dir = tmpDir("graphview-webhook-");
   mkdirSync(join(dir, ".graph", "g"), { recursive: true });
   const graph: Graph = { name: "g", goal: "webhook demo", version: 1, nodes: [agent("ASK should I continue?; WRITE src/a.ts|ok; SUBMIT")], edges: [] };
   const { models, model } = nodeModels();

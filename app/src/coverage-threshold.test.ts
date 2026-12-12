@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { tmpDir } from "./server/testing/tmp.ts";
 
 // The merge job is the only place the sharded coverage gate runs, so without thresholds a
 // coverage regression (e.g. deleted tests) still passes. This guards that gate.
@@ -52,7 +52,7 @@ describe("coverage gate", () => {
 const checkScript = fileURLToPath(new URL("../scripts/check-coverage.mjs", import.meta.url));
 
 function mergedCoverageFile(count: number): string {
-  const dir = mkdtempSync(join(tmpdir(), "check-coverage-"));
+  const dir = tmpDir("check-coverage-");
   const path = join(dir, "coverage-final.json");
   const statementMap: Record<string, unknown> = {}, s: Record<string, number> = {};
   const fnMap: Record<string, unknown> = {}, f: Record<string, number> = {};
@@ -74,7 +74,7 @@ describe("merged coverage check", () => {
   });
 
   it("fails closed on an empty merged report", () => {
-    const path = join(mkdtempSync(join(tmpdir(), "check-coverage-")), "coverage-final.json");
+    const path = join(tmpDir("check-coverage-"), "coverage-final.json");
     writeFileSync(path, "{}");
     expect(spawnSync(process.execPath, [checkScript, path]).status).toBe(1);
   });

@@ -1,17 +1,16 @@
 // Web Push API (design _11 PR3): endpoint/key validation, subscription upsert/remove, status.
-import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { PushStore } from "./push.ts";
 import { checkPushEndpoint, checkPushKeys, createPushApi, type PushApiDeps } from "./push-api.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const P256DH = Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 1)]).toString("base64url");
 const AUTH = Buffer.alloc(16, 2).toString("base64url");
 const ENDPOINT = "https://push.example.com/sub/abc";
 
 const makeApi = async (sendEvent?: PushApiDeps["sendEvent"]) => {
-  const store = new PushStore(join(await mkdtemp(join(tmpdir(), "gv-push-api-")), "push.json"));
+  const store = new PushStore(join(tmpDir("gv-push-api-"), "push.json"));
   return { store, api: createPushApi({ store, ...(sendEvent ? { sendEvent } : {}) }) };
 };
 

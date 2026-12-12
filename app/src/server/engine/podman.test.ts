@@ -1,8 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { runSettings } from "./settings.ts";
-import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -40,12 +39,13 @@ import {
   type CliResult,
   type CliRunner,
 } from "./podman.ts";
+import { tmpDir } from "../testing/tmp.ts";
 import { fakePodman } from "../testing/fakeruntime.ts";
 
 const run = promisify(execFile);
 const tempDirs: string[] = [];
 const temp = async (): Promise<string> => {
-  const dir = await mkdtemp(join(tmpdir(), "graphview-podman-test-"));
+  const dir = tmpDir("graphview-podman-test-");
   tempDirs.push(dir);
   return dir;
 };

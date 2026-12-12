@@ -3,8 +3,7 @@
 // All Podman/gh calls go through injectable fake runners: no real container or GitHub needed.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -17,6 +16,7 @@ import { resetPodmanCache } from "./podman.ts";
 import { setIsolationSettingsProvider } from "./run.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 30_000): Promise<T> {
@@ -39,7 +39,7 @@ function git(args: string[], cwd = dir): string {
 }
 
 function initRepo(graph: Graph): void {
-  dir = mkdtempSync(join(tmpdir(), "gv-host-lanes-"));
+  dir = tmpDir("gv-host-lanes-");
   git(["init", "-b", "main", "-q"]);
   git(["config", "user.name", "Graphview Test"]);
   git(["config", "user.email", "test@example.com"]);
@@ -91,7 +91,7 @@ function milestoneModels() {
 }
 
 async function setup(graph: Graph, opts: { github?: boolean; milestone?: boolean } = {}) {
-  dataDir = mkdtempSync(join(tmpdir(), "gv-host-lanes-data-"));
+  dataDir = tmpDir("gv-host-lanes-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GV_TEST_HOST_ISOLATION = "0";
   process.env.GV_TEST_FAKE_PODMAN = "1";

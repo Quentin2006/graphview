@@ -1,10 +1,10 @@
 // Q-26: several glob outputs must share one project walk per validation call, not one walk per glob.
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { validateOutputs } from "./run.ts";
 import type { GraphNode } from "../../shared/types.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const reads = vi.hoisted(() => ({ root: null as string | null, rootReads: 0 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -26,7 +26,7 @@ const node = (files: string[]): GraphNode => ({
 });
 
 beforeAll(async () => {
-  dir = await mkdtemp(join(tmpdir(), "graphview-validate-outputs-"));
+  dir = tmpDir("graphview-validate-outputs-");
   reads.root = resolve(dir);
   await mkdir(join(dir, "src"), { recursive: true });
   await writeFile(join(dir, "src", "a.ts"), "a");

@@ -1,12 +1,12 @@
-import { mkdtemp, mkdir, rm, writeFile, readdir } from "node:fs/promises";
+import { mkdir, rm, writeFile, readdir } from "node:fs/promises";
 import { realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Models } from "@earendil-works/pi-ai";
 import type { Engine } from "./engine/engine.ts";
 import { projectId } from "./engine/paths.ts";
 import { createProjects } from "./projects.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 let root: string;
 let defaultDir: string;
@@ -32,7 +32,7 @@ function fakeFactory() {
 }
 
 beforeEach(async () => {
-  root = real(await mkdtemp(join(tmpdir(), "gv-projects-")));
+  root = real(tmpDir("gv-projects-"));
   prevConfig = process.env.GRAPHVIEW_CONFIG_DIR;
   process.env.GRAPHVIEW_CONFIG_DIR = join(root, "config");
   defaultDir = await mkProject("default");

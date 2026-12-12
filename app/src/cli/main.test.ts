@@ -4,12 +4,12 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { projectId } from "../server/engine/paths.ts";
+import { tmpDir } from "../server/testing/tmp.ts";
 
 const MAIN = fileURLToPath(new URL("./main.ts", import.meta.url));
 
@@ -49,7 +49,7 @@ async function withServer(
   });
   await new Promise<void>((ready) => server!.listen(0, "127.0.0.1", ready));
   const port = (server.address() as { port: number }).port;
-  const cwd = mkdtempSync(join(tmpdir(), "gv-cli-main-"));
+  const cwd = tmpDir("gv-cli-main-");
   writeFileSync(join(cwd, "goal.md"), "Fix the tests\n");
   prepare?.(cwd);
   const result = await new Promise<Result>((done) => {

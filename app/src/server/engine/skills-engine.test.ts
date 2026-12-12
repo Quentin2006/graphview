@@ -1,8 +1,7 @@
 // End-to-end wiring of skills into node prompts, node/Architect tools and @mentions.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -14,6 +13,7 @@ import { KnowledgeStore } from "../knowledge.ts";
 import { createProposeKnowledgeHandler } from "../architect.ts";
 import type { KnowledgeProposal } from "../../shared/knowledge.ts";
 import type { Graph } from "../../shared/types.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const textOf = (c: unknown): string => typeof c === "string" ? c
   : Array.isArray(c) ? c.map((p: any) => (p?.type === "text" ? p.text : "")).join("") : "";
@@ -36,9 +36,9 @@ let engine: Engine | undefined;
 
 beforeEach(() => {
   capturedSystems.length = 0;
-  projectDir = mkdtempSync(join(tmpdir(), "graphview-skills-engine-project-"));
-  configDir = mkdtempSync(join(tmpdir(), "graphview-skills-engine-config-"));
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-skills-engine-data-"));
+  projectDir = tmpDir("graphview-skills-engine-project-");
+  configDir = tmpDir("graphview-skills-engine-config-");
+  dataDir = tmpDir("graphview-skills-engine-data-");
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GRAPHVIEW_AGENTS_SKILLS_DIR = join(configDir, "agents", "skills");

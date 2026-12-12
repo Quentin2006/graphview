@@ -1,16 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ArchitectAction } from "../shared/runstate.ts";
 import { LESSON_SOURCE_KEYS_MAX, type Lesson } from "../shared/lessons.ts";
 import type { Graph } from "../shared/types.ts";
 import type { LessonRunInput } from "./engine/lessons-extract.ts";
 import { LessonsError, LessonsStore, lessonId, runSourceKey } from "./lessons.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 let dir: string;
 
-beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "graphview-lessons-")); });
+beforeEach(() => { dir = tmpDir("graphview-lessons-"); });
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 const graph: Graph = { name: "demo", goal: "g", version: 1, nodes: [], edges: [] };
@@ -158,7 +158,7 @@ describe("LessonsStore extraction", () => {
   });
 
   it("keeps projects isolated", async () => {
-    const other = mkdtempSync(join(tmpdir(), "graphview-lessons-other-"));
+    const other = tmpDir("graphview-lessons-other-");
     try {
       await store().extractForGraph(graph, run());
       expect(await new LessonsStore({ dir: other }).list()).toEqual([]);

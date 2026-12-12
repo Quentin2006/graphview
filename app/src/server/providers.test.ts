@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FileCredentialStore } from "./engine/credentials.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { NO_MODEL_MESSAGE, SettingsError, SettingsService, newestSonnet, parseSettings, savantModel } from "./engine/settings.ts";
 import { KEYLESS_PLACEHOLDER, buildEndpointProvider, builtinProviders, checkBaseUrl, checkEndpointId, endpointModels, isBuiltinProvider } from "./engine/providers.ts";
 import { BUILTIN_PROVIDER_IDS, RESERVED_PROVIDER_IDS } from "../shared/settings.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 let configDir: string;
 const settingsFile = () => join(configDir, "settings.json");
@@ -20,7 +20,7 @@ const AMBIENT = [
 ];
 
 beforeEach(() => {
-  configDir = realpathSync(mkdtempSync(join(tmpdir(), "graphview-prov-")));
+  configDir = realpathSync(tmpDir("graphview-prov-"));
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   for (const name of AMBIENT) vi.stubEnv(name, "");
 });

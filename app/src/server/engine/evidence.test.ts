@@ -1,15 +1,15 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { outputEvidence } from "./evidence.ts";
 import { normalizeNodeRec } from "./run.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 let dir = "";
 afterEach(async () => { if (dir) await rm(dir, { recursive: true, force: true }); dir = ""; });
 
 it("hashes declared files and parses JUnit and Vitest summaries", async () => {
-  dir = await mkdtemp(join(tmpdir(), "gv-evidence-"));
+  dir = tmpDir("gv-evidence-");
   await mkdir(join(dir, "reports"));
   await writeFile(join(dir, "out.txt"), "result");
   await writeFile(join(dir, "reports/junit.xml"), '<testsuite tests="2" failures="1" errors="0"></testsuite>');
@@ -24,7 +24,7 @@ it("hashes declared files and parses JUnit and Vitest summaries", async () => {
 });
 
 it("fails closed for missing outputs and unparseable reports", async () => {
-  dir = await mkdtemp(join(tmpdir(), "gv-evidence-"));
+  dir = tmpDir("gv-evidence-");
   await writeFile(join(dir, "junit.xml"), "<testsuite tests=\"1\">");
   const result = await outputEvidence(dir, ["junit.xml", "missing.txt"]);
   expect(result.verified).toBe(false);
@@ -33,7 +33,7 @@ it("fails closed for missing outputs and unparseable reports", async () => {
 });
 
 it("counts nested JUnit suites once from their leaves", async () => {
-  dir = await mkdtemp(join(tmpdir(), "gv-evidence-"));
+  dir = tmpDir("gv-evidence-");
   await writeFile(join(dir, "junit.xml"), [
     '<testsuites tests="5" failures="1">',
     '<testsuite tests="5" failures="1" errors="0">',

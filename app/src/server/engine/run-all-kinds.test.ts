@@ -1,8 +1,7 @@
 // One end-to-end unit run that exercises every node kind and edge type with the deterministic faux model.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join as pathJoin } from "node:path";
 import { directiveModels } from "./directive-model.ts";
 import { KnowledgeStore } from "../knowledge.ts";
@@ -12,6 +11,7 @@ import { createEngine, type Engine } from "./engine.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 90_000): Promise<T> {
@@ -30,7 +30,7 @@ let engine: Engine | undefined;
 let app: ReturnType<typeof createApp> | undefined;
 
 beforeEach(() => {
-  dataDir = mkdtempSync(pathJoin(tmpdir(), "graphview-allkinds-data-"));
+  dataDir = tmpDir("graphview-allkinds-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GV_TEST_HOST_ISOLATION = "0";
   process.env.GV_TEST_FAKE_PODMAN = "1";
@@ -115,7 +115,7 @@ describe("one graph with every node kind and edge type", () => {
   it("runs unattended to completion with all merges, retries and both milestones", async () => {
     const systems: string[] = [];
     const { models, model } = directiveModels(undefined, (s) => systems.push(s));
-    dir = mkdtempSync(pathJoin(tmpdir(), "graphview-allkinds-"));
+    dir = tmpDir("graphview-allkinds-");
     mkdirSync(pathJoin(dir, ".graph", "all-kinds"), { recursive: true });
     writeFileSync(pathJoin(dir, ".graph/all-kinds/graph.json"), JSON.stringify({ ...graph(), nodes: graph().nodes.map((n) => ({ ...n, isolation: "host" })), defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
     const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "Example", GIT_AUTHOR_EMAIL: "example@example.invalid", GIT_COMMITTER_NAME: "Example", GIT_COMMITTER_EMAIL: "example@example.invalid" };

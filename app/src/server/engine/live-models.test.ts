@@ -1,5 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -9,6 +8,7 @@ import { FileCredentialStore } from "./credentials.ts";
 import { FileModelsStore } from "./models-cache.ts";
 import { dynamicOpenCodeProvider, opencodeLiveModels } from "./live-models.ts";
 import { createGraphviewModels } from "./models.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const listUrl = "https://opencode.ai/zen/v1/models";
 const liveItem = {
@@ -84,7 +84,7 @@ describe("dynamic provider refresh", () => {
   const dirs: string[] = [];
   afterEach(() => { vi.unstubAllGlobals(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
   const setup = async (fetcher: typeof fetch, go = false) => {
-    const dir = mkdtempSync(join(tmpdir(), "live-models-")); dirs.push(dir);
+    const dir = tmpDir("live-models-"); dirs.push(dir);
     const credentials = new FileCredentialStore(join(dir, "credentials.json"));
     const store = new FileModelsStore(join(dir, "models.json"));
     const provider = dynamicOpenCodeProvider(go ? opencodeGoProvider() : opencodeProvider(), go ? "https://opencode.ai/zen/go/v1/models" : listUrl, fetcher);
@@ -94,7 +94,7 @@ describe("dynamic provider refresh", () => {
   };
 
   it("normalizes bundled Go templates at registration without modifying the upstream catalog", () => {
-    const dir = mkdtempSync(join(tmpdir(), "live-models-")); dirs.push(dir);
+    const dir = tmpDir("live-models-"); dirs.push(dir);
     const { models } = createGraphviewModels(new FileCredentialStore(join(dir, "credentials.json")), join(dir, "settings.json"));
     const upstream = opencodeGoProvider().getModels().find((model) => model.id === "hy3")!;
     expect(upstream).toMatchObject({ api: "openai-completions", thinkingLevelMap: { off: "none", low: "low" } });

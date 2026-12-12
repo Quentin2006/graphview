@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { tmpDir } from "../testing/tmp.ts";
 
 const { opened, swap } = vi.hoisted(() => ({
   opened: [] as string[],
@@ -35,7 +35,7 @@ describe("openConfinedFile", () => {
   // Regression (Q-165 review): the root must stay pinned by fd across symlink restarts,
   // never re-opened by path.
   it("opens the root once across symlink restarts", async () => {
-    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-open-"));
+    const ws = tmpDir("graphview-confined-open-");
     mkdirSync(join(ws, "a"));
     mkdirSync(join(ws, "b"));
     writeFileSync(join(ws, "b", "f.txt"), "B\n");
@@ -51,7 +51,7 @@ describe("openConfinedFile", () => {
   // Regression (round-2 review): the root is opened with O_NOFOLLOW, so a root swapped for an
   // outside symlink after realpath cannot redirect the walk outside.
   it("refuses a root swapped for an outside symlink before the root open", async () => {
-    const base = mkdtempSync(join(tmpdir(), "graphview-confined-open-root-"));
+    const base = tmpDir("graphview-confined-open-root-");
     const ws = join(base, "ws");
     const outside = join(base, "outside");
     mkdirSync(ws);

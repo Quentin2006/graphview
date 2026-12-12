@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   checkSkillInput, findSkillMentions, formatSkillMd, parseSkillMd, SKILL_NAME_RE, type SkillInput,
 } from "../shared/skills.ts";
+import { tmpDir } from "./testing/tmp.ts";
 import { SkillStore } from "./skills.ts";
 import { createApp } from "./app.ts";
 import { writeArchitect } from "./architect.ts";
@@ -27,11 +27,11 @@ const input = (name: string, over: Partial<SkillInput> = {}): SkillInput => ({
 });
 
 beforeEach(() => {
-  configDir = mkdtempSync(join(tmpdir(), "graphview-skills-config-"));
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-skills-data-"));
-  projectDir = mkdtempSync(join(tmpdir(), "graphview-skills-project-"));
-  agentsDir = mkdtempSync(join(tmpdir(), "graphview-skills-agents-"));
-  builtinDir = mkdtempSync(join(tmpdir(), "graphview-skills-builtin-"));
+  configDir = tmpDir("graphview-skills-config-");
+  dataDir = tmpDir("graphview-skills-data-");
+  projectDir = tmpDir("graphview-skills-project-");
+  agentsDir = tmpDir("graphview-skills-agents-");
+  builtinDir = tmpDir("graphview-skills-builtin-");
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GRAPHVIEW_AGENTS_SKILLS_DIR = agentsDir;
@@ -120,7 +120,7 @@ describe("SkillStore", () => {
   });
 
   it("never follows a symlink out of the skills folder", async () => {
-    const outside = mkdtempSync(join(tmpdir(), "graphview-skills-outside-"));
+    const outside = tmpDir("graphview-skills-outside-");
     try {
       writeFileSync(join(outside, "SKILL.md"), formatSkillMd(input("evil")));
       mkdirSync(join(configDir, "skills"), { recursive: true });
@@ -192,7 +192,7 @@ describe(".agents/skills", () => {
   });
 
   it("follows symlinked agents roots, skill folders and SKILL.md files", async () => {
-    const real = mkdtempSync(join(tmpdir(), "graphview-skills-dotfiles-"));
+    const real = tmpDir("graphview-skills-dotfiles-");
     try {
       makeAgentsSkill(real, "from-root", formatSkillMd(input("from-root", { content: "root link" })));
       rmSync(agentsDir, { recursive: true, force: true });
@@ -212,7 +212,7 @@ describe(".agents/skills", () => {
   });
 
   it("does not follow project .agents symlinks out of the project", async () => {
-    const outside = mkdtempSync(join(tmpdir(), "graphview-skills-outside-"));
+    const outside = tmpDir("graphview-skills-outside-");
     try {
       makeAgentsSkill(outside, "leak", formatSkillMd(input("leak", { content: "OUTSIDE-SECRET-CONTENT" })));
       mkdirSync(join(projectDir, ".agents", "skills"), { recursive: true });
@@ -242,7 +242,7 @@ describe(".agents/skills", () => {
   });
 
   it("reads project .agents skills when the project path is a symlink", async () => {
-    const holder = mkdtempSync(join(tmpdir(), "graphview-skills-link-"));
+    const holder = tmpDir("graphview-skills-link-");
     try {
       makeAgentsSkill(join(projectDir, ".agents", "skills"), "linked-project", formatSkillMd(input("linked-project", { content: "project link body" })));
       const projectLink = join(holder, "project");

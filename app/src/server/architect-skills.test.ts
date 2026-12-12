@@ -1,8 +1,7 @@
 // Architect-only skills: full bodies in every Architect prompt, never in node instructions.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -12,6 +11,7 @@ import { createProposeHandler, readProposal, writeArchitect } from "./architect.
 import { createEngine } from "./engine/engine.ts";
 import { architectPrompt } from "./engine/prompt.ts";
 import type { Graph } from "../shared/types.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => T | Promise<T>, ms = 30_000): Promise<NonNullable<T>> {
@@ -37,9 +37,9 @@ const skillInput = (name: string, over: Record<string, unknown> = {}) => ({
 
 beforeEach(() => {
   capturedSystems.length = 0;
-  projectDir = mkdtempSync(join(tmpdir(), "graphview-architect-skills-project-"));
-  configDir = mkdtempSync(join(tmpdir(), "graphview-architect-skills-config-"));
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-architect-skills-data-"));
+  projectDir = tmpDir("graphview-architect-skills-project-");
+  configDir = tmpDir("graphview-architect-skills-config-");
+  dataDir = tmpDir("graphview-architect-skills-data-");
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GRAPHVIEW_AGENTS_SKILLS_DIR = "";

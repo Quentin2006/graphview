@@ -1,8 +1,7 @@
 // The Architect's control of the running graph: raises become hidden background turns, edit_graph changes the live
 // graph, and every run-control action lands in the action log.
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -17,6 +16,7 @@ import { agent, deliveryFixture, edge, graphOf, until } from "../testing/deliver
 import { directiveModels } from "./directive-model.ts";
 import { projectDataDir } from "./paths.ts";
 import { SYSTEM_TURN } from "./items.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 let fixture: ReturnType<typeof deliveryFixture> | undefined;
 let dataDir: string | undefined;
@@ -32,7 +32,7 @@ const textOf = (c: unknown): string => typeof c === "string" ? c : Array.isArray
 
 /** A fixture with a scripted Architect: `seen` collects what it was told, `plan` sets the tool call it makes on its next turn. */
 async function setup(graph: Graph, onPropose?: (conversationId: number, graph: unknown) => Promise<{ ok: boolean; text: string }>) {
-  dataDir = mkdtempSync(join(tmpdir(), "gv-architect-control-"));
+  dataDir = tmpDir("gv-architect-control-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   const seen: string[] = [];
   let next: { name: string; args: unknown } | null = null;
@@ -97,7 +97,7 @@ it("a raise queues a hidden background turn to the Architect and holds only that
 });
 
 it("terminal attention does not double-fire while the Architect still holds the raise", async () => {
-  const cfg = mkdtempSync(join(tmpdir(), "gv-architect-cfg-"));
+  const cfg = tmpDir("gv-architect-cfg-");
   process.env.GRAPHVIEW_CONFIG_DIR = cfg;
   const bodies: any[] = [];
   vi.stubGlobal("fetch", vi.fn(async (_u: unknown, init?: RequestInit) => { bodies.push(JSON.parse(String(init?.body))); return new Response("ok"); }));

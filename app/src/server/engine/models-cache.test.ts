@@ -1,9 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ModelsStoreEntry } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FileModelsStore, lastCheckedAt } from "./models-cache.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 let dir: string;
 let path: string;
@@ -21,7 +21,7 @@ const entry = (id: string, checkedAt?: number): ModelsStoreEntry => ({
 });
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "graphview-models-cache-"));
+  dir = tmpDir("graphview-models-cache-");
   path = join(dir, "config", "models-cache.json");
   store = new FileModelsStore(path);
 });

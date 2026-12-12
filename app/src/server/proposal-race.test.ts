@@ -3,12 +3,12 @@
 // its place in the queue between reading graph.json and writing proposal.json; without the
 // per-graph lock the apply/discard runs straight through that window.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyProposal, createProposeHandler, deleteGraphState, discardProposal, readArchitect, readProposal, writeArchitect } from "./architect.ts";
 import type { Engine } from "./engine/engine.ts";
 import { validGraph } from "./testing/faux.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const deferred = <T,>() => {
@@ -21,9 +21,9 @@ let dir: string;
 let dataDir: string;
 
 beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), "proposal-race-data-"));
+  dataDir = tmpDir("proposal-race-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
-  dir = mkdtempSync(join(tmpdir(), "proposal-race-proj-"));
+  dir = tmpDir("proposal-race-proj-");
   mkdirSync(join(dir, ".graph", "g"), { recursive: true });
   writeFileSync(join(dir, ".graph", "g", "graph.json"), `${JSON.stringify(validGraph("g"), null, 2)}\n`);
   await writeArchitect(dir, "g", { conversationId: 7, goal: "x", model: "fx/big" });

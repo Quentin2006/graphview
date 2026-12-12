@@ -1,19 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { cpSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { cpSync } from "node:fs";
 import { createApp } from "./app.ts";
 import { buildExportBundle, redactSecrets } from "./export.ts";
 import { projectId } from "./engine/paths.ts";
 import type { Graph } from "../shared/types.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 let app: ReturnType<typeof createApp>;
 let dir: string;
 let dataDir: string;
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-test-data-"));
+  dataDir = tmpDir("graphview-test-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
-  dir = mkdtempSync(join(tmpdir(), "graphview-test-"));
+  dir = tmpDir("graphview-test-");
   cpSync(new URL("../../fixtures/recipe-app", import.meta.url), dir, { recursive: true });
 });
 afterEach(() => { delete process.env.GRAPHVIEW_DATA_DIR; });

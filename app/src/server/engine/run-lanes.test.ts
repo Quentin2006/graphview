@@ -3,8 +3,7 @@
 // All Podman calls go through the injectable fake runner: no real container is needed.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -20,6 +19,7 @@ import { projectDataDir } from "./paths.ts";
 import { getNodeFileRoots, setNodeFileRoots, ConfineError, resolveInRoots } from "./confined.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 30_000): Promise<T> {
@@ -42,7 +42,7 @@ function git(args: string[], cwd = dir): string {
 }
 
 function initRepo(graph: Graph | ((dir: string) => Graph)): void {
-  dir = mkdtempSync(join(tmpdir(), "gv-lanes-"));
+  dir = tmpDir("gv-lanes-");
   git(["init", "-b", "main", "-q"]);
   git(["config", "user.name", "Graphview Test"]);
   git(["config", "user.email", "test@example.com"]);
@@ -61,7 +61,7 @@ const node = (id: string, directive: string, outputs: string[], extra: Partial<G
 });
 
 async function setup(graph: Graph | ((dir: string) => Graph), opts: { symlinkedProject?: boolean } = {}) {
-  dataDir = mkdtempSync(join(tmpdir(), "gv-lanes-data-"));
+  dataDir = tmpDir("gv-lanes-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GV_TEST_HOST_ISOLATION = "0";
   process.env.GV_TEST_FAKE_PODMAN = "1";
@@ -70,7 +70,7 @@ async function setup(graph: Graph | ((dir: string) => Graph), opts: { symlinkedP
   initRepo((d) => ({ ...(typeof graph === "function" ? graph(d) : graph), defaultModel: "faux/faux-1" }));
   // A symlinked project dir: the refs path cited/mounted must still be the canonical one.
   const projectDir = opts.symlinkedProject
-    ? (() => { const link = join(mkdtempSync(join(tmpdir(), "gv-lanes-link-")), "project"); symlinkSync(dir, link); return link; })()
+    ? (() => { const link = join(tmpDir("gv-lanes-link-"), "project"); symlinkSync(dir, link); return link; })()
     : dir;
   const { models } = nodeModels();
   engine = await createEngine({ projectDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
@@ -386,7 +386,7 @@ describe("lane engine", () => {
     await setup({ name: "g", goal: "refs escape", version: 1, edges: [], nodes: [
       node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
     ] });
-    const secrets = mkdtempSync(join(tmpdir(), "gv-lanes-secrets-"));
+    const secrets = tmpDir("gv-lanes-secrets-");
     writeFileSync(join(secrets, "id_rsa"), "PRIVATE KEY");
     symlinkSync(secrets, join(dir, ".graph", "g", "refs"));
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -458,7 +458,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("refreshes a running node's file roots when the graph's mounts change mid-run", async () => {
-    const mountDir = mkdtempSync(join(tmpdir(), "gv-mount-"));
+    const mountDir = tmpDir("gv-mount-");
     await setup({ name: "g", goal: "mount refresh", version: 1, edges: [], nodes: [
       node("a", "ASK mount ready?; WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], {
         mounts: [{ path: mountDir, mode: "rw", why: "test mount for the file tools" }],
@@ -489,7 +489,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("refreshes a running host node's file roots when syncGraph removes a mount", async () => {
-    const mountDir = mkdtempSync(join(tmpdir(), "gv-mount-"));
+    const mountDir = tmpDir("gv-mount-");
     await setup({ name: "g", goal: "host mount refresh", version: 1, edges: [], nodes: [
       node("a", "ASK mount ready?; SUBMIT", [], {
         isolation: "host",
@@ -513,7 +513,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("re-reads the graph after ensureLaneRunning before installing file roots", async () => {
-    const mountDir = mkdtempSync(join(tmpdir(), "gv-mount-"));
+    const mountDir = tmpDir("gv-mount-");
     const fake = await setup({ name: "g", goal: "stale graph guard", version: 1, edges: [], nodes: [
       node("a", "ASK mount ready?; BASH echo first; BASH echo second; SUBMIT", [], {
         mounts: [{ path: mountDir, mode: "rw", why: "test mount for the file tools" }],
@@ -544,7 +544,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("refreshes file roots when an exec retries after the container stopped", async () => {
-    const mountDir = mkdtempSync(join(tmpdir(), "gv-mount-"));
+    const mountDir = tmpDir("gv-mount-");
     const fake = await setup({ name: "g", goal: "retry refresh", version: 1, edges: [], nodes: [
       node("a", "ASK mount ready?; BASH echo retry-refresh; SUBMIT", [], {
         mounts: [{ path: mountDir, mode: "rw", why: "test mount for the file tools" }],
@@ -577,7 +577,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("re-reads the graph after the retry's ensureLaneRunning before installing file roots", async () => {
-    const mountDir = mkdtempSync(join(tmpdir(), "gv-mount-"));
+    const mountDir = tmpDir("gv-mount-");
     const fake = await setup({ name: "g", goal: "retry stale graph guard", version: 1, edges: [], nodes: [
       node("a", "ASK mount ready?; BASH echo retry-stale; SUBMIT", [], {
         mounts: [{ path: mountDir, mode: "rw", why: "test mount for the file tools" }],
@@ -664,7 +664,7 @@ describe("lane engine", () => {
     resetPodmanCache();
     initRepo({ name: "g", goal: "no podman", version: 1,  defaultModel: "faux/faux-1", edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
-    dataDir = mkdtempSync(join(tmpdir(), "gv-lanes-data-"));
+    dataDir = tmpDir("gv-lanes-data-");
     process.env.GRAPHVIEW_DATA_DIR = dataDir;
     const { models } = nodeModels();
     engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });

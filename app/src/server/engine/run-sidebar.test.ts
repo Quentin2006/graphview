@@ -2,14 +2,13 @@
 // run view from a fresh snapshot. sidebarView keeps the view current through a document watch, so
 // repeated polls take no snapshot read, while a run change still reaches the sidebar.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { createRunEngine, RunDoc } from "./run.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 10_000): Promise<T> {
@@ -29,8 +28,8 @@ let storage: Awaited<ReturnType<typeof openNodeSqliteStorage>> | undefined;
 let run: ReturnType<typeof createRunEngine> | undefined;
 
 beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-sidebar-data-"));
-  dir = mkdtempSync(join(tmpdir(), "graphview-sidebar-"));
+  dataDir = tmpDir("graphview-sidebar-data-");
+  dir = tmpDir("graphview-sidebar-");
   storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
   harness = await Harness.open(storage, { models: nodeModels().models, registry: createRegistry() }, BACKGROUND_CONTEXT);
   run = createRunEngine({ projectDir: dir, context: BACKGROUND_CONTEXT, worktreeRoot: join(dataDir, "worktrees") });

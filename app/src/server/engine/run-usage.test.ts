@@ -1,8 +1,7 @@
 // Token-usage accounting: the UsageDoc mirror on LiveNode/LiveRunState, the fresh-retry fold-in,
 // and the tokenStopAt budget pause at settle boundaries.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -16,6 +15,7 @@ import { emptyNodeUsage, RunDoc, tokenStopNote } from "./run.ts";
 import { setRunSettings, runSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 30_000): Promise<T> {
@@ -62,7 +62,7 @@ let app: ReturnType<typeof createApp> | undefined;
 let faux: ReturnType<typeof directiveModels>;
 
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-usage-data-"));
+  dataDir = tmpDir("graphview-usage-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GV_RESUME_DELAYS_MS = "[10,10,10,10,10]";
 });
@@ -85,7 +85,7 @@ const graphOf = (nodes: GraphNode[], settings: Record<string, number> = {}): Gra
 
 async function setup(graph: Graph) {
   faux = directiveModels();
-  dir = mkdtempSync(join(tmpdir(), "graphview-usage-"));
+  dir = tmpDir("graphview-usage-");
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${faux.model.provider}/${faux.model.modelId}` }, null, 2));
   engine = await createEngine({ projectDir: dir, dataDir, models: faux.models, onPropose: async () => ({ ok: true, text: "stub" }) });
@@ -208,7 +208,7 @@ describe("token usage mirror", () => {
     // Seed a running doc whose nodes' usage mirror already equals archived + their
     // (absent) conversation snapshots, before any engine owns the storage.
     faux = directiveModels();
-    dir = mkdtempSync(join(tmpdir(), "graphview-usage-"));
+    dir = tmpDir("graphview-usage-");
     const graph = graphOf([
       agent("a", "SUBMIT", ["a.txt"]), agent("b", "SUBMIT", ["b.txt"]), agent("c", "SUBMIT", ["c.txt"]),
     ]);

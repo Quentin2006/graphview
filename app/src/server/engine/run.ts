@@ -3135,12 +3135,24 @@ export function createRunEngine(opts: RunEngineOptions): {
     return profile === "editNoShell" ? [bashTool] : [];
   };
 
+  /** The tool filter a node conversation starts with. `configure()` replaces the stored filter as a
+   *  whole, so re-applying a profile must repeat every removal, never only the new ones. */
+  const conversationToolsFor = (node: GraphNode): any => ({
+    remove: [submitRoute, milestoneRead, submitSummary,
+      ...(nodeKind(node) === "agent" ? [] : [spawnSubagent]), ...capabilityToolsFor(node)] as any,
+  });
+
   async function afterNodeAccepted(name: string, nodeId: string, summary: string) {
     const rec = (await readRun(name))?.nodes[nodeId];
     if (!rec?.lane || !rec.branch) return { ok: true as const };
-    // Verify-only nodes write nothing: never commit or publish their lane changes.
+    // Verify-only nodes write nothing: never commit or publish their lane changes. The check
+    // container mounts the lane writable, so discard its leftovers too: the next node sharing the
+    // lane would otherwise commit them with `git add -A`.
     const node = (await readGraph(name))?.nodes.find((n) => n.id === nodeId);
-    if (node && isVerifyOnlyNode(node)) return { ok: true as const };
+    if (node && isVerifyOnlyNode(node)) {
+      const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: headRef(rec.branch), runner: gitRunner });
+      return rewound.ok ? { ok: true as const } : rewound;
+    }
     const current = await gitRunner(["symbolic-ref", "--quiet", "HEAD"], rec.workspaceDir, undefined, { lane: true });
     if (!current.ok || current.stdout.trim() !== headRef(rec.branch))
       return { ok: false as const, error: `Return to your lane branch ${rec.branch} before submitting.` };
@@ -4182,7 +4194,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           // spawn_subagent is agent-kind only: removed here for join (the default-toolset path);
           // condition/milestone pass explicit allowlists that never include it. submitSummary is
           // removed for every kind (only a subagent child's explicit allowlist selects it).
-          tools: opts.tools ?? { remove: [submitRoute, milestoneRead, submitSummary, ...(nodeKind(node) === "agent" ? [] : [spawnSubagent]), ...capabilityTools] as any },
+          tools: opts.tools ?? conversationToolsFor(node),
           // pi-durable: an unset maxTurns means no limit (generation.js only ends a run when it is defined).
         },
       }, ctx);
@@ -4233,8 +4245,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     const conv = await harness.conversation(convId as never, ctx);
     if (!conv) { dropConversationRoots(convId); return; }
     // A reused conversation keeps the tools it was created with: re-apply the profile so a graph
-    // edit that tightens capabilities reaches it too. Removing an absent tool is a no-op.
-    if (!created && capabilityTools.length) await conv.configure({ tools: { remove: capabilityTools } }, ctx);
+    // edit that tightens capabilities reaches it too. The stored filter is replaced as a whole,
+    // so this passes the full creation filter, not only the new removals.
+    if (!created && capabilityTools.length) await conv.configure({ tools: conversationToolsFor(node) }, ctx);
     // node_start: startConversation is the single choke point every kind's conversation passes through
     // (milestone excluded inside fireLifecycleHook). Deduped per seq there (persisted, so a crash-heal
     // restart of the same seq doesn't re-fire), so continuations don't re-fire.
@@ -7083,7 +7096,7 @@ Do the work now.`;
         const remove = capabilityToolsFor(node);
         if (!remove.length) continue;
         const conv = await harness.conversation(rec.conversationId as never, ctx).catch(() => undefined);
-        await conv?.configure({ tools: { remove } }, ctx).catch((e) => {
+        await conv?.configure({ tools: conversationToolsFor(node) }, ctx).catch((e) => {
           console.warn(`[graphview] graph "${name}": capabilities for node "${id}" not applied: ${(e as Error).message ?? String(e)}`);
         });
       }

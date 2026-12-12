@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { AgentDoc, createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
@@ -551,6 +551,42 @@ describe("lane engine", () => {
     expect(git(["branch", "--list", "gv/g/l/v"], lane.dir)).toContain("gv/g/l/v");
     expect(git(["ls-tree", "--name-only", "gv/g/l/v"], lane.dir)).not.toContain("check-wrote.txt");
     if (git(["branch", "--list", "gv/g/main"])) expect(git(["ls-tree", "--name-only", "gv/g/main"])).not.toContain("check-wrote.txt");
+  }, 90_000);
+
+  it("a verify-only node leaves no check leftovers for the next node in its lane to commit", async () => {
+    await setup({ name: "g", goal: "verify only leftovers", version: 1, edges: [{ from: "v", to: "n", label: "next" }], nodes: [
+      node("v", "SUBMIT", [], { isolation: "host", output: { files: [], summary: true, check: "echo check > check-wrote.txt" } }),
+      node("n", "WRITE n.txt|ok; SUBMIT", ["n.txt"]),
+    ] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.v.status).toBe("done");
+    expect(done.nodes.n.status).toBe("done");
+    // The check left its file in the lane worktree; the next node in the lane must not commit it.
+    const files = git(["ls-tree", "--name-only", "gv/g/main"]).split("\n");
+    expect(files).toContain("n.txt");
+    expect(files).not.toContain("check-wrote.txt");
+  }, 90_000);
+
+  it("re-applying a capability profile keeps the filters a conversation was created with", async () => {
+    setRunSettings({ maxAttempts: 1 });
+    await setup({ name: "g", goal: "keep base filters", version: 1, edges: [], nodes: [
+      node("a", "ASK ready?; WRITE x.txt|hi; SUBMIT", ["x.txt"]),
+    ] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const ask = await until("question", async () => (await view("g"))?.inbox.find((i) => i.kind === "question"));
+    const convId = (await view("g"))!.nodes.a.conversationId!;
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+    g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, capabilities: "readOnly" } : n);
+    writeFileSync(graphPath, JSON.stringify(g, null, 2));
+    await engine!.run.syncGraph("g");
+    // configure() replaces the stored filter: the write/bash removals must not re-enable the
+    // tools the conversation was created without.
+    const agent = await withStoredRun((h) => h.snapshot(AgentDoc, convId as never, BACKGROUND_CONTEXT));
+    const remove = (agent?.tools as { remove?: string[] } | undefined)?.remove ?? [];
+    expect(remove).toEqual(expect.arrayContaining(["write", "edit", "bash", "submit_route", "read_graph_file", "submit_summary"]));
+    await engine!.run.answerQuestion("g", "a", ask.taskId!, "ready");
   }, 90_000);
 
   it("re-reads the graph after ensureLaneRunning before installing file roots", async () => {

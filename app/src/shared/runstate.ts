@@ -134,6 +134,8 @@ export interface LiveNode {
   lastCheckFailSha?: string | null;
   /** Consecutive check failures whose submission made no file changes since the previous failed check. */
   noProgressChecks?: number;
+  /** The node finished by verified abstention (submit_output with noChange) instead of producing a change. */
+  noChange?: boolean;
   /** Effective isolation of this node's execution ("container" by default). */
   isolation?: NodeIsolation;
   /** Lane id and container used by this node (container nodes). */

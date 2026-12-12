@@ -1444,7 +1444,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   } else {
     // No dock status sentence: the header chip already says it once.
     composer = status === "done" && live?.summary
-      ? <div className="msg ai done"><Markdown text={`Done: ${live.summary}`} /></div>
+      ? <div className="msg ai done"><Markdown text={`Done${live.noChange ? " (no change needed)" : ""}: ${live.summary}`} /></div>
       : null;
   }
 

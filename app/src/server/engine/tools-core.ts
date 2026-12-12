@@ -121,6 +121,8 @@ export interface NodeToolHost {
   requestedNodeAborts: Set<number>;
 
   execForNode(name: string, nodeId: string, command: string, timeoutMs: number, signal?: AbortSignal, onOutput?: (chunk: string) => void): Promise<CheckResult>;
+  /** Stable fingerprint of a workspace tree (HEAD tree + diff + untracked contents); null when it cannot be read. */
+  workspaceMarker(dir: string): Promise<string | null>;
   runShell(command: string, timeoutMs: number, signal?: AbortSignal, cwd?: string, loginOutput?: (chunk: string) => void): Promise<CheckResult & { timedOut: boolean }>;
   runCheckInContainer(command: string, dir: string, signal?: AbortSignal, meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, mounts?: NodeMount[]): Promise<MilestoneCheckResult>;
   seedCheckDeps(dir: string): Promise<{ mounts: NodeMount[]; linked: string[] }>;
@@ -256,7 +258,7 @@ export class NodeToolService {
       reuseConversation,
       runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, runShell, seedCheckDeps, serialize,
       signalGateAllow, spacesFor, testMode, tip, trackCheck, transcriptTail,
-      validateOutputs, wakeRun,
+      validateOutputs, wakeRun, workspaceMarker,
     } = this.host;
     const { GateDecision, Grant } = this.host.signals;
     const { api, context } = call;
@@ -651,6 +653,16 @@ export class NodeToolService {
         if (failure) return failCheck(failure, check.groupAlive);
       }
 
+      // B24: a no-change claim is verified, not trusted. The declared outputs already passed the
+      // contract check above and the check (if any) passed; the workspace must also be exactly as
+      // this start left it, or the node would be recording an abstention over its own edits.
+      const noChange = args.noChange === true;
+      if (noChange) {
+        const marker = await workspaceMarker(rec.workspaceDir ?? projectDir);
+        if (rec.startMarker == null || marker === null || marker !== rec.startMarker)
+          return text("noChange was not accepted: the workspace changed since this attempt started (or could not be read). Submit your changes normally, or revert them, and explain in the summary what you verified.", true);
+      }
+
       // Test-only: die after the check but before the durable completion commit.
       if (testMode() && process.env.GV_TEST_CRASH_AT === "before-done" && process.env.GV_TEST_CRASH_NODE === where.node) {
         process.kill(process.pid, "SIGKILL");
@@ -678,6 +690,7 @@ export class NodeToolService {
       await api.commit(async (tx) => {
         const d = await runDoc(tx, name);
         if (d.nodes[where.node]?.status !== "running" || d.nodes[where.node]?.seq !== rec.seq) return;
+        if (noChange) d.nodes[where.node]!.noChange = true;
         markDone(d, where.node, args.summary, files, materialization ?? null);
       }, context);
       await fireLifecycleHook("node_done", name, where.node);

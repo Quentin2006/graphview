@@ -56,6 +56,8 @@ Enforcement: `checkMounts` / `mountProblem` and the per-kind checks in `app/src/
 
 Runs a full LLM conversation (optional `model`, read-write tools in its lane workspace). Reads `prompt`, `input.files` and upstream summaries, finishes with `submit_output(files, summary)`.
 
+**No-change submissions.** When the task needs no change, an agent can finish with `submit_output(files, summary, noChange: true)`. The claim is verified, not trusted: the normal contract check still runs (declared outputs must already exist), the node's `output.check` (if any) must pass, and the workspace must be unchanged since the attempt started (the engine fingerprints the HEAD tree, diff and untracked contents at start and compares at submit). A rejected claim returns an error and the conversation continues; an accepted one records the node as done with the `noChange` outcome ("done (no change needed)"). After a failed check with no edits, the re-prompt offers this abstention route so a node can stop looping on a check it cannot satisfy.
+
 #### Condition node (= agent)
 
 An agent that **must** finish with `submit_route(route, reason)`. Receives its `prompt`, `input.files`, upstream summaries, and upstream node outputs (but not their conversations). Uses read-only tools by default.

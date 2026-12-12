@@ -692,8 +692,9 @@ it("clears the no-progress counter when the workspace marker is unknown", async 
   setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
   let treeCalls = 0;
   const gitRunner: GitRunner = async (args, cwd, env, o) => {
-    // Fail only the third marker lookup (third failed check): marker becomes null there.
-    if (args[0] === "rev-parse" && args.includes("HEAD^{tree}") && ++treeCalls === 3)
+    // Fail only the fourth marker lookup: the first is the attempt's start baseline (B24), then
+    // one per failed check, so this is the third failed check: marker becomes null there.
+    if (args[0] === "rev-parse" && args.includes("HEAD^{tree}") && ++treeCalls === 4)
       return { ok: false, code: 1, stdout: "", stderr: "injected rev-parse failure" };
     return systemGitRunner(args, cwd, env, o);
   };

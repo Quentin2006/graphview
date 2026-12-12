@@ -887,6 +887,26 @@ describe("condition nodes", () => {
       expect(errs(g).join("\n"), JSON.stringify(patch)).toMatch(re);
     }
   });
+  it("validates named multi-checks (B11): order list, unique names, cwd inside the lane root", () => {
+    const withCheck = (check: unknown) => {
+      const g = exampleB();
+      (g.nodes[0]!.output as any).check = check;
+      return errs(g).join("\n");
+    };
+    expect(withCheck([{ name: "unit", command: "npm test" }, { name: "lint", command: "npm run lint", cwd: "packages/app" }])).toBe("");
+    expect(withCheck([{ name: "ok", command: "true", cwd: "a/../b" }])).toBe(""); // stays inside
+    expect(withCheck([{ name: "x", command: "true", cwd: "../outside" }])).toMatch(/output\.check\[0\]\.cwd must be a relative path inside the lane root/);
+    expect(withCheck([{ name: "x", command: "true", cwd: "/abs/path" }])).toMatch(/cwd must be a relative path inside the lane root/);
+    expect(withCheck([{ name: "x", command: "true", cwd: "a/../../outside" }])).toMatch(/cwd must be a relative path inside the lane root/);
+    expect(withCheck([{ name: "x", command: "true" }, { name: "x", command: "true" }])).toMatch(/duplicate output\.check name "x"/);
+    expect(withCheck([{ command: "true" }])).toMatch(/output\.check\[0\]\.name must be a non-empty string/);
+    expect(withCheck([{ name: "x", command: "  " }])).toMatch(/output\.check\[0\]\.command must be a non-empty string/);
+    expect(withCheck([])).toMatch(/output\.check array must have at least one check/);
+    expect(withCheck([{ name: "x", command: "true", bogus: 1 }])).toMatch(/output\.check\[0\] has unknown field "bogus"/);
+    const cond = exampleB();
+    (cond.nodes[1]!.output as any).check = [{ name: "x", command: "true" }];
+    expect(errs(cond).join("\n")).toMatch(/output\.check is not allowed on condition nodes/);
+  });
   it("accepts an agent feeding two independent conditions", () => {
     const g = exampleB();
     g.nodes.push(condN("second", { routes: [{ name: "yes", description: "d" }, { name: "no", description: "d" }] }));

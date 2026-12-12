@@ -178,6 +178,17 @@ describe("JSON schemas vs code", () => {
     expect(validateGraph(condCheckNull).ok).toBe(true);
   });
 
+  it("accepts named multi-checks and rejects malformed check items (B11)", () => {
+    const g = structuredClone(allKindsGraph);
+    g.nodes[0]!.output = { files: ["a.md"], summary: true, check: [
+      { name: "unit", command: "npm test" }, { name: "lint", command: "npm run lint", cwd: "packages/app" },
+    ] } as any;
+    expect(schemaErrs(graphSchema, g)).toEqual([]);
+    const bad = structuredClone(g) as any;
+    bad.nodes[0].output.check = [{ name: "unit" }]; // missing command
+    expect(schemaErrs(graphSchema, bad).join("\n")).toMatch(/matches no anyOf/);
+  });
+
   it("accepts one node of every kind structurally", () => {
     expect(schemaErrs(graphSchema, allKindsGraph)).toEqual([]);
     // The topology above is only a schema sample; conditions/forks have graph-wide

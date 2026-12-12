@@ -1,5 +1,6 @@
 import picomatch from "picomatch";
 import type { Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount, SubgraphExit } from "./types.ts";
+import { checkCwdSegments } from "./types.ts";
 import { SKILL_NAME_RE } from "./skills.ts";
 import { EXTENSION_CONFIG_MAX_CHARS, EXTENSION_ID_RE, isExtKind, parseExtKind, validateConfigValue, type KindRegistry } from "./extensions.ts";
 
@@ -474,7 +475,22 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
           errors.push(`${w}: milestone output.files must be []`);
         for (const f of n.output.files as string[]) { const pr = pathProblem(f, "output"); if (pr) errors.push(`${w}: output path "${f}" ${pr}`); }
         if (n.output.summary !== true) errors.push(`${w}: output.summary must be true`);
-        if (n.output.check != null && typeof n.output.check !== "string") errors.push(`${w}: output.check must be a string or null`);
+        if (n.output.check != null && typeof n.output.check !== "string" && !Array.isArray(n.output.check)) errors.push(`${w}: output.check must be a string, an array of named checks, or null`);
+        if (Array.isArray(n.output.check)) {
+          if (!n.output.check.length) errors.push(`${w}: output.check array must have at least one check`);
+          const names = new Set<string>();
+          for (const [i, c] of (n.output.check as unknown[]).entries()) {
+            const at = `${w}: output.check[${i}]`;
+            if (!isObj(c)) { errors.push(`${at} must be an object {name, command, cwd?}`); continue; }
+            if (typeof c.name !== "string" || !c.name.trim()) errors.push(`${at}.name must be a non-empty string`);
+            else if (names.has(c.name)) errors.push(`${w}: duplicate output.check name "${c.name}"`);
+            else names.add(c.name);
+            if (typeof c.command !== "string" || !c.command.trim()) errors.push(`${at}.command must be a non-empty string`);
+            if (c.cwd !== undefined && (typeof c.cwd !== "string" || checkCwdSegments(c.cwd) === null))
+              errors.push(`${at}.cwd must be a relative path inside the lane root`);
+            for (const k of Object.keys(c)) if (k !== "name" && k !== "command" && k !== "cwd") errors.push(`${at} has unknown field "${k}"`);
+          }
+        }
         if (n.output.check != null && kind === "condition") errors.push(`${w}: output.check is not allowed on condition nodes`);
         if (n.output.check != null && kind === "subgraph") errors.push(`${w}: output.check is not allowed on subgraph nodes`);
         if (kind === "condition" && !noOutputs) errors.push(`${w}: condition output.files must be []`);

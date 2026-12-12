@@ -406,6 +406,60 @@ it("re-parks a risky check whose command changed while its gate was open, instea
   expect(fixture.podman.execs.some((e) => e.join(" ").includes("echo check-c1"))).toBe(false);
 });
 
+it("runs named multi-checks in order, honoring cwd, and records each result by name (B11)", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = [
+    { name: "first", command: "echo b11-first" },
+    { name: "second", command: "echo b11-second", cwd: "sub/dir" },
+  ];
+  fixture = deliveryFixture(withReview(m));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  const i1 = fixture.podman.execs.findIndex((e) => e.includes("echo b11-first"));
+  const i2 = fixture.podman.execs.findIndex((e) => e.includes("echo b11-second"));
+  expect(i1).toBeGreaterThanOrEqual(0);
+  expect(i2).toBeGreaterThan(i1);
+  // cwd reaches the container exec as -w <worktree>/sub/dir (before the container name).
+  const execCall = fixture.podman.calls.find((c) => c[0] === "exec" && c.includes("echo b11-second"))!;
+  const wAt = execCall.indexOf("-w");
+  expect(wAt).toBeGreaterThanOrEqual(0);
+  expect(execCall[wAt + 1]).toMatch(/milestone-check-[^ ]*\/sub\/dir$/);
+  expect(run.nodes.m.checks).toEqual([
+    expect.objectContaining({ name: "first", ok: true }),
+    expect.objectContaining({ name: "second", ok: true }),
+  ]);
+});
+
+it("stops named multi-checks at the first failure and names it (B11)", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = [
+    { name: "first", command: "echo b11-out; false" },
+    { name: "second", command: "echo b11-never" },
+  ];
+  fixture = deliveryFixture(withReview(m));
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  expect(held.text).toBe("echo b11-out; false");
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m).toMatchObject({ status: "held", checkFailures: 1 });
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({
+    reason: "check-failed", text: expect.stringContaining('Check "first" failed'),
+  });
+  expect(run.inbox.find((i) => i.kind === "raise")!.text).toContain("b11-out");
+  expect(run.inbox.find((i) => i.kind === "raise")!.text).not.toContain("second");
+  // Only the first check ran and was recorded; the second never executed (no second host gate).
+  expect(run.nodes.m.checks).toEqual([expect.objectContaining({ name: "first", ok: false })]);
+  expect(run.inbox.filter((i) => i.kind === "held")).toHaveLength(1);
+});
+
 it("re-parks the milestone host fallback when the check changed after its gate opened", async () => {
   setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
   const m = milestone("m");

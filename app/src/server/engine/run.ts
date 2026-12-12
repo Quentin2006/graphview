@@ -25,8 +25,9 @@ import {
 } from "./tools-core.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
-import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import type { Graph, GraphEdge, GraphNode, NamedCheck, NodeKind, NodeMount } from "../../shared/types.ts";
+import { checkCwdSegments, normalizeChecks } from "../../shared/types.ts";
+import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NamedCheckResult, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
@@ -337,6 +338,8 @@ export type NodeRunRec = {
   loopNote: string | null;
   loopCompactionId: number | null;
   checkFailures: number;
+  /** Named-check outcomes from the last check run (B11); null/absent on old records. */
+  checks?: NamedCheckResult[] | null;
   /** Workspace marker at the previous failed check; null until the first check failure (or on old docs). */
   lastCheckFailSha: string | null;
   /** Consecutive check failures with no file changes since the previous failed check. */
@@ -726,6 +729,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     loopNote: r.loopNote ?? null,
     loopCompactionId: r.loopCompactionId ?? null,
     checkFailures: r.checkFailures ?? 0,
+    checks: r.checks ?? null,
     lastCheckFailSha: r.lastCheckFailSha ?? null,
     noProgressChecks: r.noProgressChecks ?? 0,
     isolation: r.isolation ?? "host",
@@ -2488,12 +2492,30 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
   }
 
+  /** Join a validated relative check cwd onto a root; an invalid/escaping cwd falls back to the root
+   *  (graph validation rejects those, so this only guards hand-edited state). */
+  function checkCwdJoin(root: string, rel?: string): string {
+    const segs = rel ? checkCwdSegments(rel) : [];
+    return segs && segs.length ? join(root, ...segs) : root;
+  }
+
+  /** Record named-check outcomes for the panel; seq/status-guarded like recordCheckFailure. */
+  async function recordCheckResults(name: string, nodeId: string, seq: number, results: NamedCheckResult[]): Promise<void> {
+    if (!results.length) return;
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      const r = d.nodes[nodeId];
+      if (r?.status !== "running" || r.seq !== seq || isSuperseded(name, nodeId, seq)) return;
+      r.checks = results.map((x) => ({ name: x.name, ok: x.ok, code: x.code, out: x.out?.slice(0, 500) }));
+    }, ctx).catch(() => {});
+  }
+
   /** Every shell execution for a container node goes through `podman exec`; host nodes keep runShell. */
   async function execForNode(name: string, nodeId: string, command: string, timeoutMs: number, signal?: AbortSignal,
-    onOutput?: (chunk: string) => void): Promise<{ ok: boolean; out: string; code: number; killed: boolean; groupAlive: boolean; pid?: number }> {
+    onOutput?: (chunk: string) => void, cwd?: string): Promise<{ ok: boolean; out: string; code: number; killed: boolean; groupAlive: boolean; pid?: number }> {
     const rec = (await readRun(name))?.nodes[nodeId];
     if (rec?.isolation !== "container" || !rec.lane) {
-      const r = await runShell(command, timeoutMs, signal, rec?.workspaceDir ?? projectDir);
+      const r = await runShell(command, timeoutMs, signal, checkCwdJoin(rec?.workspaceDir ?? projectDir, cwd));
       return { ...r, killed: r.killed };
     }
     let handle: LaneHandle;
@@ -2511,7 +2533,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
     signal?.throwIfAborted();
     const argv = ["bash", "-lc", command];
-    const execute = (container: LaneHandle) => container.exec(argv, { cmd: argv, timeoutMs, signal, onOutput, cwd: rec.workspaceDir });
+    const execute = (container: LaneHandle) => container.exec(argv, { cmd: argv, timeoutMs, signal, onOutput, cwd: checkCwdJoin(rec.workspaceDir, cwd) });
     let result = await execute(handle);
     if (result.code === 125 && !result.killed && /container state improper|no (?:such )?container|container .*not running/i.test(result.out)) {
       // Podman never started this command: the container stopped between the probe and exec.
@@ -2555,13 +2577,13 @@ export function createRunEngine(opts: RunEngineOptions): {
   }
 
   /** Host execution of a milestone check; reached only through the held-check-host gate (see submit_output). */
-  async function runMilestoneCheckOnHost(command: string, head: string, signal?: AbortSignal): Promise<MilestoneCheckResult> {
+  async function runMilestoneCheckOnHost(command: string, head: string, signal?: AbortSignal, cwd?: string): Promise<MilestoneCheckResult> {
     const parent = await mkdtemp(join(dataDir, "milestone-check-"));
     const dir = join(parent, "tree");
     try {
       await addWorktree(projectDir, dir, head);
       await seedCheckDeps(dir);
-      return await runShell(command, checkTimeoutMs(), signal, dir);
+      return await runShell(command, checkTimeoutMs(), signal, checkCwdJoin(dir, cwd));
     } catch (err) {
       signal?.throwIfAborted();
       return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
@@ -2575,7 +2597,7 @@ export function createRunEngine(opts: RunEngineOptions): {
    *  (the milestone temp worktree, or the milestone-resolver worktree). The caller owns `dir`;
    *  candidate code never runs on the host implicitly. */
   async function runCheckInContainer(command: string, dir: string, signal?: AbortSignal,
-    meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, mounts?: NodeMount[]): Promise<MilestoneCheckResult> {
+    meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, mounts?: NodeMount[], cwd?: string): Promise<MilestoneCheckResult> {
     try {
       const dockerfileText = meta?.dockerfileRefs ? await dockerfileTextAtRefs(meta.dockerfileRefs) : undefined;
       const image = await ensureImage({
@@ -2584,7 +2606,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       });
       if (!image.ok) return { ok: false, out: image.error, code: 125, killed: false, groupAlive: false, containerUnavailable: image.error };
       const checked = await runEphemeralCheck({
-        image: image.tag, dir, command, timeoutMs: checkTimeoutMs(), signal, runner: podmanRunner, mounts,
+        image: image.tag, dir, command, timeoutMs: checkTimeoutMs(), signal, runner: podmanRunner, mounts, cwd: cwd ? checkCwdJoin(dir, cwd) : undefined,
         labels: {
           "graphview.project": shortHash, "graphview.server": opts.serverId ?? "graphview",
           ...(meta?.graph ? { "graphview.graph": meta.graph } : {}),
@@ -2603,13 +2625,13 @@ export function createRunEngine(opts: RunEngineOptions): {
   /** A milestone checks the immutable candidate, not the user's checkout, in an ephemeral
    *  networkless container; agent-committed candidate code never runs on the host implicitly. */
   async function runMilestoneCheck(command: string, head: string, signal?: AbortSignal,
-    meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }): Promise<MilestoneCheckResult> {
+    meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, cwd?: string): Promise<MilestoneCheckResult> {
     const parent = await mkdtemp(join(dataDir, "milestone-check-"));
     const dir = join(parent, "tree");
     try {
       await addWorktree(projectDir, dir, head);
       const { mounts } = await seedCheckDeps(dir);
-      return await runCheckInContainer(command, dir, signal, meta, mounts);
+      return await runCheckInContainer(command, dir, signal, meta, mounts, cwd);
     } catch (err) {
       signal?.throwIfAborted();
       return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
@@ -2761,7 +2783,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     readGraph, readRun, runDoc, nodeOf, isSuperseded, spacesFor, graphBranchOf, headRef, tip, contains,
     serialize, checkTimeoutMs, classify, nodeIsolation, legacyHostTests, testMode, nap, plain, isolationSettings,
     normalizeNodeUsage, recUsageView,
-    recordFailure, recordCheckFailure, markDone, materializationFor, pushInbox, pushHeld, fireHeld, fireQuestion, closeSegment,
+    recordFailure, recordCheckFailure, recordCheckResults, markDone, materializationFor, pushInbox, pushHeld, fireHeld, fireQuestion, closeSegment,
     raiseNode, wakeRun, fireLifecycleHook, reuseConversation, lockFor, activeChecks, trackCheck, requestedNodeAborts,
     execForNode, runShell, runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, checkFailure,
     seedCheckDeps, checkGateSuffix,
@@ -3339,7 +3361,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           // a deny returns the same {block} shape as classify above, so the model sees the reason as a tool error.
           if (!where || !rec) return undefined;
           // submit_output carries the server-side check (not a tool arg) so deny-by-command hooks can inspect it.
-          let checkExtra: { check: string | null; cwd: string } | Record<string, never> = {};
+          let checkExtra: { check: string | NamedCheck[] | null; cwd: string } | Record<string, never> = {};
           if (call.name === "submit_output") {
             const graphNow = await readGraph(where.graph);
             checkExtra = { check: (graphNow && nodeOf(graphNow, where.node)?.output.check) ?? null, cwd: rec.workspaceDir ?? projectDir };
@@ -3758,14 +3780,18 @@ export function createRunEngine(opts: RunEngineOptions): {
       await raiseNode(name, node.id, "contract", validated.why, rec.seq);
       return null;
     }
-    if (node.output.check) {
+    const joinChecks = normalizeChecks(node.output.check);
+    if (joinChecks.length) {
       const containerJoin = rec.isolation === "container";
-      const cls = containerJoin ? {} : classify(node.output.check);
-      if (cls.block) return `Check command blocked: ${cls.block} (${node.output.check})`;
-      if (cls.hold) return `Check command needs Allow (${node.output.check}); the resolver conversation can run it with bash`;
+      for (const c of joinChecks) {
+        if (containerJoin) continue;
+        const cls = classify(c.command);
+        if (cls.block) return `Check command blocked: ${cls.block} (${c.command})`;
+        if (cls.hold) return `Check command needs Allow (${c.command}); the resolver conversation can run it with bash`;
+      }
       const lock = containerJoin ? { granted: true as const }
         : await lockFor(name).acquire(runTaskId, `lock.join-check.${node.id}.${rec.seq}`, ctx);
-      if (!lock.granted) return `Check command waited for the graph lock (${node.output.check}); retry after the lock is free`;
+      if (!lock.granted) return `Check command waited for the graph lock (${joinChecks[0]!.command}); retry after the lock is free`;
       // Pause aborts this schedule invocation (and joins register a controller pauseRun aborts directly):
       // either signal kills the check, unlike the engine-wide background signal it used to run under.
       const key = joinCheckKey(name, node.id);
@@ -3773,13 +3799,20 @@ export function createRunEngine(opts: RunEngineOptions): {
       joinCheckAborts.set(key, checkAbort);
       const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, checkAbort.signal]) : checkAbort.signal;
       try {
-        const result = await trackCheck(key, execForNode(name, node.id, node.output.check, checkTimeoutMs(), signal));
-        if (signal.aborted) return null; // an abort is not a check failure; the paused node was already reset
-        const failure = checkFailure(node.output.check, result);
-        if (failure) {
-          await recordCheckFailure(name, node.id, rec.seq, failure, result.groupAlive);
-          return (await readRun(name))?.nodes[node.id]?.status === "running" ? failure : null;
+        const results: NamedCheckResult[] = [];
+        for (const c of joinChecks) {
+          const result = await trackCheck(key, execForNode(name, node.id, c.command, checkTimeoutMs(), signal, undefined, c.cwd));
+          if (signal.aborted) return null; // an abort is not a check failure; the paused node was already reset
+          results.push({ name: c.name, ok: result.ok && result.code === 0, code: result.code, out: result.out });
+          let failure = checkFailure(c.command, result);
+          if (failure && Array.isArray(node.output.check)) failure = failure.replace("Check command failed", `Check "${c.name}" failed`);
+          if (failure) {
+            await recordCheckResults(name, node.id, rec.seq, results);
+            await recordCheckFailure(name, node.id, rec.seq, failure, result.groupAlive);
+            return (await readRun(name))?.nodes[node.id]?.status === "running" ? failure : null;
+          }
         }
+        await recordCheckResults(name, node.id, rec.seq, results);
       } finally {
         if (joinCheckAborts.get(key) === checkAbort) joinCheckAborts.delete(key);
         if (!containerJoin) await lockFor(name).release(runTaskId, withoutAbortSignal(ctx)).catch(() => {});
@@ -5256,7 +5289,7 @@ Do the work now.`;
         ...(r.attempt ? { attempt: r.attempt, maxAttempts: runSettings().maxAttempts } : {}), ...(r.workspace ? { workspace: r.workspace } : {}),
         ...(r.workspaceDir ? { workspaceDir: r.workspaceDir } : {}), ...(r.exitCode != null ? { exitCode: r.exitCode } : {}),
         ...(r.route ? { route: r.route } : {}), ...(r.routeReason ? { routeReason: r.routeReason } : {}),
-        ...(Object.keys(r.loopPasses).length ? { loopPasses: r.loopPasses } : {}), ...(r.checkFailures ? { checkFailures: r.checkFailures } : {}),
+        ...(Object.keys(r.loopPasses).length ? { loopPasses: r.loopPasses } : {}), ...(r.checkFailures ? { checkFailures: r.checkFailures } : {}), ...(r.checks?.length ? { checks: r.checks } : {}),
         ...(r.lastCheckFailSha ? { lastCheckFailSha: r.lastCheckFailSha } : {}), ...(r.noProgressChecks ? { noProgressChecks: r.noProgressChecks } : {}),
         ...(j?.picked ? { picked: j.picked } : {}), ...(j?.merged.length ? { mergedBranches: j.merged } : {}), ...(j?.conflicts.length ? { conflicts: j.conflicts } : {}),
         ...(r.resumes ? { resumes: r.resumes } : {}), ...(r.quotaResumes ? { quotaResumes: r.quotaResumes } : {}),

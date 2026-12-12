@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { Graph } from "../shared/types.ts";
+import { normalizeChecks } from "../shared/types.ts";
 import { acquireFileLock } from "./engine/filelock.ts";
 import { apiTokensPath } from "./engine/paths.ts";
 
@@ -230,6 +231,6 @@ export function scopeAllows(scopes: readonly TokenScope[], needed: TokenScope): 
  */
 export function hostRiskyNodeIds(graph: Graph): string[] {
   return graph.nodes
-    .filter((node) => node.isolation === "host" || (node.mounts ?? []).some((mount) => mount.mode === "rw") || (node.output?.check ?? "").trim() !== "")
+    .filter((node) => node.isolation === "host" || (node.mounts ?? []).some((mount) => mount.mode === "rw") || normalizeChecks(node.output?.check).length > 0)
     .map((node) => node.id);
 }

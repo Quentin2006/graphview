@@ -8,8 +8,10 @@
 // never re-implemented per runtime.
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { rm } from "node:fs/promises";
-import type { Graph, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { AskOption, GraphPrInfo, NodeUsage, RunSegment } from "../../shared/runstate.ts";
+import { join } from "node:path";
+import type { Graph, GraphNode, NamedCheck, NodeKind, NodeMount } from "../../shared/types.ts";
+import { checkCwdSegments, normalizeChecks } from "../../shared/types.ts";
+import type { AskOption, GraphPrInfo, NamedCheckResult, NodeUsage, RunSegment } from "../../shared/runstate.ts";
 import type { SkillStore } from "../skills.ts";
 import { commitAll, mergeIntoTarget, type GitRunner } from "./gitflow.ts";
 import { createPr, findGraphPr, mergePr, pushBranch, waitForMergeability, type GhRunner, type GraphPullRequest } from "./github.ts";
@@ -99,6 +101,8 @@ export interface NodeToolHost {
   /** Point a node record at another conversation, releasing the roots of the one it leaves. */
   reuseConversation(r: { conversationId: number | null }, next: number | null): void;
   recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold?: boolean): Promise<void>;
+  /** Record named-check outcomes (B11); optional so hosts without panels still run checks. */
+  recordCheckResults?(name: string, nodeId: string, seq: number, results: NamedCheckResult[]): Promise<void>;
   markDone(doc: RunDocState, nodeId: string, summary: string, files: string[], materialization?: Materialization | null): void;
   /** Provenance record for an accepted result; optional so hosts without fingerprints still work. */
   materializationFor?(name: string, nodeId: string, part: {
@@ -120,13 +124,13 @@ export interface NodeToolHost {
   trackCheck<T>(conversationId: number, check: Promise<T>): Promise<T>;
   requestedNodeAborts: Set<number>;
 
-  execForNode(name: string, nodeId: string, command: string, timeoutMs: number, signal?: AbortSignal, onOutput?: (chunk: string) => void): Promise<CheckResult>;
+  execForNode(name: string, nodeId: string, command: string, timeoutMs: number, signal?: AbortSignal, onOutput?: (chunk: string) => void, cwd?: string): Promise<CheckResult>;
   runShell(command: string, timeoutMs: number, signal?: AbortSignal, cwd?: string, loginOutput?: (chunk: string) => void): Promise<CheckResult & { timedOut: boolean }>;
-  runCheckInContainer(command: string, dir: string, signal?: AbortSignal, meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, mounts?: NodeMount[]): Promise<MilestoneCheckResult>;
+  runCheckInContainer(command: string, dir: string, signal?: AbortSignal, meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, mounts?: NodeMount[], cwd?: string): Promise<MilestoneCheckResult>;
   seedCheckDeps(dir: string): Promise<{ mounts: NodeMount[]; linked: string[] }>;
   checkGateSuffix(command: string): string;
-  runMilestoneCheck(command: string, head: string, signal?: AbortSignal, meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }): Promise<MilestoneCheckResult>;
-  runMilestoneCheckOnHost(command: string, head: string, signal?: AbortSignal): Promise<MilestoneCheckResult>;
+  runMilestoneCheck(command: string, head: string, signal?: AbortSignal, meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, cwd?: string): Promise<MilestoneCheckResult>;
+  runMilestoneCheckOnHost(command: string, head: string, signal?: AbortSignal, cwd?: string): Promise<MilestoneCheckResult>;
   checkFailure(command: string, result: CheckResult): string | null;
   afterNodeAccepted(name: string, nodeId: string, summary: string): Promise<AcceptedResult>;
   validateOutputs(root: string, node: GraphNode): Promise<{ ok: true; files: string[] } | { ok: false; why: string }>;
@@ -252,7 +256,7 @@ export class NodeToolService {
       graphBranchOf, graphPrInfo, headRef, isolationSettings, joinHeads, legacyHostTests,
       lockFor, markDone, mergeGraphHead, milestoneRefs, movedBase, nap, materializationFor,
       nodeIsolation, normalizeNodeUsage, plain, pushHeld, pushInbox, raiseNode,
-      recUsageView, recordCheckFailure, recordFailure, recordHostReviewAllow, requestedNodeAborts, resolverStatus,
+      recUsageView, recordCheckFailure, recordCheckResults, recordFailure, recordHostReviewAllow, requestedNodeAborts, resolverStatus,
       reuseConversation,
       runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, runShell, seedCheckDeps, serialize,
       signalGateAllow, spacesFor, testMode, tip, trackCheck, transcriptTail,
@@ -298,33 +302,45 @@ export class NodeToolService {
     };
 
     const isolation = rec.isolation ?? nodeIsolation(node);
+    // B11: checks run in order, stop at the first failure, each outcome recorded by name.
+    const checks = normalizeChecks(node.output.check);
+    const isArrayCheck = Array.isArray(node.output.check);
+    const cwdJoin = (root: string, rel?: string) => { const s = rel ? checkCwdSegments(rel) : []; return s && s.length ? join(root, ...s) : root; };
+    const namedFailure = (c: NamedCheck, r: CheckResult) => {
+      const f = checkFailure(c.command, r);
+      return f && isArrayCheck ? f.replace("Check command failed", `Check "${c.name}" failed`) : f;
+    };
+    const runResults: NamedCheckResult[] = [];
+    const recordRuns = async () => { if (runResults.length) await recordCheckResults?.(name, where.node, rec.seq, runResults).catch(() => {}); };
+    const pushResult = (c: NamedCheck, r: CheckResult) => { runResults.push({ name: c.name, ok: r.ok && r.code === 0, code: r.code, out: r.out }); };
     // Container nodes have no command gate and no graph lock; checks run inside the lane container.
     // Milestone checks run in an ephemeral container, but fall back to the host only through this
     // same gate (below), so they always take it.
-    if (node.output.check && (isolation !== "container" || rec.kind === "milestone")) {
-      const cls = classify(node.output.check);
-      if (cls.block) return holdCheck(`Check command blocked: ${cls.block} (${node.output.check})`);
+    if (checks.length && (isolation !== "container" || rec.kind === "milestone")) {
+      for (const c of checks) {
+      const cls = classify(c.command);
+      if (cls.block) return holdCheck(`Check command blocked: ${cls.block} (${c.command})`);
       if (cls.hold) {
-        const suffix = checkGateSuffix(node.output.check);
+        const suffix = checkGateSuffix(c.command);
         const key = `held-check.${api.taskId}.${suffix}`;
         const state = await api.readSignal(GateDecision, key, context);
-        if (state?.kind === "value" && !state.value.allow) return holdCheck(`The user denied the check command: ${node.output.check}`);
+        if (state?.kind === "value" && !state.value.allow) return holdCheck(`The user denied the check command: ${c.command}`);
         if (state === undefined) {
           let reviewerAllowed = false;
           if (isolationSettings().hostReview === "auto") {
             const verdict = await autoReviewHost({
-              graph: name, node: where.node, command: node.output.check,
-              cwd: rec.workspaceDir ?? projectDir,
+              graph: name, node: where.node, command: c.command,
+              cwd: cwdJoin(rec.workspaceDir ?? projectDir, c.cwd),
               verdict: "hold", reason: "risky check command",
               transcriptTail: await transcriptTail(Number(api.conversationId)),
               signal: context.abortSignal, parentConversationId: Number(api.conversationId),
             });
             if (verdict?.decision === "allow") {
-              await recordHostReviewAllow(name, where.node, node.output.check, verdict.reason);
+              await recordHostReviewAllow(name, where.node, c.command, verdict.reason);
               await signalGateAllow(api, key, context);
               reviewerAllowed = true;
             } else if (verdict?.decision === "deny") {
-              return holdCheck(`Auto-review denied the check command: ${verdict.reason} (${node.output.check})`);
+              return holdCheck(`Auto-review denied the check command: ${verdict.reason} (${c.command})`);
             }
             // No verdict (timeout/error): fall through to the user held gate below, never auto-allow.
           }
@@ -334,13 +350,14 @@ export class NodeToolService {
               pushInbox(doc, {
                 id: `held-check-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                 conversationId: Number(api.conversationId), taskId: Number(api.taskId),
-                text: node.output.check!, reason: "risky check command", resolved: false,
+                text: c.command, reason: "risky check command", resolved: false,
               });
             }, context);
-            this.host.fireHeld(name, where.node, `held-check-${api.taskId}-${suffix}`, node.output.check!, Number(api.taskId));
+            this.host.fireHeld(name, where.node, `held-check-${api.taskId}-${suffix}`, c.command, Number(api.taskId));
             return park([GateDecision.key(key)]);
           }
         }
+      }
       }
     }
 
@@ -358,39 +375,43 @@ export class NodeToolService {
           await raiseNode(name, where.node, "contract", validated.why, rec.seq);
           return text(validated.why, true);
         }
-        if (node.output.check) {
+        if (checks.length) {
           // Snapshot before the check: commitResolverTree's `add -A` must never publish files the
           // check itself wrote outside the conflicted set.
           const seeded = await seedCheckDeps(dir);
           try {
             const preCheckStatus = await resolverStatus(dir);
-            let result = await trackCheck(Number(api.conversationId), runCheckInContainer(node.output.check, dir, context.abortSignal,
-              { graph: name, node: where.node, dockerfileRefs: [state.head, state.target] }, seeded.mounts));
+            for (const c of checks) {
+            let result = await trackCheck(Number(api.conversationId), runCheckInContainer(c.command, dir, context.abortSignal,
+              { graph: name, node: where.node, dockerfileRefs: [state.head, state.target] }, seeded.mounts, c.cwd));
             if (result.containerUnavailable !== undefined) {
               // Same fail-closed fallback as the milestone check, but its OWN gate: an Allow of the
               // risky-check gate above (user or auto-reviewer) never counts as consent to run
               // candidate code on the host — this fallback is always presented separately.
-              const suffix = checkGateSuffix(node.output.check);
+              const suffix = checkGateSuffix(c.command);
               const key = `held-check-host.${api.taskId}.${suffix}`;
               const gate = await api.readSignal(GateDecision, key, context);
               if (gate?.kind === "value" && !gate.value.allow)
-                return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
+                return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${c.command}`);
               if (gate === undefined) {
                 await api.commit(async (tx) => {
                   const doc = await runDoc(tx, name);
                   pushInbox(doc, {
                     id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                     conversationId: Number(api.conversationId), taskId: Number(api.taskId),
-                    text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
+                    text: c.command, reason: "run milestone check on host (container unavailable)", resolved: false,
                   });
                 }, context);
-                this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, node.output.check!, Number(api.taskId));
+                this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, c.command, Number(api.taskId));
                 return park([GateDecision.key(key)]);
               }
-              result = await trackCheck(Number(api.conversationId), runShell(node.output.check, checkTimeoutMs(), context.abortSignal, dir));
+              result = await trackCheck(Number(api.conversationId), runShell(c.command, checkTimeoutMs(), context.abortSignal, cwdJoin(dir, c.cwd)));
             }
-            const failure = checkFailure(node.output.check, result);
-            if (failure) return failCheck(failure, result.groupAlive);
+            pushResult(c, result);
+            const failure = namedFailure(c, result);
+            if (failure) { await recordRuns(); return failCheck(failure, result.groupAlive); }
+            }
+            await recordRuns();
             const postCheckStatus = await resolverStatus(dir);
             const offending = [...postCheckStatus.entries()]
               .filter(([path, xy]) => preCheckStatus.get(path) !== xy).map(([path]) => path);
@@ -483,37 +504,41 @@ export class NodeToolService {
       }
       if ((verdict !== "approve" && verdict !== "changes") || !reviewed)
         return text("Submit files: [], a summary and a verdict of approve or changes.", true);
-      if (node.output.check) {
+      if (checks.length) {
         const held = await lockFor(name).acquire(Number(api.taskId), "lock.submit", context);
         if (!held.granted) return park([Grant.key(held.key)]);
         try {
-          let result = await trackCheck(Number(api.conversationId), runMilestoneCheck(node.output.check, reviewed.head, context.abortSignal,
-            { graph: name, node: where.node, dockerfileRefs: [reviewed.head, reviewed.base] }));
+          for (const c of checks) {
+          let result = await trackCheck(Number(api.conversationId), runMilestoneCheck(c.command, reviewed.head, context.abortSignal,
+            { graph: name, node: where.node, dockerfileRefs: [reviewed.head, reviewed.base] }, c.cwd));
           if (result.containerUnavailable !== undefined) {
             // Fail closed: candidate code must not run on the host because Podman/a container
             // happened to be unavailable. The host fallback has its OWN gate: a risky-check
             // Allow above (user or auto-reviewer) never counts as consent for the host run.
-            const suffix = checkGateSuffix(node.output.check);
+            const suffix = checkGateSuffix(c.command);
             const key = `held-check-host.${api.taskId}.${suffix}`;
             const state = await api.readSignal(GateDecision, key, context);
             if (state?.kind === "value" && !state.value.allow)
-              return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
+              return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${c.command}`);
             if (state === undefined) {
               await api.commit(async (tx) => {
                 const doc = await runDoc(tx, name);
                 pushInbox(doc, {
                   id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                   conversationId: Number(api.conversationId), taskId: Number(api.taskId),
-                  text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
+                  text: c.command, reason: "run milestone check on host (container unavailable)", resolved: false,
                 });
               }, context);
-              this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, node.output.check!, Number(api.taskId));
+              this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, c.command, Number(api.taskId));
               return park([GateDecision.key(key)]);
             }
-            result = await trackCheck(Number(api.conversationId), runMilestoneCheckOnHost(node.output.check, reviewed.head, context.abortSignal));
+            result = await trackCheck(Number(api.conversationId), runMilestoneCheckOnHost(c.command, reviewed.head, context.abortSignal, c.cwd));
           }
-          const failure = checkFailure(node.output.check, result);
-          if (failure) return failCheck(failure, result.groupAlive);
+          pushResult(c, result);
+          const failure = namedFailure(c, result);
+          if (failure) { await recordRuns(); return failCheck(failure, result.groupAlive); }
+          }
+          await recordRuns();
         } finally {
           await lockFor(name).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
         }
@@ -642,11 +667,15 @@ export class NodeToolService {
       }
       const files = validated.files;
 
-      if (node.output.check) {
-        // An aborted conversation kills the check child; the await below keeps the lock until it exits.
-        const check = await execForNode(name, where.node, node.output.check, checkTimeoutMs(), context.abortSignal);
-        const failure = checkFailure(node.output.check, check);
-        if (failure) return failCheck(failure, check.groupAlive);
+      if (checks.length) {
+        for (const c of checks) {
+          // An aborted conversation kills the check child; the await below keeps the lock until it exits.
+          const check = await execForNode(name, where.node, c.command, checkTimeoutMs(), context.abortSignal, undefined, c.cwd);
+          pushResult(c, check);
+          const failure = namedFailure(c, check);
+          if (failure) { await recordRuns(); return failCheck(failure, check.groupAlive); }
+        }
+        await recordRuns();
       }
 
       // Test-only: die after the check but before the durable completion commit.

@@ -14,6 +14,7 @@ import type { LibraryEntry, LibraryKind, LibraryOrigin } from "../shared/library
 import { librarySecretProblem, type LibraryStore } from "./library.ts";
 import { SkillStore } from "./skills.ts";
 import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
+import { normalizeChecks } from "../shared/types.ts";
 import type { ChatImage, Engine, ProposeResult } from "./engine/engine.ts";
 import { extensionOf, loadAsBase64, readUpload, writeBinaryAtomic } from "./uploads.ts";
 import { projectDataDir, projectId } from "./engine/paths.ts";
@@ -572,8 +573,8 @@ function scanLibraryEntry(entry: LibraryEntry): string | null {
     if (Array.isArray(n.mounts) && n.mounts.some((m) => isObj(m) && m.mode === "rw")) {
       return `node "${String(n.id)}" has an rw mount; rw mounts are never saved to the library`;
     }
-    const check = isObj(n.output) && typeof n.output.check === "string" ? n.output.check : null;
-    if (check && classify(check).hold) return `node "${String(n.id)}" has a HOLD-classified output.check; such checks are never saved to the library`;
+    const checks = isObj(n.output) ? normalizeChecks(n.output.check as never) : [];
+    if (checks.some((c) => classify(c.command).hold)) return `node "${String(n.id)}" has a HOLD-classified output.check; such checks are never saved to the library`;
   }
   return null;
 }

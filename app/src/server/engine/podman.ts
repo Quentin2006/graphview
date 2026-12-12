@@ -700,6 +700,8 @@ export interface RunEphemeralCheckArgs {
   labels?: Record<string, string>;
   /** Extra mounts (e.g. host-installed deps the candidate tree symlinks to), at their host paths. */
   mounts?: NodeMount[];
+  /** Working directory for the command (inside `dir`); defaults to `dir`. */
+  cwd?: string;
   /** Defaults to Podman. */
   profile?: RuntimeProfile;
 }
@@ -730,7 +732,7 @@ export async function runEphemeralCheck(args: RunEphemeralCheckArgs): Promise<Ep
   if (!started.ok) return { ok: false, code: 125, out: started.error, killed: false, unavailable: started.error };
   try {
     const cmd = ["bash", "-lc", args.command];
-    const result = await started.handle.exec(cmd, { cmd, timeoutMs: args.timeoutMs, signal: args.signal, cwd: args.dir });
+    const result = await started.handle.exec(cmd, { cmd, timeoutMs: args.timeoutMs, signal: args.signal, cwd: args.cwd ?? args.dir });
     return { ok: result.ok, code: result.code, out: result.out, killed: result.killed };
   } finally {
     await started.handle.remove().catch(() => {});

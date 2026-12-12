@@ -7,13 +7,48 @@ export interface InputContract {
   files: string[];
 }
 
+/** One named check in a multi-check list (B11). */
+export interface NamedCheck {
+  /** Unique (within the list), non-empty label; results are recorded under it. */
+  name: string;
+  /** Shell command run in the node's workspace (or `cwd`) before its output is accepted. */
+  command: string;
+  /** Optional working directory, relative to the lane/workspace root and inside it. */
+  cwd?: string;
+}
+
 export interface OutputContract {
   /** File paths / globs this node writes. May be [] for join, condition and milestone nodes. */
   files: string[];
   /** Every node also hands over a written summary. */
   summary: true;
-  /** Optional check command run in the node's workspace before its output is accepted. */
-  check?: string | null;
+  /** Optional check command run in the node's workspace before its output is accepted.
+   *  A single command string (legacy) or an ordered list of named checks, all of which must pass. */
+  check?: string | NamedCheck[] | null;
+}
+
+/** Normalize `output.check` to a list: legacy string -> one check named "check"; absent/blank -> []. */
+export function normalizeChecks(check: string | NamedCheck[] | null | undefined): NamedCheck[] {
+  if (typeof check === "string") return check.trim() ? [{ name: "check", command: check }] : [];
+  if (Array.isArray(check)) return check.filter((c) => c && typeof c.command === "string" && c.command.trim() !== "");
+  return [];
+}
+
+/**
+ * Lexical containment for a check `cwd`: returns the path segments inside the lane root, or null
+ * when `cwd` is absolute or escapes it (`..` past the root). Pure string work so the client bundle
+ * needs no `node:path`.
+ */
+export function checkCwdSegments(cwd: string | undefined | null): string[] | null {
+  if (cwd == null || cwd === "" || cwd === ".") return [];
+  if (cwd.startsWith("/") || cwd.startsWith("\\") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cwd) || cwd.startsWith("~")) return null;
+  const segs: string[] = [];
+  for (const part of cwd.split(/[\\/]+/)) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") { if (!segs.length) return null; segs.pop(); continue; }
+    segs.push(part);
+  }
+  return segs;
 }
 
 export type NodeKind = "agent" | "condition" | "join" | "milestone" | "subgraph";

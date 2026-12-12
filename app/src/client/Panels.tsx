@@ -1,6 +1,7 @@
 import "./panel.css";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from "react";
 import type { Graph, GraphNode } from "../shared/types.ts";
+import { normalizeChecks } from "../shared/types.ts";
 import type { SkillProposal, SkillSummary } from "../shared/skills.ts";
 import type { LibrarySummary } from "../shared/library.ts";
 import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
@@ -1504,7 +1505,10 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           <div className="contract">
             <div><h5>Input contract</h5><ul>{node.input.files.length ? node.input.files.map((f) => <li key={f}>{f}</li>) : <li>No inputs</li>}</ul></div>
             <div><h5>Output contract</h5><ul>{node.output.files.length ? node.output.files.map((f) => <li key={f}>{f}</li>) : <li>No outputs</li>}</ul>
-              {node.output.check && <div className="check">check: <code>{node.output.check}</code></div>}</div>
+              {normalizeChecks(node.output.check).map((c) => {
+                const r = live?.checks?.find((x) => x.name === c.name);
+                return <div className="check" key={c.name}>check {c.name}{c.cwd ? ` (cwd ${c.cwd})` : ""}: <code>{c.command}</code>{r ? ` — ${r.ok ? "passed" : `failed (exit ${r.code ?? "?"})`}` : ""}</div>;
+              })}</div>
           </div>
         </details>}
       </div>

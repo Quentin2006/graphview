@@ -148,6 +148,19 @@ describe("JSON schemas vs code", () => {
     expect(validateGraph(g).ok).toBe(true);
   });
 
+  it("documents graph services like validate.ts", () => {
+    const g = {
+      name: "t", goal: "g", version: 1,
+      services: [{ kind: "postgres", seed: "db/seed.sql" }, { kind: "redis" }],
+      nodes: [node({})], edges: [],
+    };
+    expect(schemaErrs(graphSchema, g)).toEqual([]);
+    expect(validateGraph(g).ok).toBe(true);
+    expect(schemaErrs(graphSchema, { ...g, services: [{ kind: "mysql" }] }).length).toBeGreaterThan(0);
+    expect(schemaErrs(graphSchema, { ...g, services: [{ kind: "redis", image: "x" }] }).length).toBeGreaterThan(0);
+    expect(schemaErrs(graphSchema, { ...g, services: [{ kind: "redis" }, { kind: "postgres" }, { kind: "postgres" }] }).length).toBeGreaterThan(0);
+  });
+
   it("accepts validator-optional forms: a join without join, and a condition with check: null", () => {
     // join optional in validate.ts (runtime defaults to merge-all); check:null allowed (only check != null is forbidden on conditions).
     const joinNoSpec = {

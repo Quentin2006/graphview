@@ -1081,6 +1081,52 @@ describe("isolation and mounts", () => {
   });
 });
 
+// ---- services -------------------------------------------------------------
+describe("services", () => {
+  const svc = (kind: "postgres" | "redis", seed?: string) => ({ kind, ...(seed ? { seed } : {}) });
+  const withServices = (services: unknown, nodes: GraphNode[] = [node("a", [], ["a.md"])]): Graph =>
+    ({ ...base(nodes, []), services } as Graph);
+
+  it("accepts declared services on a container graph and old graphs without them", () => {
+    expect(errs(withServices([svc("postgres", "db/seed.sql"), svc("redis")]))).toEqual([]);
+    expect(errs(base([node("a", [], ["a.md"])], []))).toEqual([]);
+  });
+
+  it("accepts a join node as the container worker", () => {
+    expect(errs({ ...fork2(), services: [svc("redis")] })).toEqual([]);
+  });
+
+  it("rejects bad shape, kinds, duplicates and unknown fields", () => {
+    for (const [value, re] of [
+      [{}, /services must be an array/],
+      [[1], /services\[0\] must be an object/],
+      [[svc("postgres"), svc("postgres")], /duplicate service kind "postgres"/],
+      [[{ kind: "mysql" }], /kind must be "postgres" or "redis"/],
+      [[{ ...svc("redis"), image: "x" }], /unknown field "image"/],
+      [[svc("postgres"), svc("redis"), svc("redis")], /at most 2/],
+    ] as Array<[unknown, RegExp]>) expect(errs(withServices(value)).join("\n")).toMatch(re);
+  });
+
+  it("validates seed paths and the postgres suffix", () => {
+    expect(errs(withServices([svc("postgres", "/abs/seed.sql")])).join()).toMatch(/absolute path/);
+    expect(errs(withServices([svc("postgres", "a/../seed.sql")])).join()).toMatch(/\.\./);
+    expect(errs(withServices([svc("postgres", "seed.txt")])).join()).toMatch(/must end with \.sql/);
+    expect(errs(withServices([svc("redis", "redis/commands.txt")]))).toEqual([]);
+    expect(errs(withServices([{ kind: "redis", seed: 3 }])).join()).toMatch(/seed must be a string/);
+    // The seed is opened literally at lane start, so a glob or a directory is rejected here instead.
+    expect(errs(withServices([svc("postgres", "db/*.sql")])).join()).toMatch(/literal file path/);
+    expect(errs(withServices([svc("redis", "redis/")])).join()).toMatch(/name a file/);
+    expect(errs(withServices([svc("redis", ".")])).join()).toMatch(/name a file/);
+    expect(errs(withServices([svc("redis", "redis/.")])).join()).toMatch(/name a file/);
+  });
+
+  it("rejects services with host nodes or without a container agent/join", () => {
+    expect(errs(withServices([svc("redis")], [{ ...node("a", [], ["a.md"]), isolation: "host" }])).join()).toMatch(/not available to host nodes/);
+    const milestone = withKind(node("m", [], []), { kind: "milestone" });
+    expect(errs(withServices([svc("redis")], [milestone])).join()).toMatch(/at least one container agent or join node/);
+  });
+});
+
 // ---- loops: condition route edges back to an ancestor ----------------------
 /** write → review (agent) → verdict (condition): "approve" goes on to ship, "rework" loops back to write. */
 const loopGraph = (): Graph => mkGraph([

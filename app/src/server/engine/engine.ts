@@ -162,6 +162,10 @@ const graphSchema = obj({
   name: str({ description: "The current graph's exact name." }),
   goal: str(),
   version: int({ description: "Start at 1; the app assigns the stored version." }),
+  services: opt(arr(obj({
+    kind: oneOf(["postgres", "redis"], { description: "Preset database/cache sidecar." }),
+    seed: opt(str({ description: "Repo-relative seed file for the service." })),
+  }, { description: "Seeded sidecars started in every lane; at most one per kind and 2 total." }))),
   nodes: arr(nodeSchema),
   edges: arr(edgeSchema),
 });

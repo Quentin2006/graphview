@@ -9,6 +9,7 @@ export const credentialsPath = (): string => join(configDir(), "credentials.json
 export const modelsCachePath = (): string => join(configDir(), "models-cache.json");
 export const settingsPath = (): string => join(configDir(), "settings.json");
 export const apiTokensPath = (): string => join(configDir(), "api-tokens.json");
+export const pushPath = (): string => join(configDir(), "push.json");
 
 /** Databases live OUTSIDE the repo (it may sit in a synced folder). GRAPHVIEW_DATA_DIR overrides (tests only). */
 export const dataRoot = (): string => process.env.GRAPHVIEW_DATA_DIR ?? join(homedir(), ".local", "share", "graphview");

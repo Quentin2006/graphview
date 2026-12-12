@@ -75,6 +75,7 @@ export interface Settings {
   defaultNodeModel?: string;
   titleModel?: string;
   subagentModel?: string;
+  verifyModel?: string;
   customEndpoints: EndpointConfig[];
   /** PR backend for the single graph PR; old settings.json files default to "auto". */
   prBackend?: PrBackend;
@@ -230,6 +231,7 @@ export class SettingsService {
   readonly #store: CredentialStore;
   #data: Settings = { customEndpoints: [] };
   #chain: Promise<unknown> = Promise.resolve();
+  #runSettingsListeners = new Set<() => void>();
 
   constructor({ models, store, path = settingsPath() }: SettingsServiceOptions) {
     this.#models = models;
@@ -253,6 +255,12 @@ export class SettingsService {
   /** A copy of the current settings. */
   get(): Settings {
     return structuredClone(this.#data);
+  }
+
+  /** Subscribe to live run-setting changes (for server-wide admission wakeups). */
+  onRunSettingsChanged(listener: () => void): () => void {
+    this.#runSettingsListeners.add(listener);
+    return () => this.#runSettingsListeners.delete(listener);
   }
 
   endpoint(id: string): EndpointConfig | undefined {
@@ -342,6 +350,9 @@ export class SettingsService {
       this.#data = next;
       try { this.#write(); } catch (e) { this.#data = prev; throw e; }
       setRunSettings(next.run);
+      for (const listener of this.#runSettingsListeners) {
+        try { listener(); } catch { /* a listener must not fail a persisted settings update */ }
+      }
       return this.get();
     });
   }
@@ -504,6 +515,8 @@ export class SettingsService {
   resolveArchitectModel(): Promise<ModelRef> { return this.#resolve(["architectModel", "defaultNodeModel"]); }
   resolveNodeModel(): Promise<ModelRef> { return this.#resolve(["defaultNodeModel", "architectModel"]); }
   resolveTitleModel(): Promise<ModelRef> { return this.#resolve(["titleModel", "defaultNodeModel", "architectModel"]); }
+  /** The browser-verify judge: its own role, then the node model, then the Architect model. */
+  resolveVerifyModel(): Promise<ModelRef> { return this.#resolve(["verifyModel", "defaultNodeModel", "architectModel"]); }
 
   /**
    * The model a spawned subagent uses: the explicit subagent role if usable -> the catalog's Savant ->
@@ -530,6 +543,7 @@ export class SettingsService {
       defaultNodeModel: await one(() => this.resolveNodeModel()),
       titleModel: await one(() => this.resolveTitleModel()),
       subagentModel: await one(() => this.resolveSubagentModel()),
+      verifyModel: await one(() => this.resolveVerifyModel()),
     };
   }
 }

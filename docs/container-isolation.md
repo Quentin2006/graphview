@@ -755,7 +755,12 @@ the milestone conversation gets read tools + `submit_output` only. It finishes w
 `submit_output(files: [], summary, verdict)` where `verdict` is `"approve"` or `"changes"`:
 
 1. On `changes` the milestone is raised into the inbox with the feedback (`changes-requested`);
-   nothing is opened or merged, and the same patch cannot be resubmitted for review.
+   nothing is opened or merged, and the same patch cannot be resubmitted for review. The feedback
+   must cite a clause of the numbered review contract (C1 goal, C2 correctness, C3 tests, C4 docs,
+   C5 contracts, C6 safety); a changes verdict without a citation is rejected back to the reviewer.
+   Each round is recorded, and the next review message lists the prior rounds so it can say what is
+   fixed and what still stands. After three changes rounds in a row the raise is escalated to the
+   user with the whole round history instead of another automatic round.
 2. On `approve`, after its optional `output.check` passes against the reviewed head, the engine
    opens or updates the single graph PR from `gv/<graph>/main` into the graph's `baseBranch` (the
    branch HEAD pointed to at first run) via the PR backend (§5): GitHub pushes the graph branch and

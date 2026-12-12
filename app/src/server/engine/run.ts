@@ -39,6 +39,7 @@ import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import { createHash, randomUUID } from "node:crypto";
 import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./items.ts";
 import { formatModel, parseModel, type ModelRef } from "./settings.ts";
+import type { RunSettings } from "../../shared/settings.ts";
 import { readJson, canonical } from "../fsutil.ts";
 import { redactSecrets } from "../export.ts";
 import type { SkillStore } from "../skills.ts";
@@ -70,7 +71,7 @@ import {
 import {
   getNodeFileRoots, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, setNodeFileRoots,
 } from "./confined.ts";
-import { projectId } from "./paths.ts";
+import { projectDataDir, projectId } from "./paths.ts";
 import { raise, type RaiseKind } from "./raise.ts";
 import { fireHooks, hookDenyReason, hookOutputText, type HookEvent } from "./hooks.ts";
 import { analyzeLanes } from "../../shared/lanes.ts";
@@ -488,6 +489,14 @@ export type RunDocState = {
   tokenStopLatched?: boolean;
   /** The tokenStopAt the latch fired at; a changed limit makes the latch stale (see toView). */
   tokenStopLatchedAt?: number;
+  /** Latched once a cost-budget stop has fired; same staleness rule as the token latch. */
+  costStopLatched?: boolean;
+  /** The costStopAt the latch fired at. */
+  costStopLatchedAt?: number;
+  /** The Architect conversation's mirrored usage since this run started, so graph totals and budgets cover the whole graph. */
+  architectUsage?: NodeUsage;
+  /** The Architect conversation's lifetime usage when the run first started; the mirror counts only the delta after it. */
+  architectUsageBase?: NodeUsage;
   /** Coalesced auto-replan batches (optional; older docs have none). */
   replan?: {
     /** One entry per completed node batch waiting for an Architect turn. */
@@ -661,6 +670,24 @@ export function sumNodeUsage(a: NodeUsage, b: NodeUsage): NodeUsage {
   };
 }
 
+/** Field-wise a - b, clamped at zero: a replaced conversation can move usage backwards. */
+export function subNodeUsage(a: NodeUsage, b: NodeUsage): NodeUsage {
+  const d = (x: number, y: number) => Math.max(0, x - y);
+  const byModel: Record<string, ModelUsage> = {};
+  for (const [key, m] of Object.entries(a.byModel ?? {})) {
+    const n = b.byModel?.[key] ?? normalizeModelUsage({});
+    byModel[key] = {
+      input: d(m.input, n.input), output: d(m.output, n.output), cacheRead: d(m.cacheRead, n.cacheRead),
+      cacheWrite: d(m.cacheWrite, n.cacheWrite), totalTokens: d(m.totalTokens, n.totalTokens), costTotal: d(m.costTotal, n.costTotal),
+    };
+  }
+  return {
+    input: d(a.input, b.input), output: d(a.output, b.output), cacheRead: d(a.cacheRead, b.cacheRead),
+    cacheWrite: d(a.cacheWrite, b.cacheWrite), totalTokens: d(a.totalTokens, b.totalTokens), costTotal: d(a.costTotal, b.costTotal),
+    byModel, known: a.known,
+  };
+}
+
 /** A conversation's pi.usage state ({models: {"provider/model": Usage}}) as a summed NodeUsage. */
 export function nodeUsageFromState(state: unknown): NodeUsage {
   const out = emptyNodeUsage();
@@ -682,18 +709,31 @@ export function recUsageView(rec: Pick<NodeRunRec, "usage" | "usageArchived">): 
   return archived.known || archived.totalTokens > 0 ? archived : undefined;
 }
 
-/** Graph totals across node records (Architect conversations are out of v1 scope), or null when nothing was captured. */
+/** Graph totals across node records plus the Architect conversation, or null when nothing was captured. */
 export function graphNodeUsage(doc: RunDocState): NodeUsage | null {
   let total: NodeUsage | undefined;
   for (const rec of Object.values(doc.nodes)) {
     const u = recUsageView(rec);
     if (u) total = total ? sumNodeUsage(total, u) : u;
   }
+  const architect = doc.architectUsage ? normalizeNodeUsage(doc.architectUsage) : undefined;
+  if (architect) total = total ? sumNodeUsage(total, architect) : architect;
   return total ?? null;
 }
 
 export const tokenStopNote = (totalTokens: number, stopAt: number): string =>
   `Token budget stop reached: ${totalTokens} tokens used (limit ${stopAt}). The run was paused and running nodes were aborted.`;
+
+export const costStopNote = (totalCost: number, stopAt: number): string =>
+  `Cost budget stop reached: $${totalCost.toFixed(2)} used (limit $${stopAt.toFixed(2)}). The run was paused and running nodes were aborted.`;
+
+/** The budget level a usage total reaches under the current limits; a latch keeps a stop from downgrading. */
+export function budgetLevel(usage: NodeUsage | null | undefined, limits: Pick<RunSettings, "tokenWarnAt" | "tokenStopAt" | "costWarnAt" | "costStopAt">, latchedStop = false): "warn" | "stop" | undefined {
+  if (!usage) return undefined;
+  if (latchedStop || (limits.tokenStopAt > 0 && usage.totalTokens > limits.tokenStopAt) || (limits.costStopAt > 0 && usage.costTotal > limits.costStopAt)) return "stop";
+  if ((limits.tokenWarnAt > 0 && usage.totalTokens > limits.tokenWarnAt) || (limits.costWarnAt > 0 && usage.costTotal > limits.costWarnAt)) return "warn";
+  return undefined;
+}
 
 /**
  * Fill in fields a stored run doc may lack. pi-durable only calls `initial()` when a doc is CREATED: an older
@@ -847,6 +887,11 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     // The note names the limit, so a pre-flag latch can still go stale when the setting changes.
     tokenStopLatchedAt: doc.tokenStopLatchedAt
       ?? (Number(/\(limit (\d+)\)/.exec((doc.notes ?? []).find((n) => n.startsWith("Token budget stop reached:")) ?? "")?.[1]) || undefined),
+    costStopLatched: doc.costStopLatched ?? (doc.notes ?? []).some((n) => n.startsWith("Cost budget stop reached:")),
+    costStopLatchedAt: doc.costStopLatchedAt
+      ?? (Number(/\(limit \$([\d.]+)\)/.exec((doc.notes ?? []).find((n) => n.startsWith("Cost budget stop reached:")) ?? "")?.[1]) || undefined),
+    architectUsage: doc.architectUsage ? normalizeNodeUsage(doc.architectUsage) : undefined,
+    architectUsageBase: doc.architectUsageBase ? normalizeNodeUsage(doc.architectUsageBase) : undefined,
     replan: doc.replan ? {
       pending: doc.replan.pending ?? [],
       active: doc.replan.active ?? null,
@@ -5148,12 +5193,40 @@ Do the work now.`;
     }, ctx);
   };
 
+  /** The Architect conversation id for this graph, or null when the Architect never ran. */
+  const architectConversation = async (name: string): Promise<number | null> => {
+    const meta = await readJson<{ conversationId?: unknown }>(join(projectDataDir(projectDir), "graphs", name, "architect.json")).catch(() => null);
+    return typeof meta?.conversationId === "number" ? meta.conversationId : null;
+  };
+
+  /** The Architect conversation's lifetime usage, or undefined when it has none yet. */
+  const architectLifetimeUsage = async (name: string): Promise<NodeUsage | undefined> => {
+    const conv = await architectConversation(name);
+    return conv === null ? undefined : snapshotConversationUsage(conv);
+  };
+
+  /** Mirror the Architect conversation's usage since run start onto the run doc, so graph totals and budgets cover it. */
+  const refreshArchitectUsage = async (name: string): Promise<void> => {
+    const conv = await architectConversation(name);
+    if (conv === null) return;
+    const current = await snapshotConversationUsage(conv);
+    const doc = await readRun(name);
+    if (!doc) return;
+    const delta = subNodeUsage(current, normalizeNodeUsage(doc.architectUsageBase));
+    if (doc.architectUsage && JSON.stringify(normalizeNodeUsage(doc.architectUsage)) === JSON.stringify(delta)) return;
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      d.architectUsage = delta;
+    }, ctx);
+  };
+
   /** Refresh every node that has a conversation (done nodes included: their usage lands when they settle). */
   const refreshAllUsage = async (name: string): Promise<void> => {
     const doc = await readRun(name);
     if (!doc) return;
     for (const [id, rec] of Object.entries(doc.nodes))
       if (rec.conversationId !== null) await refreshNodeUsage(name, id, rec.conversationId, rec);
+    await refreshArchitectUsage(name);
   };
 
   /**
@@ -5512,7 +5585,7 @@ Do the work now.`;
         // Mirror token usage for every conversation (done nodes included), then enforce the graph stop budget
         // before anything else in this pass starts new work.
         await refreshAllUsage(name);
-        if (await enforceTokenStop(name)) {
+        if (await enforceBudgetStop(name)) {
           await runtime.commit(() => ({ status: "sleeping" as const, checkpoint, signals: [poke] }), context);
           return;
         }
@@ -5604,7 +5677,7 @@ Do the work now.`;
         // No second refreshAllUsage here: settled nodes were refreshed as they were handled
         // (handleSettledSubmission, finalizeRoute) and every other node's usage was mirrored
         // at the top of this pass; a conversation advancing concurrently is caught next pass.
-        if (await enforceTokenStop(name)) {
+        if (await enforceBudgetStop(name)) {
           await runtime.commit(() => ({ status: "sleeping" as const, checkpoint, signals: [poke] }), context);
           return;
         }
@@ -5832,6 +5905,9 @@ Do the work now.`;
   }
 
   async function createRunTask(name: string): Promise<boolean> {
+    // The Architect conversation survives reset/reopen, so record its lifetime usage at run start
+    // and mirror only the delta: a budget applies to this run, not to earlier Architect spend.
+    const architectBase = await architectLifetimeUsage(name);
     const created = await harness.commit(async (tx) => {
       const doc = await runDoc(tx, name);
       // A run that finished between the caller's check and this commit must not leave `finished`
@@ -5844,6 +5920,10 @@ Do the work now.`;
       if (doc.runId === null) {
         doc.runId = randomUUID();
         doc.startedAt ??= new Date().toISOString();
+      }
+      if (!doc.architectUsageBase && architectBase) {
+        doc.architectUsageBase = architectBase;
+        doc.architectUsage = emptyNodeUsage();
       }
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
@@ -5881,7 +5961,7 @@ Do the work now.`;
         // Re-run the stop check instead of pausing blindly: a raised limit or a stopped run drops the pause,
         // and a still-exceeded budget re-arms the fast attempts.
         pendingBudgetPauses.delete(name);
-        void enforceTokenStop(name).then((stopped) => {
+        void enforceBudgetStop(name).then((stopped) => {
           // Dropping the pause must wake the scheduler: the pass that armed it is asleep on the poke signal
           // alone, so without a poke the run stays running with nothing left to start the next node.
           if (stopped || budgetPauseClosed) return;
@@ -5905,31 +5985,37 @@ Do the work now.`;
   }
 
   /**
-   * Graph token stop: when the mirrored graph total passes tokenStopAt, leave a note and pause the run once.
-   * Returns true when a stop is now pending (the caller should stop starting work in this pass). The pause
-   * itself runs just after this schedule phase; that ordinary pause aborts any running nodes.
+   * Graph budget stop: when the mirrored graph total passes tokenStopAt or costStopAt, leave a note and pause
+   * the run once. Returns true when a stop is now pending (the caller should stop starting work in this pass).
+   * The pause itself runs just after this schedule phase; that ordinary pause aborts any running nodes.
    */
-  async function enforceTokenStop(name: string): Promise<boolean> {
+  async function enforceBudgetStop(name: string): Promise<boolean> {
     const doc = await readRun(name);
     if (!doc || doc.status !== "running") return false;
-    const stopAt = runSettings().tokenStopAt;
-    if (!(stopAt > 0)) return false;
+    const limits = runSettings();
     const total = graphNodeUsage(doc);
-    if (!total || total.totalTokens <= stopAt) return false;
+    if (!total) return false;
+    const tokenHit = limits.tokenStopAt > 0 && total.totalTokens > limits.tokenStopAt;
+    const costHit = limits.costStopAt > 0 && total.costTotal > limits.costStopAt;
+    if (!tokenHit && !costHit) return false;
     const offending = Object.entries(doc.subgraphs ?? {}).map(([id, info]) => {
       const members = new Set(info.nodes);
       const usage = Object.entries(doc.nodes).filter(([node]) => members.has(node)).reduce<NodeUsage | null>((sum, [, rec]) => {
         const u = recUsageView(rec); return u ? sum ? sumNodeUsage(sum, u) : u : sum;
       }, null);
-      return usage && usage.totalTokens > stopAt ? { id, depth: info.depth, tokens: usage.totalTokens } : null;
-    }).filter((v): v is { id: string; depth: number; tokens: number } => v !== null).sort((a, b) => b.depth - a.depth || b.tokens - a.tokens)[0];
-    const note = tokenStopNote(total.totalTokens, stopAt) + (offending ? ` Deepest over-budget subgraph: "${offending.id}" (${offending.tokens} tokens).` : "");
+      return usage && ((limits.tokenStopAt > 0 && usage.totalTokens > limits.tokenStopAt) || (limits.costStopAt > 0 && usage.costTotal > limits.costStopAt))
+        ? { id, depth: info.depth, tokens: usage.totalTokens, cost: usage.costTotal } : null;
+    }).filter((v): v is { id: string; depth: number; tokens: number; cost: number } => v !== null).sort((a, b) => b.depth - a.depth || b.tokens - a.tokens)[0];
+    const subgraphNote = offending ? ` Deepest over-budget subgraph: "${offending.id}" (${offending.tokens} tokens, $${offending.cost.toFixed(2)}).` : "";
+    const tokenNote = tokenHit ? tokenStopNote(total.totalTokens, limits.tokenStopAt) + subgraphNote : "";
+    const costNote = costHit ? costStopNote(total.costTotal, limits.costStopAt) + subgraphNote : "";
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       if (d.status !== "running") return;
-      d.tokenStopLatched = true;
-      d.tokenStopLatchedAt = stopAt;
-      if (!d.notes.some((n) => n.startsWith("Token budget stop reached:"))) d.notes.push(note);
+      if (tokenHit) { d.tokenStopLatched = true; d.tokenStopLatchedAt = limits.tokenStopAt; }
+      if (costHit) { d.costStopLatched = true; d.costStopLatchedAt = limits.costStopAt; }
+      if (tokenHit && !d.notes.some((n) => n.startsWith("Token budget stop reached:"))) d.notes.push(tokenNote);
+      if (costHit && !d.notes.some((n) => n.startsWith("Cost budget stop reached:"))) d.notes.push(costNote);
     }, ctx);
     pendingBudgetPauses.add(name);
     armBudgetPause(name);
@@ -5942,13 +6028,13 @@ Do the work now.`;
     const budgetSettings = runSettings();
     const graphUsage = graphNodeUsage(doc);
     // Latched stop (flag, or a pre-flag doc's stop note) never downgrades to warn when the total drops,
-    // but a latch only describes the limit that fired it: after the user raises or disables tokenStopAt
+    // but a latch only describes the limit that fired it: after the user raises or disables that limit
     // the stale latch is ignored and the current total/setting decide again.
-    const latchedStop = doc.tokenStopLatched && budgetSettings.tokenStopAt > 0 && doc.tokenStopLatchedAt === budgetSettings.tokenStopAt;
-    const graphBudget = latchedStop || (graphUsage && budgetSettings.tokenStopAt > 0 && graphUsage.totalTokens > budgetSettings.tokenStopAt) ? "stop" as const
-      : graphUsage && budgetSettings.tokenWarnAt > 0 && graphUsage.totalTokens > budgetSettings.tokenWarnAt ? "warn" as const : undefined;
+    const latchedStop = (doc.tokenStopLatched && budgetSettings.tokenStopAt > 0 && doc.tokenStopLatchedAt === budgetSettings.tokenStopAt)
+      || (doc.costStopLatched && budgetSettings.costStopAt > 0 && doc.costStopLatchedAt === budgetSettings.costStopAt);
+    const graphBudget = budgetLevel(graphUsage, budgetSettings, latchedStop);
     const viewNodes: LiveRunState["nodes"] = Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => {
-      const j = doc.joins[id]; const usage = recUsageView(r);
+      const j = doc.joins[id]; const usage = recUsageView(r); const level = budgetLevel(usage, budgetSettings);
       return [id, { status: r.status, conversationId: r.conversationId, ...(r.startedAt ? { startedAt: r.startedAt } : {}),
         ...(r.segments.length ? { segments: r.segments } : {}), ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
         finishedAt: r.finishedAt ?? undefined, summary: r.summary ?? undefined,
@@ -5969,7 +6055,7 @@ Do the work now.`;
         ...(r.specFp ? { specFp: r.specFp } : {}), ...(r.inputFp ? { inputFp: r.inputFp } : {}), ...(r.outputFp ? { outputFp: r.outputFp } : {}),
         ...(r.cacheState === "materialized" ? { cached: true } : {}), ...(r.staleReasons?.length ? { staleReasons: r.staleReasons } : {}),
         ...(r.origin ? { origin: r.origin } : {}), ...(usage ? { usage } : {}),
-        ...(usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
+        ...(level ? { budget: level } : {}),
       }];
     }));
     for (const [id, info] of Object.entries(doc.subgraphs ?? {})) {
@@ -5988,8 +6074,7 @@ Do the work now.`;
       const summary = exits.map((rec) => `## ${info.exits.find((exit) => doc.nodes[exit] === rec)}\n${rec!.summary ?? ""}`).join("\n\n");
       const outputFiles = [...new Set(exits.flatMap((rec) => rec!.outputFiles ?? []))];
       viewNodes[id] = { status, conversationId: null, kind: "subgraph", ...(summary ? { summary } : {}), ...(outputFiles.length ? { outputFiles } : {}), ...(usage ? { usage } : {}),
-        ...(usage && budgetSettings.tokenStopAt > 0 && usage.totalTokens > budgetSettings.tokenStopAt ? { budget: "stop" as const }
-          : usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
+        ...(budgetLevel(usage, budgetSettings) ? { budget: budgetLevel(usage, budgetSettings)! } : {}),
         subgraph: { depth: info.depth, counts } };
     }
     return {
@@ -6304,15 +6389,23 @@ Do the work now.`;
       // pause already left its note, anything else just refreshes the mirror.
       await refreshAllUsage(name).catch(() => {});
       const refreshed = await readRun(name);
-      const stopAt = runSettings().tokenStopAt;
+      const limits = runSettings();
       const total = refreshed ? graphNodeUsage(refreshed) : null;
-      if (refreshed && stopAt > 0 && total && total.totalTokens > stopAt) {
-        const note = tokenStopNote(total.totalTokens, stopAt);
+      const tokenHit = !!refreshed && limits.tokenStopAt > 0 && !!total && total.totalTokens > limits.tokenStopAt;
+      const costHit = !!refreshed && limits.costStopAt > 0 && !!total && total.costTotal > limits.costStopAt;
+      if (refreshed && total && (tokenHit || costHit)) {
         await harness.commit(async (tx) => {
           const d = await runDoc(tx, name);
-          d.tokenStopLatched = true;
-          d.tokenStopLatchedAt = stopAt;
-          if (!d.notes.some((n) => n.startsWith("Token budget stop reached:"))) d.notes.push(note);
+          if (tokenHit) {
+            d.tokenStopLatched = true;
+            d.tokenStopLatchedAt = limits.tokenStopAt;
+            if (!d.notes.some((n) => n.startsWith("Token budget stop reached:"))) d.notes.push(tokenStopNote(total.totalTokens, limits.tokenStopAt));
+          }
+          if (costHit) {
+            d.costStopLatched = true;
+            d.costStopLatchedAt = limits.costStopAt;
+            if (!d.notes.some((n) => n.startsWith("Cost budget stop reached:"))) d.notes.push(costStopNote(total.costTotal, limits.costStopAt));
+          }
         }, ctx).catch(() => {});
       }
       for (const key of [...resumeTimers.keys()]) if (key.startsWith(`${name}/`)) {

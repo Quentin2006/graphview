@@ -264,7 +264,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
   "automationMaxRunsPerDay": 20,
   "stewardMaxScansPerDay": 4, "stewardTimeoutSec": 900,
   "subagentTimeoutSec": 120, "subagentMaxSteps": 20, "warmPoolSize": 4,
-  "tokenWarnAt": 0, "tokenStopAt": 0,
+  "tokenWarnAt": 0, "tokenStopAt": 0, "costWarnAt": 0, "costStopAt": 0,
 
   "maxReplansPerRun": 12, "maxAddedNodesPerReplan": 3, "maxAddedNodesPerRun": 10,
   "maxNodeProposalsPerNode": 2, "maxNodeProposalsPerRun": 10,

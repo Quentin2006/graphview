@@ -62,6 +62,11 @@ describe("Q-29 canvas render cost", () => {
     expect(canvas).toContain("labelAnchors");
     expect(canvas).not.toContain("rects);"); // no edgeLabelAnchor(..., all rects) call site left in Canvas
   });
+  it("labels node budget tags by level, since cost limits can drive them too", () => {
+    expect(canvas).toContain('budget === "warn" ? "budget" : "budget stop"');
+    expect(canvas).not.toContain('"token budget"');
+    expect(canvas).not.toContain('"token stop"');
+  });
 });
 
 describe("canvas find review fixes", () => {

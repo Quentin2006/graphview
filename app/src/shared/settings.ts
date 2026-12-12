@@ -138,10 +138,10 @@ export function checkWorkers(value: unknown): { ok: true; value: WorkerConfig[] 
 // ---- run settings ------------------------------------------------------------------------------------------
 // Every limit that shapes how a run behaves lives here, globally, never on a graph or node.
 
-/** Limits of one numeric run setting. */
-export interface NumberSpec { default: number; min: number; max: number; unit?: string; label: string }
+/** Limits of one numeric run setting. `decimal` allows fractional values (cost in USD). */
+export interface NumberSpec { default: number; min: number; max: number; unit?: string; label: string; decimal?: boolean }
 
-/** Every numeric run setting with its default and bounds (all integers). */
+/** Every numeric run setting with its default and bounds (integers unless `decimal`). */
 export const RUN_NUMBER_SPECS = {
   maxAttempts: { default: 10, min: 1, max: 100, label: "Max attempts per node" },
   raiseAfter: { default: 3, min: 1, max: 50, label: "Raise to the Architect after N failures" },
@@ -187,9 +187,12 @@ export const RUN_NUMBER_SPECS = {
   // repo steward (counts LLM scans, not deterministic scans; 0 = never run the LLM turn)
   stewardMaxScansPerDay: { default: 4, min: 0, max: 100, label: "Steward: max LLM scans per day per project" },
   stewardTimeoutSec: { default: 900, min: 60, max: 3600, unit: "seconds", label: "Steward: turn timeout" },
-  // token budgets (graph totals across nodes; 0 = off, warn never pauses, stop pauses at settle boundaries)
+  // token/cost budgets (whole graph: nodes, subgraphs and the Architect; 0 = off, warn never pauses,
+  // stop pauses at settle boundaries)
   tokenWarnAt: { default: 0, min: 0, max: 1_000_000_000, unit: "tokens", label: "Tokens: warn at (whole graph)" },
   tokenStopAt: { default: 0, min: 0, max: 1_000_000_000, unit: "tokens", label: "Tokens: stop graph at (whole graph)" },
+  costWarnAt: { default: 0, min: 0, max: 1_000_000, unit: "USD", label: "Cost: warn at (whole graph)", decimal: true },
+  costStopAt: { default: 0, min: 0, max: 1_000_000, unit: "USD", label: "Cost: stop graph at (whole graph)", decimal: true },
   // self-extending graphs (all guarded by their own boolean toggle; 0 disables a dimension even with the toggle on)
   maxReplansPerRun: { default: 12, min: 0, max: 100, label: "Auto-replans per run" },
   maxAddedNodesPerReplan: { default: 3, min: 0, max: 20, label: "Nodes added per replan" },
@@ -263,8 +266,9 @@ export function runSettingProblem(key: keyof RunSettings, value: unknown): strin
   }
   const spec = (RUN_NUMBER_SPECS as Record<string, NumberSpec>)[key];
   if (!spec) return `unknown run setting "${key}"`;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < spec.min || value > spec.max)
-    return `${key} must be an integer between ${spec.min} and ${spec.max}`;
+  const kind = spec.decimal ? "number" : "integer";
+  if (typeof value !== "number" || !Number.isFinite(value) || (!spec.decimal && !Number.isInteger(value)) || value < spec.min || value > spec.max)
+    return `${key} must be a ${kind} between ${spec.min} and ${spec.max}`;
   return null;
 }
 

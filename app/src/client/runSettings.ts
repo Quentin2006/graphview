@@ -6,8 +6,8 @@ export const RUN_GROUPS: ReadonlyArray<{ title: string; help: string; keys: read
     keys: ["maxAttempts", "raiseAfter", "loopBudget", "parallelCap", "globalParallelCap", "globalSchedulerEnabled", "mergeNeedsApproval", "checkTimeoutSec"] },
   { title: "Self-extending graphs", help: "Let the Architect replan the remaining graph after a step finishes, and let agent steps propose new steps. Both are off by default; 0 turns a limit off.",
     keys: ["replanOnDone", "allowNodeProposals", "maxReplansPerRun", "maxAddedNodesPerReplan", "maxAddedNodesPerRun", "maxNodeProposalsPerNode", "maxNodeProposalsPerRun"] },
-  { title: "Budgets", help: "Warn or pause a run when its total token use passes a limit. 0 turns a limit off.",
-    keys: ["tokenWarnAt", "tokenStopAt"] },
+  { title: "Budgets", help: "Warn or pause a run when its total tokens or cost passes a limit. 0 turns a limit off.",
+    keys: ["tokenWarnAt", "tokenStopAt", "costWarnAt", "costStopAt"] },
   { title: "Crash recovery & preview ports", help: "Set the automatic resume schedule and which container ports can be reached from the host.",
     keys: ["resumeDelaysMs", "publishedPorts"] },
 ];
@@ -68,8 +68,10 @@ export function runFieldInfo(key: Key): { label: string; help: string } {
   if (key === "subagentMaxSteps") return { label: "Subagent max steps", help: `A subagent run stops after this many steps. ${range}` };
   if (key === "warmPoolSize") return { label: "Warm container lanes", help: `Lanes kept ready for the next node. 0 turns warming off. ${range}` };
   if (key === "checkTimeoutSec") return { label: "Check commands time out after (seconds)", help: `For agent, join and milestone output.check commands. ${range}` };
-  if (key === "tokenWarnAt") return { label: "Warn at (tokens, 0 = off)", help: `0 = off. Totals cover node conversations (not the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${range}` };
-  if (key === "tokenStopAt") return { label: "Stop run at (tokens, 0 = off)", help: `0 = off. Totals cover node conversations (not the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${range}` };
+  if (key === "tokenWarnAt") return { label: "Warn at (tokens, 0 = off)", help: `0 = off. Totals cover the whole graph (nodes, subgraphs and the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${range}` };
+  if (key === "tokenStopAt") return { label: "Stop run at (tokens, 0 = off)", help: `0 = off. Totals cover the whole graph (nodes, subgraphs and the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${range}` };
+  if (key === "costWarnAt") return { label: "Warn at (USD, 0 = off)", help: `0 = off. Catalog cost of the whole graph (nodes, subgraphs and the Architect); the stop limit takes effect at settle boundaries. ${range}` };
+  if (key === "costStopAt") return { label: "Stop run at (USD, 0 = off)", help: `0 = off. Catalog cost of the whole graph (nodes, subgraphs and the Architect); the stop limit takes effect at settle boundaries. ${range}` };
   const dropped = DROP_LABEL_PREFIX.has(key) ? spec.label.replace(/^[^:]+:\s*/, "") : spec.label;
   return { label: dropped.charAt(0).toUpperCase() + dropped.slice(1), help: range };
 }
@@ -94,6 +96,7 @@ export function humanizeBytes(bytes: number): string {
 /** Malformed or empty tokens must not be interpreted as zero. */
 export function parseRunInput(key: Key, raw: string): number | number[] {
   const integer = (token: string) => /^\d+$/.test(token.trim()) ? Number(token) : NaN;
+  const decimal = (token: string) => /^\d+(\.\d+)?$/.test(token.trim()) ? Number(token) : NaN;
   if (key === "publishedPorts" || key === "resumeDelaysMs") return raw.trim() ? raw.split(",").map(integer) : [];
-  return integer(raw);
+  return key === "costWarnAt" || key === "costStopAt" ? decimal(raw) : integer(raw);
 }

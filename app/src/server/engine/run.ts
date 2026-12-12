@@ -87,6 +87,15 @@ const resumeDelays = (): readonly number[] => {
 const maxResumes = () => resumeDelays().length;
 const resumeDelay = (n: number): number => resumeDelays()[Math.min(Math.max(0, n), resumeDelays().length - 1)]!;
 
+/** Floor for a retry wait (MIN_RETRY_AFTER_MS); tests shrink it via GV_MIN_RETRY_AFTER_MS so resume/quota tests don't sit in real backoff. */
+const minRetryAfterMs = (): number => {
+  if (testMode() && process.env.GV_MIN_RETRY_AFTER_MS) {
+    const n = Number(process.env.GV_MIN_RETRY_AFTER_MS);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return MIN_RETRY_AFTER_MS;
+};
+
 /** output.check timeout (global run setting `checkTimeoutSec`, read when used). */
 const checkTimeoutMs = (): number => runSettings().checkTimeoutSec * 1000;
 
@@ -188,12 +197,12 @@ export function quotaCooldownMs(quotaResumes: number, text?: string, rand: () =>
   const delays = resumeDelays();
   const last = delays[delays.length - 1] ?? 60_000;
   const base = Math.min(MAX_PROVIDER_COOLDOWN_MS, last * 2 ** Math.min(3, Math.max(0, quotaResumes)));
-  return Math.max(MIN_RETRY_AFTER_MS, jitteredDelayMs(base, rand));
+  return Math.max(minRetryAfterMs(), jitteredDelayMs(base, rand));
 }
 
 /** Delay before a transient resume, floored so a zero Retry-After or a configured 0 ms delay never tight-loops. */
 export function resumeWaitMs(resumes: number, retryAfterMs: number | null = null, rand: () => number = Math.random): number {
-  return Math.max(MIN_RETRY_AFTER_MS, retryAfterMs ?? jitteredDelayMs(resumeDelay(resumes), rand));
+  return Math.max(minRetryAfterMs(), retryAfterMs ?? jitteredDelayMs(resumeDelay(resumes), rand));
 }
 
 // ---- durable shapes -----------------------------------------------------------------

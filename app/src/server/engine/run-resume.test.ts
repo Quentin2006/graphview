@@ -94,13 +94,14 @@ beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), "graphview-resume-data-"));
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GV_RESUME_DELAYS_MS = "[10,10,10,10,10]";
+  process.env.GV_HARNESS_RETRY_BASE_MS = "1";
 });
 afterEach(async () => {
   vi.restoreAllMocks();
   await engine?.close().catch(() => {});
   engine = undefined;
   app = undefined;
-  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION", "GV_TEST_SUBMIT_HOLD_MS"]) delete process.env[k];
+  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_MIN_RETRY_AFTER_MS", "GV_HARNESS_RETRY_BASE_MS", "GV_TEST_HOST_ISOLATION", "GV_TEST_SUBMIT_HOLD_MS"]) delete process.env[k];
 });
 
 const agent = (id: string, directive: string, outputs: string[], check?: string): GraphNode => ({
@@ -245,6 +246,15 @@ describe("classifyModelFailure", () => {
     expect(resumeWaitMs(0, 0)).toBe(MIN_RETRY_AFTER_MS);
     expect(resumeWaitMs(0, 5_000)).toBe(5_000);
   });
+  it("GV_MIN_RETRY_AFTER_MS shrinks the retry floor for tests", () => {
+    process.env.GV_RESUME_DELAYS_MS = "[0]";
+    process.env.GV_MIN_RETRY_AFTER_MS = "5";
+    expect(resumeWaitMs(0, null, () => 0)).toBe(5);
+    expect(resumeWaitMs(0, 0)).toBe(5);
+    expect(quotaCooldownMs(0, "insufficient quota", () => 0)).toBe(5);
+    // Retry-After still wins over the floor.
+    expect(quotaCooldownMs(0, "HTTP 429 Retry-After: 7", () => 0)).toBe(7000);
+  });
   it("quota parking is bounded in parks and parked time, never in time spent working", () => {
     expect(quotaParkLimitExceeded(0, 0)).toBe(false);
     expect(quotaParkLimitExceeded(MAX_QUOTA_RESUMES - 1, 0)).toBe(false);
@@ -335,6 +345,7 @@ describe("node conversation resume", () => {
   }, 120_000);
 
   it("exhausted resumes fail the node and name the model error", async () => {
+    process.env.GV_MIN_RETRY_AFTER_MS = "5";
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])], 1), 100);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
@@ -426,6 +437,7 @@ describe("node conversation resume", () => {
   }, 60_000);
 
   it("a bare 429 still uses the normal short resume path", async () => {
+    process.env.GV_MIN_RETRY_AFTER_MS = "5";
     // More failures than the harness's internal retries, so some settle as transient resumes.
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 6, false, "HTTP 429 rate limit exceeded");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -457,6 +469,7 @@ describe("node conversation resume", () => {
   }, 60_000);
 
   it("quota parking stops at the bound and falls back to the normal failure path", async () => {
+    process.env.GV_MIN_RETRY_AFTER_MS = "5";
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 100, false, "insufficient_quota: quota exceeded");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await until("quota-bound failure", async () => {

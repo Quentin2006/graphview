@@ -547,9 +547,16 @@ Do not write a chat reply for the user unless you need to say something that not
   let harness: Harness;
   try {
     const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+    // Test-only: shrink the harness retry backoff so resume tests do not sit in its 2s/4s/8s waits.
+    const retryBaseEnv = process.env.GV_HARNESS_RETRY_BASE_MS;
+    const retryBaseMs = Number(retryBaseEnv);
+    const testMode = process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
+    const retrySettings = testMode && retryBaseEnv && Number.isFinite(retryBaseMs) && retryBaseMs >= 0
+      ? { retry: { baseDelayMs: retryBaseMs } } : undefined;
     harness = await Harness.open(storage, {
       models: opts.models,
       registry,
+      ...(retrySettings ? { settings: retrySettings } : {}),
       // Shell and file tools run against the conversation's cwd.
       env: (target) => new NodeExecutionEnv({ cwd: target.cwd ?? opts.projectDir }),
     }, ctx);

@@ -27,7 +27,7 @@ import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
-import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
+import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
 import { selectSeedSet, seededOutputsCovered, type SeedNodeRecord } from "./lineage.ts";
@@ -942,6 +942,32 @@ const cdThenWrite = (command: string): boolean => {
 // A single pipe (not `||`) into a shell or scripting interpreter runs whatever the left side prints,
 // whatever fetched it, so every source is held. Publishing is irreversible, so all package managers are.
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|(?<!\|)\|(?!\|)\s*(?:sudo\s+)?(?:\S*\/)?(?:(?:ba|z|da|a|k)?sh|python[0-9.]*|node|deno|bun|perl|ruby|php)\b|\b(npm|pnpm|yarn|bun)\s+publish\b/;
+// Recursive-force rm is held however the flags are split, ordered or spelled: `rm -rf`, `rm -r -f`,
+// `rm -Rf`, `rm -rfx`, `rm --recursive --force`, `rm --rec --for`. Words after `--` are operands, not flags.
+function rmRecursiveForce(command: string): boolean {
+  // Wrappers are separators too, so `(rm …)`, `$(rm …)`, `{rm …}` and backticks are scanned inside;
+  // a redirection ends the flag token it is glued to, so `rm -rf>log` reads as `rm -rf` + redirect.
+  return command.replace(/[<>]+&?/g, " ").split(/[;&|\n(){}`]/).some((segment) => {
+    const words = segment.trim().split(/\s+/).filter(Boolean).map((w) => w.replace(/^\\/, ""));
+    const at = words.findIndex((w) => /^(?:.*\/)?rm$/.test(w));
+    if (at < 0) return false;
+    let recursive = false;
+    let force = false;
+    for (const w of words.slice(at + 1)) {
+      if (w === "--") break;
+      // GNU getopt_long accepts any unambiguous prefix, so `--r`/`--rec` mean --recursive and
+      // `--f`/`--for` mean --force. Both are unambiguous among rm's long options.
+      if (w.length > 2 && "--recursive".startsWith(w)) recursive = true;
+      else if (w.length > 2 && "--force".startsWith(w)) force = true;
+      else if (/^-[A-Za-z]+$/.test(w)) {
+        if (/[rR]/.test(w)) recursive = true;
+        if (w.includes("f")) force = true;
+      }
+    }
+    return recursive && force;
+  });
+}
+const held = (s: string): boolean => HOLD.test(s) || rmRecursiveForce(s);
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
 
@@ -965,7 +991,7 @@ export function classify(command: string): Classified {
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {
-    ...(HOLD.test(command) || HOLD.test(inner) ? { hold: true } : {}),
+    ...(held(command) || held(inner) ? { hold: true } : {}),
     ...(LOCK.test(command) || LOCK.test(inner) ? { lock: true } : {}),
   };
 }
@@ -2078,6 +2104,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   const notifier = opts.notifier ?? new ServerNotifier({
     readWebhookUrl: () => readNotifyWebhookUrl(notifyStore),
     webhookFetch: notifyFetch,
+    legs: [pushNotifyLeg()],
   });
   function fireNotifyWebhook(payload: NotifyWebhookPayload): void {
     // Legacy lifecycle fires (node-done/node-failed) keep their exact payloads; canonical

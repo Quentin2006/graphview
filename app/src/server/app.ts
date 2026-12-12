@@ -27,6 +27,7 @@ import { formatModel, parseModel, type ModelRef, type SettingsService } from "./
 import { humanizeGraphId } from "../shared/graphTitle.ts";
 import { generateGraphTitle, isReservedGraphName, sanitizeName, uniqueName, unreservedSlug } from "./engine/titles.ts";
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
+import { createPushApi, type PushApiDeps } from "./push-api.ts";
 import { SkillStore, skillProposalsPath } from "./skills.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
@@ -101,6 +102,8 @@ export interface AppOptions {
   projects?: Projects;
   /** Providers/settings API (/api/settings, /models, /providers, /logins, /endpoints). Omitted: those routes are not mounted. */
   settings?: SettingsApiDeps;
+  /** Web Push API (/api/push). Omitted: a file-backed store under the config dir. */
+  push?: PushApiDeps;
   /** Skill store; a new SkillStore() (global config dir) is used when omitted. */
   skills?: SkillStore;
   /** Library store; a new LibraryStore() (global config dir) is used when omitted. */
@@ -1640,7 +1643,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1676,6 +1679,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   app.use("/api/*", (c, next) => (c.req.method === "POST" && UPLOAD_POST_PATH.test(c.req.path) ? uploadLimit()(c, next) : jsonLimit(c, next)));
 
   const settingsApi = settings ? createSettingsApi(settings) : undefined;
+  const pushApi = createPushApi(push ?? {});
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
@@ -1838,6 +1842,9 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
 
   // Providers, models and settings (only when the server was given a settings service).
   if (settingsApi) app.route("/api", settingsApi);
+
+  // Web Push (design _11 PR3): mounted before the default project's /api so /api/push is global.
+  app.route("/api", pushApi);
 
   // Global skills live in the config dir, under /api/global. They must not share the
   // legacy /api prefix: that is the default project's mount below, so /api/skills there

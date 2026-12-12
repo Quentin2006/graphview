@@ -121,6 +121,16 @@ export interface GraphEdge {
   route?: string;
 }
 
+/** Preset services a graph may declare. Only these two kinds exist; no image, port or password fields. */
+export type ServiceKind = "postgres" | "redis";
+
+/** One graph-level service. Each lane gets its own sidecar, network, volume and generated credentials. */
+export interface GraphService {
+  kind: ServiceKind;
+  /** Optional repo-relative seed file: .sql for postgres, redis command lines for redis. */
+  seed?: string;
+}
+
 /** An extension a graph was applied with, pinned by manifest digest so an edit cannot swap it silently. */
 export interface GraphExtensionPin {
   id: string;
@@ -135,6 +145,8 @@ export interface Graph {
   defaultModel?: string;
   nodes: GraphNode[];
   edges: GraphEdge[];
+  /** At most one per kind, at most 2 total. Absent means no services (old graphs stay valid). */
+  services?: GraphService[];
   /** Extensions this graph's ext: kinds/tools come from. Stamped at Apply. */
   extensions?: GraphExtensionPin[];
 }

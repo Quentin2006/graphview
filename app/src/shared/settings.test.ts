@@ -12,6 +12,7 @@ describe("run settings defaults and bounds", () => {
     expect(RUN_NUMBER_SPECS.globalParallelCap).toMatchObject({ default: 200, min: 1, max: 1000 });
     expect(d.resumeDelaysMs).toEqual([10000, 30000, 60000, 120000, 300000]);
     expect(d.publishedPorts).toEqual([3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888]);
+    expect(d.serviceSidecars).toBe(false);
     // every limit constant that shaped a run is a setting
     for (const key of ["checkTimeoutSec", "readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles",
       "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars", "overviewMaxFiles", "detailMaxFiles",
@@ -40,6 +41,8 @@ describe("run settings defaults and bounds", () => {
   it("checks the boolean and list settings", () => {
     expect(runSettingProblem("mergeNeedsApproval", false)).toBeNull();
     expect(runSettingProblem("mergeNeedsApproval", 0)).not.toBeNull();
+    expect(runSettingProblem("serviceSidecars", true)).toBeNull();
+    expect(runSettingProblem("serviceSidecars", "yes")).not.toBeNull();
     for (const key of ["replanOnDone", "allowNodeProposals"] as const) {
       expect(defaultRunSettings()[key], key).toBe(false);
       expect(runSettingProblem(key, true), key).toBeNull();

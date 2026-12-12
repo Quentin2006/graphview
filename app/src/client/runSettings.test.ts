@@ -19,7 +19,7 @@ describe("run settings form", () => {
     ]);
   });
   it("keeps deleted fields out of the UI but in the specs and defaults", () => {
-    expect([...RUN_HIDDEN_KEYS]).toEqual([...DELETED_KEYS]);
+    expect([...RUN_HIDDEN_KEYS]).toEqual([...DELETED_KEYS, "serviceSidecars"]);
     const rendered = [...RUN_GROUPS, ...RUN_ADVANCED_GROUPS].flatMap((g) => g.keys);
     const defaults = defaultRunSettings();
     for (const key of DELETED_KEYS) {

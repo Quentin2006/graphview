@@ -3962,6 +3962,31 @@ export function createRunEngine(opts: RunEngineOptions): {
     });
   }
 
+  /**
+   * A shared lane is one working tree, so a node's real input is every earlier same-lane result,
+   * not only its direct parent's. Walk the same-lane ancestors and collect their recorded output
+   * blobs: with only the parent's, a→b→c would restore c after a changed a.txt and b rewrote the
+   * identical b.txt. Null when an ancestor cannot be fingerprinted (never restore on a guess).
+   */
+  function laneHandoffBlobs(doc: RunDocState, graph: Graph, from: string, lane: string): { path: string; blobSha: string }[] | null {
+    const blobs: { path: string; blobSha: string }[] = [];
+    const seen = new Set<string>();
+    const queue = [from];
+    const edges = withoutBackEdges(graph).edges;
+    while (queue.length) {
+      const id = queue.shift()!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const r = doc.nodes[id];
+      if (!r || r.lane !== lane) continue;
+      if (r.status === "skipped") continue;
+      if (r.status !== "done" || !r.materialization) return null;
+      blobs.push(...r.materialization.outputBlobs);
+      for (const e of edges) if (e.to === id) queue.push(e.from);
+    }
+    return blobs.sort((x, y) => x.path < y.path ? -1 : x.path > y.path ? 1 : x.blobSha < y.blobSha ? -1 : x.blobSha > y.blobSha ? 1 : 0);
+  }
+
   /** Inputs as the node receives them: its spec plus each parent's pre-merge published head tree, in edge order. */
   async function fingerprintInputs(doc: RunDocState, graph: Graph, node: GraphNode, specFp: string) {
     const parents: ParentFp[] = [];
@@ -3979,8 +4004,11 @@ export function createRunEngine(opts: RunEngineOptions): {
       const childLane = doc.nodes[node.id]?.lane ?? null;
       const sharedLane = childLane !== null && parent?.lane === childLane && !!parent?.materialization;
       let treeSha: string | null = null;
-      if (sharedLane) treeSha = `lane:${textSha(fpCanonical(parent!.materialization!.outputBlobs))}`;
-      else if (parent?.branch) {
+      if (sharedLane) {
+        const laneBlobs = laneHandoffBlobs(doc, graph, edge.from, childLane!);
+        if (!laneBlobs) return { ok: false as const, reason: "lane-handoff" };
+        treeSha = `lane:${textSha(fpCanonical(laneBlobs))}`;
+      } else if (parent?.branch) {
         const out = await gitRunner(["rev-parse", "--verify", `${headRef(parent.branch)}^{tree}`], projectDir);
         if (out.ok) treeSha = out.stdout.trim();
       } else if (parent?.workspaceDir) {
@@ -4053,8 +4081,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (!output.ok) return null;
       // Pin the accepted commit BEFORE the completion commit that writes this record: a crash can then
       // leave an orphan ref, never a record pointing at a pin that does not exist.
+      // Pins only keep restore candidates alive, so with incremental re-run off there is nothing to pin.
       const inputFp = rec.inputFp ?? null;
-      if (inputFp) {
+      if (inputFp && runSettings().incrementalRerun) {
         const pinned = await pinCacheRef({ hostRepo: projectDir, graph: name, node: nodeId, inputFp, sha: commit, runner: gitRunner });
         if (!pinned.ok) console.warn(`[graphview] graph "${name}": pinning the result of node "${nodeId}" failed: ${pinned.error}`);
       }
@@ -6358,6 +6387,10 @@ Do the work now.`;
             }
           }, ctx);
         }
+      } else {
+        // Pins only anchor restore candidates. With the setting off, drop leftovers here instead of
+        // keeping them until Finish/Reset/Forget (best-effort: a kept ref is never a failed run).
+        await pruneCachePins(name);
       }
       if (!(await createRunTask(name))) return { ok: false, error: FINISHED_START_ERROR };
       return { ok: true };

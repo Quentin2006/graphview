@@ -181,3 +181,44 @@ it("Reset removes the cache pins", async () => {
   expect((await fixture.engine.run.resetRun("delivery", true)).ok).toBe(true);
   expect(fixture.git(["for-each-ref", "refs/graphview/cache"]).trim()).toBe("");
 }, 60_000);
+
+it("re-run from a does not restore c when a changed two hops up the shared lane", async () => {
+  setRunSettings({ incrementalRerun: true, parallelCap: 2, maxAttempts: 5 });
+  fixture = deliveryFixture(chain(), directiveModels() as never);
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.done();
+  // a's file changes, b rewrites the identical b.txt: only c's transitive lane input changed.
+  editPrompt("a", "DIRECTIVE: WRITE a.txt|A2; SUBMIT");
+
+  expect((await fixture.post("/nodes/a/run-from-here", {})).status).toBe(200);
+  await until("re-run to start", async () => (await fixture.view()).status === "running" ? true : undefined);
+  const again = await fixture.done();
+  expect(again.nodes.b.conversationId).not.toBe(first.nodes.b.conversationId);
+  expect(again.nodes.c.cached).toBeUndefined();
+  expect(again.nodes.c.conversationId).not.toBe(first.nodes.c.conversationId);
+}, 60_000);
+
+it("with the setting off, no cache pins are created", async () => {
+  setRunSettings({ incrementalRerun: false, parallelCap: 2, maxAttempts: 5 });
+  fixture = deliveryFixture(chain(), directiveModels() as never);
+  await fixture.open();
+  await fixture.start();
+  await fixture.done();
+  expect(fixture.git(["for-each-ref", "refs/graphview/cache"]).trim()).toBe("");
+}, 60_000);
+
+it("pins left from an earlier run are pruned at the next Run with the setting off", async () => {
+  setRunSettings({ incrementalRerun: true, parallelCap: 2, maxAttempts: 5 });
+  fixture = deliveryFixture(chain(), directiveModels() as never);
+  await fixture.open();
+  await fixture.start();
+  await fixture.done();
+  expect(fixture.git(["for-each-ref", "refs/graphview/cache"]).trim()).not.toBe("");
+
+  setRunSettings({ incrementalRerun: false, parallelCap: 2, maxAttempts: 5 });
+  expect((await fixture.engine.run.startRun("delivery")).ok).toBe(true);
+  // startRun prunes before the scheduler starts, so leftovers are gone even while it runs again.
+  expect(fixture.git(["for-each-ref", "refs/graphview/cache"]).trim()).toBe("");
+  await fixture.done();
+}, 60_000);

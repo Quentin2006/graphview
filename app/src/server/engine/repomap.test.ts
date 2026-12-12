@@ -95,7 +95,7 @@ describe("repo map", () => {
   });
 
   it("feeds the Architect prompt", async () => {
-    const prompt = architectPrompt("g", [], [], [], [], undefined, await buildRepoMap(repo));
+    const prompt = architectPrompt("g", [], [], [], [], "", undefined, await buildRepoMap(repo));
     expect(prompt).toContain("# Repo map");
     expect(prompt).toContain("src/a.ts");
     expect(repoMapSection("")).toContain("(no indexable files)");

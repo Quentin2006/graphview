@@ -91,6 +91,31 @@ export function jsonAt(value: unknown, path: string): unknown {
   return cur;
 }
 
+/** Structural equality for JSON values: object key order is irrelevant, arrays compare by index. */
+export function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => deepEqual(v, b[i]));
+  const ak = Object.keys(a);
+  const bk = Object.keys(b);
+  return ak.length === bk.length && ak.every((k) => Object.hasOwn(b, k) && deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+}
+
+// A route's `matches` is project data: bound what it can make the schedule pass do.
+const MAX_PATTERN_LENGTH = 1_000;
+const MAX_TEXT_LENGTH = 100_000;
+
+/**
+ * Heuristic guard against catastrophic backtracking: a quantified group that itself quantifies or
+ * alternates can blow up exponentially. shortcut: not a full safe-regex analysis, upgrade to a
+ * linear-time engine if routes need more expressive patterns.
+ */
+function riskyPattern(source: string): boolean {
+  const body = source.replace(/\\./g, "x").replace(/\[(?:\\.|[^\]])*\]/g, "x");
+  return /\([^()]*(?:[+*?]|\|)[^()]*\)[+*?{]/.test(body);
+}
+
 /** Why this predicate matched (one line per field), or null when it did not. Fields are ANDed. */
 export function predicateMatches(when: RoutePredicate, evidence: RouteEvidence): string | null {
   const reasons: string[] = [];
@@ -99,16 +124,17 @@ export function predicateMatches(when: RoutePredicate, evidence: RouteEvidence):
     reasons.push(`exit code ${when.exitCode}`);
   }
   if (when.matches !== undefined) {
+    if (when.matches.length > MAX_PATTERN_LENGTH || riskyPattern(when.matches)) return null;
     let re: RegExp;
     try { re = new RegExp(when.matches); } catch { return null; } // the validator rejects this; never route on it
-    if (!re.test(evidence.text)) return null;
+    if (!re.test(evidence.text.slice(0, MAX_TEXT_LENGTH))) return null;
     reasons.push(`matched /${when.matches}/`);
   }
   if (when.json !== undefined) {
     const value = jsonAt(evidence.json(when.json.file), when.json.path);
     const ok = when.json.equals === undefined
       ? Boolean(value)
-      : JSON.stringify(value) === JSON.stringify(when.json.equals);
+      : deepEqual(value, when.json.equals);
     if (!ok) return null;
     reasons.push(`${when.json.file}:${when.json.path} = ${JSON.stringify(value) ?? "undefined"}`);
   }

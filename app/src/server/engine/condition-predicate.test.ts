@@ -64,4 +64,22 @@ describe("predicate conditions", () => {
     const bad = condition([{ name: "x", description: "", when: { matches: "(" } }, { name: "y", description: "", when: { matches: "." } }]);
     expect(predicateRoute(bad, evidence({ text: "anything" }))).toMatchObject({ route: "y" });
   });
+
+  it("compares json equals structurally, ignoring object key order", () => {
+    const node = condition([{ name: "hit", description: "", when: { json: { file: "r.json", path: "v", equals: { a: 1, b: [2, { c: 3 }] } } } }]);
+    expect(predicateRoute(node, evidence({ json: { v: { b: [2, { c: 3 }], a: 1 } } }))).toMatchObject({ route: "hit" });
+    expect(predicateRoute(node, evidence({ json: { v: { a: 1, b: [2, { c: 4 }] } } }))).toMatchObject({ route: null });
+    expect(predicateRoute(node, evidence({ json: { v: { a: 1, b: [2, { c: 3 }], d: 4 } } }))).toMatchObject({ route: null });
+    expect(predicateRoute(node, evidence({ json: { v: [1, 2] } }))).toMatchObject({ route: null });
+  });
+
+  it("bounds catastrophic regex backtracking", () => {
+    const node = condition([
+      { name: "evil", description: "", when: { matches: "(a+)+$" } },
+      { name: "fallback", description: "", when: { matches: "b" } },
+    ]);
+    const started = Date.now();
+    expect(predicateRoute(node, evidence({ text: `${"a".repeat(50_000)}b` }))).toMatchObject({ route: "fallback" });
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
 });

@@ -4819,7 +4819,7 @@ Do the work now.`;
         return;
       }
       const validated = await validateOutputs(rec.workspaceDir ?? projectDir, node);
-      if (!validated.ok) {
+      if (!validated.ok && !node.task.continueOnError) {
         await harness.commit(async (tx) => {
           const d = await runDoc(tx, name);
           const r = d.nodes[nodeId];
@@ -4842,13 +4842,16 @@ Do the work now.`;
         await wakeRun(name);
         return;
       }
-      const materialization = await materializationFor(name, nodeId, { summary, files: validated.files });
+      const files = validated.ok ? validated.files : [];
+      const materialization = await materializationFor(name, nodeId, { summary, files });
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[nodeId];
         if (!r || r.status !== "running" || r.seq !== rec.seq || isSuperseded(name, nodeId, rec.seq)) return;
         r.exitCode = result.code;
-        markDone(d, nodeId, summary, validated.files, materialization);
+        // continueOnError: the command's result stands even when it missed its output contract.
+        if (!validated.ok) r.failure = validated.why;
+        markDone(d, nodeId, summary, files, materialization);
       }, context);
       await fireLifecycleHook("node_done", name, nodeId);
       await wakeRun(name); // no conversation settles, so the scheduler needs an explicit poke
@@ -4881,6 +4884,7 @@ Do the work now.`;
     r.status = "waiting";
     r.stopped = false;
     r.submitted = false;
+    r.exitCode = null; // a new loop iteration must not route on the old one's exit code
     r.finishedAt = null;
     r.failure = null;
     r.summary = null;
@@ -5565,6 +5569,7 @@ Do the work now.`;
               if (r && r.status === "waiting") {
                 r.status = "skipped";
                 r.stopped = false;
+                r.exitCode = null; // a later loop reset must not route on this run's exit code
                 r.finishedAt = new Date().toISOString();
                 r.summary = "skipped: upstream route was not taken";
               }
@@ -6415,6 +6420,7 @@ Do the work now.`;
         r.status = "skipped";
         r.stopped = false;
         r.submitted = false;
+        r.exitCode = null;
         r.resumeAt = null;
         r.seq = (r.seq ?? 0) + 1;
         r.notifyKey = `node.${node}.${r.seq}`;
@@ -6428,7 +6434,7 @@ Do the work now.`;
         for (const id of routingPass(graph, statuses, routes).skip) {
           const s = d.nodes[id];
           if (s && s.status === "waiting") {
-            s.status = "skipped"; s.stopped = false; s.finishedAt = now;
+            s.status = "skipped"; s.stopped = false; s.exitCode = null; s.finishedAt = now;
             s.summary = "skipped: upstream node was skipped";
             for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
             skipped.push(id);
@@ -6645,7 +6651,7 @@ Do the work now.`;
             roots.push(e.to);
           }
           const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, entry]) => [id, entry.status]));
-          for (const id of reopenSkipped(graph, roots, statuses)) { const reopened = d.nodes[id]; if (reopened) { reopened.status = "waiting"; reopened.stopped = false; } }
+          for (const id of reopenSkipped(graph, roots, statuses)) { const reopened = d.nodes[id]; if (reopened) { reopened.status = "waiting"; reopened.stopped = false; reopened.exitCode = null; } }
         }
         r.status = "waiting";
         r.stopped = false;

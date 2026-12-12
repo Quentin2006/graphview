@@ -127,7 +127,7 @@
             "properties": {
               "output": { "allOf": [{ "properties": { "check": { "type": "null", "description": "Validator forbids a non-null check on subgraph nodes." } } }] }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }] }
           }
         }
       ]

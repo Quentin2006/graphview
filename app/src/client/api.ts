@@ -5,6 +5,9 @@ import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import type { PartEntry, TemplateEntry } from "../shared/library.ts";
+import type { FleetItem } from "../shared/fleetInbox.ts";
+
+export type { FleetItem };
 import { projectSkills } from "./skillsApi.ts";
 import { projectLibrary } from "./libraryApi.ts";
 
@@ -138,6 +141,8 @@ export const api = {
   },
   removeProject: (id: string) =>
     fetch(projectPath(id), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
+  /** Fleet "needs you" inbox across all projects (F1). */
+  inbox: () => fetch("/api/inbox").then((r) => json<{ items: FleetItem[]; total: number }>(r)),
 };
 
 function makeProjectApi(projectId: string) {
@@ -224,6 +229,9 @@ function makeProjectApi(projectId: string) {
       return `${graphPath(graphName)}/files/${rel}${nodeId ? `?node=${encodeURIComponent(nodeId)}` : ""}`;
     },
     architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
+    /** Past proposals for this graph, newest first (the pending one included when present). */
+    proposalHistory: (name: string) =>
+      fetch(`${graphPath(name)}/proposal/history`).then((r) => json<{ history: Proposal[] }>(r)).then((b) => b.history),
     approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
     discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
     run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),

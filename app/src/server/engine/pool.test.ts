@@ -9,7 +9,7 @@ import { FileCredentialStore } from "./credentials.ts";
 import { createGraphviewModels } from "./models.ts";
 import {
   COOLDOWN_BASE_MS, COOLDOWN_MAX_MS, PooledModels, PoolRegistry, accountHealth, cooldownMs, newAccountState, observeAccount,
-  pickAccount, rememberSession, resetAccount, type AccountPoolState,
+  pickAccount, rememberSession, resetAccount, stickyKey, type AccountPoolState,
 } from "./pool.ts";
 import { checkAccountLabel, parseProviderAccounts } from "./settings.ts";
 
@@ -80,6 +80,12 @@ describe("pickAccount", () => {
     expect(pickAccount([a, b], all(["p", "p~b"], () => false), { now: 10 })).toBeUndefined();
     expect(pickAccount([], all([]), { now: 10 })).toBeUndefined();
   });
+
+  it("never falls back to a disabled account", () => {
+    const [a, b] = states("p", "p~b");
+    const available = (slot: string) => ({ enabled: slot === "p~b", hasCredential: slot === "p" });
+    expect(pickAccount([a, b], available, { now: 10 })).toBeUndefined();
+  });
 });
 
 describe("health", () => {
@@ -134,6 +140,17 @@ describe("health", () => {
 });
 
 describe("rememberSession", () => {
+  it("keys stickiness by provider so one session id cannot cross providers", () => {
+    expect(stickyKey("p", "s1")).not.toBe(stickyKey("q", "s1"));
+    const sticky = new Map<string, string>();
+    rememberSession(sticky, stickyKey("p", "s1"), "p~a");
+    rememberSession(sticky, stickyKey("q", "s1"), "q");
+    const [a] = states("p~a");
+    const [b] = states("q");
+    expect(pickAccount([a], all(["p~a"]), { now: 1, sessionId: stickyKey("p", "s1"), sticky })?.slot).toBe("p~a");
+    expect(pickAccount([b], all(["q"]), { now: 1, sessionId: stickyKey("q", "s1"), sticky })?.slot).toBe("q");
+  });
+
   it("keeps the map bounded and refreshes a reused session", () => {
     const sticky = new Map<string, string>();
     rememberSession(sticky, "s1", "p", 2);
@@ -214,6 +231,77 @@ describe("PoolRegistry", () => {
     expect(await store.read(EXTRA)).toBeUndefined();
     expect(accounts.faux).toHaveLength(1);
     expect(accounts.faux[0]).toMatchObject({ slot: "faux", label: "Extra" });
+  });
+
+  it("never promotes a metadata-only extra over one with a credential", async () => {
+    const META = "faux~bbbbbbbbbbbb";
+    const { registry, store, accounts } = await poolFixture();
+    accounts.faux!.push({ slot: META, label: "No key", enabled: true, createdAt: CREATED });
+    await registry.sync();
+    registry.state(EXTRA)!.lastUsedAt = 1;
+    registry.state(META)!.lastUsedAt = 9_999;
+    await registry.removeAccount("faux");
+    expect((await store.read("faux"))?.key).toBe("B");
+    expect(await store.read(META)).toBeUndefined();
+    expect(accounts.faux![0]).toMatchObject({ slot: "faux", label: "Extra" });
+  });
+
+  it("leaves no primary credential when no extra has one", async () => {
+    const { registry, store } = await poolFixture();
+    await store.delete(EXTRA);
+    await registry.sync();
+    await registry.removeAccount("faux");
+    expect(await store.read("faux")).toBeUndefined();
+  });
+
+  it("resets a slot's health after promotion or an explicit reset", async () => {
+    const { registry } = await poolFixture();
+    registry.state(EXTRA)!.authFailed = true;
+    registry.reset(EXTRA);
+    expect(registry.state(EXTRA)?.authFailed).toBe(false);
+    registry.state("faux")!.authFailed = true;
+    registry.state(EXTRA)!.lastUsedAt = 5_000;
+    await registry.removeAccount("faux");
+    expect(registry.state("faux")?.authFailed).toBe(false);
+  });
+
+  it("keeps a cooldown on an unclassified model error but clears it on success", async () => {
+    const { registry } = await poolFixture();
+    const slot = registry.pick("faux");
+    const state = registry.state(slot)!;
+    state.consecutiveFailures = 2;
+    state.cooldownUntil = 5_000;
+    registry.observeMessage(slot, fauxAssistantMessage("x", { stopReason: "error", errorMessage: "context window exceeded" }));
+    expect(state.cooldownUntil).toBe(5_000);
+    expect(state.inFlight).toBe(0);
+    registry.observeMessage(slot, fauxAssistantMessage("ok"));
+    expect(state.cooldownUntil).toBe(0);
+    expect(state.consecutiveFailures).toBe(0);
+  });
+
+  it("releases the in-flight count of a pick without a message", async () => {
+    const { registry } = await poolFixture();
+    const slot = registry.pick("faux");
+    expect(registry.state(slot)?.inFlight).toBe(1);
+    registry.release(slot);
+    expect(registry.state(slot)?.inFlight).toBe(0);
+  });
+
+  it("does not use a disabled primary as the last resort", async () => {
+    const { registry, store, accounts } = await poolFixture();
+    accounts.faux![0]!.enabled = false;
+    await store.delete(EXTRA);
+    await registry.sync();
+    expect(registry.pick("faux")).toBe(EXTRA);
+  });
+
+  it("isolates account health", async () => {
+    const { registry } = await poolFixture();
+    const first = registry.pick("faux", "s1");
+    registry.observeMessage(first, fauxAssistantMessage("x", { stopReason: "error", errorMessage: "401 unauthorized" }));
+    const other = first === "faux" ? EXTRA : "faux";
+    expect(registry.state(first)?.authFailed).toBe(true);
+    expect(registry.state(other)?.authFailed).toBe(false);
   });
 });
 

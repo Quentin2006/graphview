@@ -81,6 +81,11 @@ export function resetAccount(state: AccountPoolState): void {
   state.lastErrorKind = undefined;
 }
 
+/** Sticky keys are per provider: the same session id on two providers must not share a slot. */
+export function stickyKey(provider: string, sessionId: string): string {
+  return `${provider}\u0000${sessionId}`;
+}
+
 /** Remember the slot a session used, keeping the map bounded (oldest session evicted first). */
 export function rememberSession(sticky: Map<string, string>, sessionId: string, slot: string, max = STICKY_SESSIONS_MAX): void {
   if (!sessionId) return;
@@ -309,6 +314,18 @@ export class PoolRegistry {
     return this.#syncChain;
   }
 
+  /** Clear health for one slot after a re-login, key replacement or promotion. */
+  reset(slot: string): void {
+    const state = this.#states.get(slot);
+    if (state) resetAccount(state);
+  }
+
+  /** Release the in-flight count of a pick that produced no assistant message (deferred/cancel/images/classify). */
+  release(slot: string): void {
+    const state = this.#states.get(slot);
+    if (state) state.inFlight = Math.max(0, state.inFlight - 1);
+  }
+
   /** Whether another account of the provider could take a turn right now (engine failover, PR 4). */
   hasAvailable(publicId: string): boolean {
     const reg = this.#regs.get(publicId);
@@ -326,9 +343,10 @@ export class PoolRegistry {
     const reg = this.#regs.get(publicId);
     if (!reg) return publicId;
     const states = reg.slots.map(({ slot }) => this.#states.get(slot) ?? newAccountState(slot)).filter((s) => this.#states.has(s.slot));
-    const chosen = pickAccount(states, this.#availability, { now: this.now(), sessionId, sticky: this.#sticky });
-    const slot = chosen?.slot ?? this.primarySlot(publicId);
-    if (sessionId) rememberSession(this.#sticky, sessionId, slot);
+    const key = sessionId ? stickyKey(publicId, sessionId) : undefined;
+    const chosen = pickAccount(states, this.#availability, { now: this.now(), sessionId: key, sticky: this.#sticky });
+    const slot = chosen?.slot ?? reg.slots.find(({ slot }) => this.#enabled(slot))?.slot ?? this.primarySlot(publicId);
+    if (key) rememberSession(this.#sticky, key, slot);
     return slot;
   }
 
@@ -341,16 +359,22 @@ export class PoolRegistry {
   observeMessage(slot: string, message: AssistantMessage): void {
     const state = this.#states.get(slot);
     if (!state) return;
-    if (message.stopReason === "aborted") { state.inFlight = Math.max(0, state.inFlight - 1); return; }
-    const failure = message.stopReason === "error" ? classifyAccountFailure(message.errorMessage, undefined) : null;
-    observeAccount(state, failure, this.now(), parseRetryAfterMs(message.errorMessage));
+    if (message.stopReason === "aborted") { this.release(slot); return; }
+    if (message.stopReason === "error") {
+      const failure = classifyAccountFailure(message.errorMessage, undefined);
+      // An unclassified error (e.g. context overflow) is not a success: never clear a cooldown on it.
+      if (failure) observeAccount(state, failure, this.now(), parseRetryAfterMs(message.errorMessage));
+      else this.release(slot);
+      return;
+    }
+    observeAccount(state, null, this.now());
   }
 
   /** Observe a stream's final message without consuming it (result() resolves when the stream ends). */
   observeStream(slot: string, stream: AssistantMessageEventStream): void {
     void stream.result().then(
       (message) => this.observeMessage(slot, message),
-      () => { const s = this.#states.get(slot); if (s) s.inFlight = Math.max(0, s.inFlight - 1); },
+      () => this.release(slot),
     );
   }
 
@@ -362,12 +386,15 @@ export class PoolRegistry {
     const entry = (s: string): ProviderAccountMeta => meta.find((m) => m.slot === s) ?? {
       slot: s, label: s === provider ? "Primary" : s, enabled: true, createdAt: new Date(this.now()).toISOString(),
     };
-    if (slot === provider && slots.length > 1) {
-      const extras = slots.filter((s) => s !== provider);
-      const promoted = extras.reduce((best, s) => ((this.#states.get(s)?.lastUsedAt ?? 0) > (this.#states.get(best)?.lastUsedAt ?? 0) ? s : best), extras[0]!);
-      const credential = await this.store.read(promoted);
-      if (credential) await this.store.modify(provider, async () => credential);
-      else await this.store.delete(provider);
+    // Only a slot with a real stored credential may take over the primary id; metadata alone is not an account.
+    const promotable = slot === provider && slots.length > 1
+      ? slots.filter((s) => s !== provider && this.#stored.has(s))
+      : [];
+    const promoted = promotable.reduce<string | undefined>(
+      (best, s) => (best === undefined || (this.#states.get(s)?.lastUsedAt ?? 0) > (this.#states.get(best)?.lastUsedAt ?? 0) ? s : best), undefined);
+    const credential = promoted ? await this.store.read(promoted) : undefined;
+    if (promoted && credential) {
+      await this.store.modify(provider, async () => credential);
       await this.store.delete(promoted);
       await this.settings.saveAccounts(provider, [entry(promoted), ...meta.filter((m) => m.slot !== provider && m.slot !== promoted)].map((m, i) => (i === 0 ? { ...m, slot: provider } : m)));
     } else {
@@ -375,6 +402,7 @@ export class PoolRegistry {
       await this.settings.saveAccounts(provider, meta.filter((m) => m.slot !== slot));
     }
     await this.sync();
+    if (slot === provider) this.reset(provider);
   }
 }
 
@@ -491,8 +519,10 @@ export class PooledModels implements MutableModels {
   }
 
   async login(providerId: string, type: AuthType, interaction: AuthInteraction, options?: LoginOptions): Promise<Credential> {
-    const credential = await this.#inner().login(this.registry.primarySlot(providerId), type, interaction, options);
+    const slot = this.registry.primarySlot(providerId);
+    const credential = await this.#inner().login(slot, type, interaction, options);
     await this.registry.sync();
+    this.registry.reset(slot);
     return credential;
   }
 
@@ -501,6 +531,7 @@ export class PooledModels implements MutableModels {
     if (!isSlotOf(providerId, slot)) throw new Error(`"${slot}" is not an account of "${providerId}"`);
     const credential = await this.#inner().login(slot, type, interaction, options);
     await this.registry.sync();
+    this.registry.reset(slot);
     return credential;
   }
 
@@ -567,19 +598,31 @@ export class PooledModels implements MutableModels {
     return message;
   }
 
-  cancelDeferred(model: Model<Api>, handle: DeferredHandle, options?: ModelsDeferredCancelOptions): Promise<void> {
+  async cancelDeferred(model: Model<Api>, handle: DeferredHandle, options?: ModelsDeferredCancelOptions): Promise<void> {
     const slot = this.registry.pick(handle.provider);
-    return this.#inner().cancelDeferred(this.registry.modelForSlot(model, slot), { ...handle, provider: slot }, options);
+    try {
+      await this.#inner().cancelDeferred(this.registry.modelForSlot(model, slot), { ...handle, provider: slot }, options);
+    } finally {
+      this.registry.release(slot);
+    }
   }
 
-  generateImages(model: ImageModel<ImageApi>, context: ImagesContext, options?: ModelsImagesOptions): Promise<AssistantImages> {
+  async generateImages(model: ImageModel<ImageApi>, context: ImagesContext, options?: ModelsImagesOptions): Promise<AssistantImages> {
     const slot = this.registry.pick(model.provider);
-    return this.#inner().generateImages(this.registry.modelForSlot(model, slot), context, options);
+    try {
+      return await this.#inner().generateImages(this.registry.modelForSlot(model, slot), context, options);
+    } finally {
+      this.registry.release(slot);
+    }
   }
 
-  classify(model: ClassifierModel<ClassifierApi>, context: ClassifierContext, options?: ModelsClassifierOptions): Promise<ClassifierResult> {
+  async classify(model: ClassifierModel<ClassifierApi>, context: ClassifierContext, options?: ModelsClassifierOptions): Promise<ClassifierResult> {
     const slot = this.registry.pick(model.provider);
-    return this.#inner().classify(this.registry.modelForSlot(model, slot), context, options);
+    try {
+      return await this.#inner().classify(this.registry.modelForSlot(model, slot), context, options);
+    } finally {
+      this.registry.release(slot);
+    }
   }
 
   // ------------------------------------------------------------ mutable surface

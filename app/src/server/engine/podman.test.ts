@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { runSettings } from "./settings.ts";
+import { runSettings, setRunSettings } from "./settings.ts";
 import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +23,7 @@ import {
   inspectLane,
   type LaneHandle,
   laneContainerName,
+  LANE_CAPABILITIES,
   listGraphviewContainers,
   makeSystemRunner,
   parseListening,
@@ -71,6 +72,18 @@ function fakeRunner(results: Array<CliResult | ((args: string[], opts: Parameter
 }
 const inUse = fail("Error response from daemon: port is already allocated: failed to bind 127.0.0.1::3000");
 
+/** The hardening + resource args every lane carries, from the current run settings. */
+const laneLimits = (): string[] => {
+  const run = runSettings();
+  return [
+    "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
+    ...LANE_CAPABILITIES.flatMap((c) => ["--cap-add", c]),
+    ...(run.laneMemoryMb > 0 ? ["--memory", `${run.laneMemoryMb}m`] : []),
+    ...(run.laneCpus > 0 ? ["--cpus", String(run.laneCpus)] : []),
+    ...(run.lanePidsLimit > 0 ? ["--pids-limit", String(run.lanePidsLimit)] : []),
+  ];
+};
+
 describe("buildRunArgs", () => {
   it("uses the same lane path, sorted labels, env-file, mounts, ports with empty host ports", () => {
     const args = buildRunArgs({
@@ -95,6 +108,7 @@ describe("buildRunArgs", () => {
       "-v", "/home/u/private:/home/u/private:rw",
       "-w", "/tmp/lane",
       ...runSettings().publishedPorts.flatMap((p) => ["-p", `127.0.0.1::${p}`]),
+      ...laneLimits(),
       "--init", "graphview-abc", "sleep", "infinity",
     ]);
     expect(args.filter((a) => a === "--env")).toEqual([]);
@@ -121,6 +135,32 @@ describe("buildRunArgs", () => {
     expect(args.join(" ")).not.toContain("/lane:/lane:ro");
   });
 
+  it("hardens every lane and applies per-lane caps from run settings", () => {
+    const base = { name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] };
+    const defaults = buildRunArgs(base).join(" ");
+    expect(defaults).toContain("--security-opt no-new-privileges");
+    expect(defaults).toContain("--cap-drop ALL");
+    expect(defaults).not.toContain("--privileged");
+    for (const cap of LANE_CAPABILITIES) expect(defaults).toContain(`--cap-add ${cap}`);
+    expect(defaults).not.toContain("--cap-add NET_RAW");
+    const defaultFingerprint = containerFingerprint(base);
+    setRunSettings({ laneMemoryMb: 1024, laneCpus: 3, lanePidsLimit: 256 });
+    try {
+      const capped = buildRunArgs(base).join(" ");
+      expect(capped).toContain("--memory 1024m");
+      expect(capped).toContain("--cpus 3");
+      expect(capped).toContain("--pids-limit 256");
+      expect(containerFingerprint(base)).not.toBe(defaultFingerprint);
+    } finally { setRunSettings(undefined); }
+    setRunSettings({ laneMemoryMb: 0, laneCpus: 0, lanePidsLimit: 0 });
+    try {
+      const off = buildRunArgs(base).join(" ");
+      expect(off).not.toContain("--memory");
+      expect(off).not.toContain("--cpus");
+      expect(off).not.toContain("--pids-limit");
+    } finally { setRunSettings(undefined); }
+  });
+
   it("threads --network only when set, so default lane args are unchanged", () => {
     const base = { name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] };
     expect(buildRunArgs({ ...base, network: "none" })).toContain("--network=none");
@@ -130,7 +170,7 @@ describe("buildRunArgs", () => {
 
   it("honors an explicit port list and builds stable lane names", () => {
     expect(buildRunArgs({ name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [3000] }))
-      .toEqual(["run", "-d", "--name", "n", "--label", "graphview.runtime=podman", "-v", "/l:/l:rw", "-w", "/l", "-p", "127.0.0.1::3000", "--init", "i", "sleep", "infinity"]);
+      .toEqual(["run", "-d", "--name", "n", "--label", "graphview.runtime=podman", "-v", "/l:/l:rw", "-w", "/l", "-p", "127.0.0.1::3000", ...laneLimits(), "--init", "i", "sleep", "infinity"]);
     expect(laneContainerName("abc123", "my graph", "lane/1")).toBe("gv-abc123-my-graph-lane-1");
   });
 });

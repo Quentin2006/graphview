@@ -528,9 +528,19 @@ export function resolveCanonicalMounts(
   return { ok: true, mounts: [...byPath.values()] };
 }
 
+/**
+ * The only capabilities a lane keeps after `--cap-drop=ALL`: what apt/dpkg and ordinary
+ * build tools need (file ownership, setuid helpers, process signals, chroot, device nodes).
+ * NET_RAW, SETPCAP and AUDIT_WRITE are deliberately not granted.
+ */
+export const LANE_CAPABILITIES: readonly string[] = [
+  "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD", "SETFCAP", "SETGID", "SETUID", "SYS_CHROOT",
+];
+
 /** Pure arg builder. Least privilege: a path shared by nodes is rw only if one of them asks for rw. */
 export function buildRunArgs(input: BuildRunArgsInput): string[] {
   const profile = input.profile ?? PODMAN_PROFILE;
+  const run = runSettings();
   const args = ["run", "-d", "--name", input.name];
   // Rootful Docker only: keep files the lane writes host-owned and give tools a writable HOME.
   if (profile.userArgs) args.push(...profile.userArgs);
@@ -558,7 +568,14 @@ export function buildRunArgs(input: BuildRunArgsInput): string[] {
   }
   args.push("-w", input.workdir);
   // An empty host port makes the kernel choose a free one; Graphview never stores the choice.
-  for (const port of input.publishedPorts ?? runSettings().publishedPorts) args.push("-p", `127.0.0.1::${port}`);
+  for (const port of input.publishedPorts ?? run.publishedPorts) args.push("-p", `127.0.0.1::${port}`);
+  // Hardened defaults: no setuid escalation, and only the capabilities a build/dev lane needs.
+  args.push("--security-opt", "no-new-privileges", "--cap-drop", "ALL");
+  for (const cap of LANE_CAPABILITIES) args.push("--cap-add", cap);
+  // Per-lane resource caps; 0 turns one off (the runtime's default then applies).
+  if (run.laneMemoryMb > 0) args.push("--memory", `${run.laneMemoryMb}m`);
+  if (run.laneCpus > 0) args.push("--cpus", String(run.laneCpus));
+  if (run.lanePidsLimit > 0) args.push("--pids-limit", String(run.lanePidsLimit));
   args.push("--init", input.image, "sleep", "infinity");
   return args;
 }

@@ -27,8 +27,11 @@ export interface PreflightDeps {
   git?: GitRunner;
   /** Container-runtime probe; defaults to resolveRuntime("auto"). */
   detectContainer?: () => Promise<{ available: boolean; error?: string; runtime?: string }>;
-  /** Model registry (pi-ai Models). Omitted = model checks are skipped with a warning. */
+  /** Model registry (pi-ai Models). Omitted = availability is not checked (pass), but a graph
+   *  whose model nodes resolve to no model ref at all still fails. */
   models?: { getAvailable(): Promise<readonly PreflightModel[]> };
+  /** Probe budget override (tests). Defaults: git 5s per call, container probe 10s. */
+  timeoutMs?: number;
   /** The model nodes without one resolve to (settings default), as "provider/modelId", or null. */
   resolvedDefaultModel?: string | null;
   runSettings?: RunSettings;
@@ -55,41 +58,62 @@ export function estimateTokens(graph: Graph): number {
     .reduce((sum, n) => sum + estimateNodeTokens(n), 0);
 }
 
+/** Short budgets for preflight probes: a hung git/podman must not stall a run start for minutes. */
+export const PREFLIGHT_GIT_TIMEOUT_MS = 5_000;
+export const PREFLIGHT_CONTAINER_TIMEOUT_MS = 10_000;
+
 async function gitChecks(deps: PreflightDeps, items: PreflightItem[]): Promise<void> {
   const git = deps.git ?? systemGitRunner;
   const dir = deps.projectDir;
-  const inside = await git(["rev-parse", "--is-inside-work-tree"], dir);
+  const gitTimeoutMs = deps.timeoutMs ?? PREFLIGHT_GIT_TIMEOUT_MS;
+  const runGit = (args: string[]) => git(args, dir, undefined, { timeoutMs: gitTimeoutMs });
+  const inside = await runGit(["rev-parse", "--is-inside-work-tree"]);
   if (!inside.ok || inside.stdout.trim() !== "true") {
     // Host-isolation projects run without git today; the git checks simply do not apply.
     items.push(item("git", "Git repository", "pass", "not a git repository — git checks skipped"));
     return;
   }
-  const status = await git(["status", "--porcelain"], dir);
-  const dirtyFiles = status.ok ? status.stdout.split("\n").filter((l) => l.trim()).length : 0;
-  items.push(dirtyFiles > 0
-    ? item("git-dirty", "Working tree", "warn", `${dirtyFiles} uncommitted file(s); a run branches from HEAD and your edits stay out`, "Commit or stash them first, or start anyway")
-    : item("git-dirty", "Working tree", "pass", "clean"));
+  // .graph is Graphview's own state (the engine reads the host copy), excluded like advanceBranch does.
+  const status = await runGit(["status", "--porcelain", "--", ".", ":(exclude,top).graph"]);
+  if (!status.ok) {
+    const why = (status.stderr.trim() || status.stdout.trim()).slice(0, 200);
+    items.push(item("git-dirty", "Working tree", "warn", `could not read working tree status${why ? `: ${why}` : ""}`, "Start anyway if you know why, or fix the cause and retry"));
+  } else {
+    const dirtyFiles = status.stdout.split("\n").filter((l) => l.trim()).length;
+    items.push(dirtyFiles > 0
+      ? item("git-dirty", "Working tree", "warn", `${dirtyFiles} uncommitted file(s); a run branches from HEAD and your edits stay out`, "Commit or stash them first, or start anyway")
+      : item("git-dirty", "Working tree", "pass", "clean"));
+  }
 
-  const gitDirRes = await git(["rev-parse", "--git-dir"], dir);
+  const gitDirRes = await runGit(["rev-parse", "--git-dir"]);
   const gitDir = gitDirRes.ok ? gitDirRes.stdout.trim() : ".git";
   const absGitDir = gitDir.startsWith("/") ? gitDir : join(dir, gitDir);
   const exists = deps.pathExists ?? existsSync;
-  const mergeHead = await git(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], dir);
+  const mergeHead = await runGit(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
   const rebasing = exists(join(absGitDir, "rebase-merge")) || exists(join(absGitDir, "rebase-apply"));
   items.push(mergeHead.ok || rebasing
     ? item("git-merge", "Merge / rebase state", "fail", rebasing ? "a rebase is in progress" : "a merge is in progress (MERGE_HEAD present)", "Finish or abort it (git merge --abort / git rebase --abort), then run again")
     : item("git-merge", "Merge / rebase state", "pass", "no merge or rebase in progress"));
 
-  const upstream = await git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], dir);
+  const upstream = await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
   if (!upstream.ok || !upstream.stdout.trim()) {
     items.push(item("git-diverged", "Upstream divergence", "pass", "no upstream configured for this branch"));
     return;
   }
-  const counts = await git(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], dir);
-  const [ahead = 0, behind = 0] = counts.ok ? counts.stdout.trim().split(/\s+/).map(Number) : [];
-  items.push(ahead > 0 && behind > 0
-    ? item("git-diverged", "Upstream divergence", "warn", `local and upstream have diverged (${ahead} ahead, ${behind} behind)`, "Rebase or merge upstream first, or start anyway")
-    : item("git-diverged", "Upstream divergence", "pass", behind > 0 ? `${behind} commit(s) behind upstream` : "in sync with upstream"));
+  const counts = await runGit(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]);
+  const [ahead = 0, behind = 0] = counts.ok ? counts.stdout.trim().split(/\s+/).map(Number) : [Number.NaN, Number.NaN];
+  if (!counts.ok || !Number.isFinite(ahead) || !Number.isFinite(behind)) {
+    const why = (counts.stderr.trim() || counts.stdout.trim()).slice(0, 200);
+    items.push(item("git-diverged", "Upstream divergence", "warn", `could not read upstream state${why ? `: ${why}` : ""}`, "Start anyway if you know why, or fix the cause and retry"));
+  } else if (ahead > 0 && behind > 0) {
+    items.push(item("git-diverged", "Upstream divergence", "warn", `local and upstream have diverged (${ahead} ahead, ${behind} behind)`, "Rebase or merge upstream first, or start anyway"));
+  } else if (behind > 0) {
+    items.push(item("git-diverged", "Upstream divergence", "pass", `${behind} commit(s) behind upstream`));
+  } else if (ahead > 0) {
+    items.push(item("git-diverged", "Upstream divergence", "pass", `${ahead} commit(s) ahead of upstream`));
+  } else {
+    items.push(item("git-diverged", "Upstream divergence", "pass", "in sync with upstream"));
+  }
 }
 
 async function containerCheck(deps: PreflightDeps, items: PreflightItem[]): Promise<void> {
@@ -107,7 +131,16 @@ async function containerCheck(deps: PreflightDeps, items: PreflightItem[]): Prom
     const r = await resolveRuntime("auto");
     return r.ok ? { available: true, runtime: r.runtime } : { available: false, error: r.error };
   });
-  const d = await detect();
+  const containerTimeoutMs = deps.timeoutMs ?? PREFLIGHT_CONTAINER_TIMEOUT_MS;
+  let timer: NodeJS.Timeout | undefined;
+  const d = await Promise.race([
+    detect(),
+    new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out after ${containerTimeoutMs}ms`)), containerTimeoutMs); }),
+  ]).catch((e) => {
+    items.push(item("container", "Container runtime", "warn", `could not check container runtime: ${(e as Error).message}`, "Start anyway if you know why, or fix the cause and retry"));
+    return null;
+  }).finally(() => { if (timer) clearTimeout(timer); });
+  if (!d) return;
   const fix = `Install Podman or Docker (e.g. \`${PODMAN_SETUP.commands.arch}\` or \`${PODMAN_SETUP.commands.debian}\`), or switch the nodes to host isolation`;
   items.push(d.available
     ? item("container", "Container runtime", "pass", `${d.runtime ?? "container runtime"} available`)
@@ -158,18 +191,25 @@ async function modelChecks(deps: PreflightDeps, items: PreflightItem[]): Promise
   const refFor = (n: GraphNode): string | undefined =>
     n.model ?? deps.graph.defaultModel ?? deps.resolvedDefaultModel ?? undefined;
   const byRef = new Map<string, GraphNode[]>();
+  let needsModel = false;
   for (const n of nodes) {
     const k = nodeKind(n);
     if (!modelKinds.has(k) && !k.startsWith("ext:")) continue;
+    needsModel = true;
     const ref = refFor(n);
     if (ref) byRef.set(ref, [...(byRef.get(ref) ?? []), n]);
   }
-  if (!deps.models) {
-    items.push(item("models", "Models", "warn", "model availability not checked (no model registry)", "Connect a model in Settings → Models, or start anyway"));
+  // Decided from the resolved refs alone, before the registry: with no ref at all there is
+  // nothing to check availability against, and that is a fail however the registry is wired.
+  if (!byRef.size) {
+    items.push(needsModel
+      ? item("models", "Models", "fail", "no model connected for this graph's nodes", "Connect a model in Settings → Models")
+      : item("models", "Models", "pass", "no node needs a model"));
     return;
   }
-  if (!byRef.size) {
-    items.push(item("models", "Models", "fail", "no model connected for this graph's nodes", "Connect a model in Settings → Models"));
+  if (!deps.models) {
+    // No registry injected (e.g. bare test harnesses): refs exist, so do not block the start.
+    items.push(item("models", "Models", "pass", "model availability not checked (no model registry)"));
     return;
   }
   const available = await deps.models.getAvailable().catch(() => [] as PreflightModel[]);

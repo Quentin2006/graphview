@@ -5,7 +5,7 @@ import { graphTitle } from "../shared/graphTitle.ts";
 import { firstSearchResult, graphStatusKind, isFinishedGraph, isNeverRunGraph, isSnoozedActive, searchGraphs, splitFlatGraphs, type FlatGraphEntry } from "./sidebarOrder.ts";
 import { holdEscape } from "./escapeOwnership.ts";
 import { PreflightSheet } from "./PreflightSheet.tsx";
-import type { PreflightResult } from "../shared/preflight.ts";
+import { preflightBlocksStart, type PreflightResult } from "../shared/preflight.ts";
 
 /* ---- Inline SVG icons (stroke = currentColor; sized by svg.ic in styles.css) ---- */
 const Svg = ({ children }: { children: ReactNode }) => (
@@ -483,6 +483,12 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
     onGraphStatusChanged(project.id, g.name, "paused");
   }, false);
   const resumeRun = () => run(async () => {
+    // Fresh "Run graph" goes through the preflight sheet first; a plain resume skips it
+    // (warnings must not block a resume — a hard fail still returns as a sheet via run()).
+    if (!resumable) {
+      const pre = await client.preflight(g.name);
+      if (preflightBlocksStart(pre, { resuming: resumable })) { setPreflightSheet(pre); return; }
+    }
     await client.run(g.name);
     onGraphStatusChanged(project.id, g.name, "running");
   }, false);

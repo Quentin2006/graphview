@@ -8,6 +8,8 @@ import type { PreflightResult } from "../shared/preflight.ts";
 let dir: string;
 let started: string[];
 let preflightResult: PreflightResult;
+let viewStatus: string;
+let preflightCalls: number;
 
 const passItem = { id: "container", label: "Container runtime", status: "pass" as const, detail: "podman available" };
 
@@ -17,6 +19,8 @@ beforeEach(() => {
   writeFileSync(join(dir, ".graph", "g1", "graph.json"), JSON.stringify({ name: "g1", goal: "g", version: 1, nodes: [], edges: [] }));
   started = [];
   preflightResult = { ok: true, items: [passItem] };
+  viewStatus = "draft";
+  preflightCalls = 0;
 });
 
 afterEach(() => {});
@@ -24,14 +28,14 @@ afterEach(() => {});
 function makeApp() {
   const engine = {
     run: {
-      runView: async () => ({ status: "paused", nodes: {}, inbox: [] }),
+      runView: async () => ({ status: viewStatus, nodes: {}, inbox: [] }),
       startRun: async (name: string) => { started.push(name); return { ok: true as const }; },
     },
   };
   return createApp({
     projectDir: dir,
     engine: engine as never,
-    preflight: async () => preflightResult,
+    preflight: async () => { preflightCalls++; return preflightResult; },
   });
 }
 
@@ -79,6 +83,36 @@ describe("run preflight API (A4)", () => {
     expect(body.errors[0]).toContain("Merge state");
     expect(body.preflight.ok).toBe(false);
     expect(started).toEqual([]);
+  });
+
+  it("does not gate a plain resume on warnings, but still blocks it on failures", async () => {
+    viewStatus = "paused";
+    preflightResult = {
+      ok: true,
+      items: [passItem, { id: "git-dirty", label: "Working tree", status: "warn", detail: "dirty" }],
+    };
+    const app = makeApp();
+    expect((await postRun(app)).status).toBe(200);
+    expect(started).toEqual(["g1"]);
+
+    preflightResult = {
+      ok: false,
+      items: [{ id: "models", label: "Models", status: "fail", detail: "no model connected" }],
+    };
+    expect((await postRun(app)).status).toBe(409);
+    expect(started).toEqual(["g1"]);
+  });
+
+  it("attach to a running run skips preflight entirely", async () => {
+    viewStatus = "running";
+    preflightResult = {
+      ok: false,
+      items: [{ id: "models", label: "Models", status: "fail", detail: "no model connected" }],
+    };
+    const app = makeApp();
+    expect((await postRun(app)).status).toBe(200);
+    expect(started).toEqual(["g1"]);
+    expect(preflightCalls).toBe(0);
   });
 
   it("starts immediately when everything passes, and rejects a non-boolean force", async () => {

@@ -16,3 +16,9 @@ export interface PreflightResult {
   ok: boolean;
   items: PreflightItem[];
 }
+
+/** Whether the sheet must be shown instead of starting: failures always block; warnings block
+ *  only a fresh start — a plain resume ignores them (the server applies the same rule). */
+export function preflightBlocksStart(pre: PreflightResult, opts: { resuming?: boolean } = {}): boolean {
+  return !pre.ok || (!opts.resuming && pre.items.some((i) => i.status === "warn"));
+}

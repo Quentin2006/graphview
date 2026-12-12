@@ -125,7 +125,8 @@ describe("fork edge cases", () => {
     // Uncommitted deletion + untracked binary file in the fork source's workspace.
     await rm(pathJoin(dir, "gone.txt"));
     writeFileSync(pathJoin(dir, "bin.dat"), Buffer.from([0, 1, 2, 255]));
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // force: this fixture deliberately leaves uncommitted edits (dirty-tree warn).
+    expect((await post("/api/graphs/g/run", { force: true })).status).toBe(200);
     const v = await waitDone("g");
     expect(v.status).toBe("done");
     expect(read("out.md")).toBe("spaced\n");

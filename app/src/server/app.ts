@@ -1232,15 +1232,20 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (error) return c.json({ errors: [`the pending proposal is unreadable (${error}) — discard it first`] }, 409);
         if (proposal) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
         // Preflight gate: fails always block; warnings block unless force (the sheet's "start anyway").
+        // Not a new start: attaching to a running run skips the probes entirely, and a plain
+        // resume (paused/attention) is only blocked by hard fails, never by warnings.
         const body = await c.req.json<{ force?: boolean }>().catch(() => ({} as { force?: boolean }));
         if (body?.force !== undefined && typeof body.force !== "boolean") return c.json({ errors: ["force must be a boolean"] }, 400);
-        const preflight = await preflightFor(graph);
-        const fails = preflight.items.filter((i) => i.status === "fail");
-        if (fails.length) return c.json({ errors: fails.map((i) => `${i.label}: ${i.detail}`), preflight }, 409);
-        if (preflight.items.some((i) => i.status === "warn") && body.force !== true) {
-          return c.json({ errors: ["preflight warnings — review the sheet and start anyway to override"], preflight }, 409);
-        }
         const before = await engine.run.runView(name).catch(() => null);
+        if (before?.status !== "running") {
+          const resuming = before?.status === "paused" || before?.status === "attention";
+          const preflight = await preflightFor(graph);
+          const fails = preflight.items.filter((i) => i.status === "fail");
+          if (fails.length) return c.json({ errors: fails.map((i) => `${i.label}: ${i.detail}`), preflight }, 409);
+          if (!resuming && preflight.items.some((i) => i.status === "warn") && body.force !== true) {
+            return c.json({ errors: ["preflight warnings — review the sheet and start anyway to override"], preflight }, 409);
+          }
+        }
         const started = await engine.run.startRun(name);
         if (!started.ok) return c.json({ errors: [started.error] }, 409);
         // The run starts: the Architect carries a compact summary of the plan, the goal and what the user wants into supervising it.

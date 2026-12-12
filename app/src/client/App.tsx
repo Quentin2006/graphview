@@ -21,7 +21,7 @@ import {
 } from "./notifications.ts";
 import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } from "./Panels.tsx";
 import { PreflightSheet } from "./PreflightSheet.tsx";
-import type { PreflightResult } from "../shared/preflight.ts";
+import { preflightBlocksStart, type PreflightResult } from "../shared/preflight.ts";
 import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
 import { escapeHeld } from "./escapeOwnership.ts";
 import { SettingsDialog, type SettingsTab } from "./SettingsDialog.tsx";
@@ -1421,9 +1421,13 @@ export function App() {
         announce("Run paused");
         return;
       }
-      // Preflight sheet before starting (A4): anything but all-pass asks first.
-      const pre = await client.preflight(name);
-      if (!pre.ok || pre.items.some((i) => i.status === "warn")) { setPreflightSheet(pre); return; }
+      // Preflight sheet before a fresh start (A4); a plain resume skips it (warnings must not
+      // block a resume — a hard fail still comes back as a sheet via the catch below).
+      const resuming = effLive?.status === "paused" || effLive?.status === "attention";
+      if (!resuming) {
+        const pre = await client.preflight(name);
+        if (preflightBlocksStart(pre)) { setPreflightSheet(pre); return; }
+      }
       await client.run(name);
       await refresh();
       announce("Run running");
@@ -1626,10 +1630,20 @@ export function App() {
     }
     if (st !== "running" && noModel) return "No model connected. Add one in Settings → Models.";
     try {
-      if (st === "running") await client.pause(name); else await client.run(name);
+      if (st === "running") { await client.pause(name); await refresh(); announce("Run paused"); return; }
+      // Same sheet-first rule as the header button: fetch before a fresh start, skip on resume.
+      const resuming = st === "paused" || st === "attention";
+      if (!resuming) {
+        const pre = await client.preflight(name);
+        if (preflightBlocksStart(pre)) { setPreflightSheet(pre); return; }
+      }
+      await client.run(name);
       await refresh();
-      announce(st === "running" ? "Run paused" : "Run running");
-    } catch (e) { return humanError(e); }
+      announce("Run running");
+    } catch (e) {
+      if (e instanceof ApiError && e.preflight) { setPreflightSheet(e.preflight); return; }
+      return humanError(e);
+    }
   };
   const paletteStopRun = async (): Promise<void | string> => {
     if (legacy || !client || !name) return "Run is not available here";

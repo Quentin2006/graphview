@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { PreflightSheet } from "./PreflightSheet.tsx";
-import type { PreflightResult } from "../shared/preflight.ts";
+import { preflightBlocksStart, type PreflightResult } from "../shared/preflight.ts";
 
 const warnOnly: PreflightResult = {
   ok: true,
@@ -31,5 +31,13 @@ describe("PreflightSheet", () => {
     const html = renderToStaticMarkup(createElement(PreflightSheet, { preflight: withFail, onClose: noop, onStartAnyway: noop }));
     expect(html).toContain("Fail: Merge state.");
     expect(html).not.toContain("Start anyway");
+  });
+
+  it("blocks a fresh start on warn/fail, but a plain resume only on fail", () => {
+    expect(preflightBlocksStart(warnOnly)).toBe(true);
+    expect(preflightBlocksStart(warnOnly, { resuming: true })).toBe(false);
+    expect(preflightBlocksStart(withFail)).toBe(true);
+    expect(preflightBlocksStart(withFail, { resuming: true })).toBe(true);
+    expect(preflightBlocksStart({ ok: true, items: [warnOnly.items[1]] })).toBe(false);
   });
 });

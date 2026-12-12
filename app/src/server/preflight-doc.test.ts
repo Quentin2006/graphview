@@ -18,4 +18,11 @@ describe("preflight docs", () => {
     expect(troubleshooting).toContain("GET /api/graphs/:name/run/preflight");
     expect(troubleshooting).toContain("{force: true}");
   });
+
+  it("docs scope the gate: resume ignores warnings, automations are not gated", () => {
+    for (const doc of [readme, troubleshooting]) {
+      expect(doc).toContain("automations are not preflight-gated");
+      expect(doc).toContain("not gated on warnings");
+    }
+  });
 });

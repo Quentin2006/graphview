@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { estimateTokens, runPreflight, type PreflightDeps, type PreflightModel } from "./preflight.ts";
+import { estimateTokens, PREFLIGHT_GIT_TIMEOUT_MS, runPreflight, type PreflightDeps, type PreflightModel } from "./preflight.ts";
 import type { GitRunner } from "./gitflow.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import { defaultRunSettings } from "../../shared/settings.ts";
@@ -17,15 +17,15 @@ const ok = (stdout = "") => ({ ok: true, code: 0, stdout, stderr: "" });
 const bad = (stderr = "nope") => ({ ok: false, code: 1, stdout: "", stderr });
 
 /** Scripted git: clean tree, no MERGE_HEAD, no upstream, unless overridden. */
-function fakeGit(over: { dirty?: boolean; merge?: boolean; upstream?: string; counts?: string; inside?: boolean } = {}): GitRunner {
+function fakeGit(over: { dirty?: boolean; merge?: boolean; upstream?: string; counts?: string; inside?: boolean; statusFail?: string; countsFail?: string } = {}): GitRunner {
   return async (args) => {
     const key = args.join(" ");
     if (key.startsWith("rev-parse --is-inside-work-tree")) return over.inside === false ? bad() : ok("true\n");
-    if (key.startsWith("status")) return ok(over.dirty ? " M file.ts\n?? new.txt\n" : "");
+    if (key.startsWith("status")) return over.statusFail !== undefined ? bad(over.statusFail) : ok(over.dirty ? " M file.ts\n?? new.txt\n" : "");
     if (key.startsWith("rev-parse --git-dir")) return ok(".git\n");
     if (key.includes("MERGE_HEAD")) return over.merge ? ok("abc123\n") : bad();
     if (key.includes("@{upstream}") && key.startsWith("rev-parse")) return over.upstream === undefined ? bad() : ok(`${over.upstream}\n`);
-    if (key.startsWith("rev-list")) return ok(over.counts ?? "0\t0\n");
+    if (key.startsWith("rev-list")) return over.countsFail !== undefined ? bad(over.countsFail) : ok(over.counts ?? "0\t0\n");
     return bad(`unexpected git args: ${key}`);
   };
 }
@@ -65,6 +65,31 @@ describe("runPreflight: git checks", () => {
     expect(r.ok).toBe(true); // warn-only still ok
   });
 
+  it("warns (never 'clean') when git status fails, e.g. on timeout", async () => {
+    const r = await runPreflight(deps({ git: fakeGit({ statusFail: "timed out after 5000ms" }) }));
+    expect(byId(r, "git-dirty")).toMatchObject({ status: "warn", detail: expect.stringContaining("timed out") });
+    expect(byId(r, "git-dirty")?.detail).not.toBe("clean");
+  });
+
+  it("bounds every git probe with the short preflight timeout", async () => {
+    const seen: Array<number | undefined> = [];
+    const inner = fakeGit();
+    const git: GitRunner = (args, cwd, env, opts) => { seen.push(opts?.timeoutMs); return inner(args, cwd, env, opts); };
+    await runPreflight(deps({ git }));
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((t) => t === PREFLIGHT_GIT_TIMEOUT_MS)).toBe(true);
+    expect(PREFLIGHT_GIT_TIMEOUT_MS).toBeLessThanOrEqual(10_000);
+  });
+
+  it("does not count Graphview's own .graph state as a dirty working tree", async () => {
+    const seen: string[][] = [];
+    const inner = fakeGit();
+    const git: GitRunner = (args, cwd, env, opts) => { seen.push([...args]); return inner(args, cwd, env, opts); };
+    await runPreflight(deps({ git }));
+    const statusArgs = seen.find((a) => a[0] === "status")!;
+    expect(statusArgs).toContain(":(exclude,top).graph");
+  });
+
   it("fails when MERGE_HEAD is present, with a one-line fix", async () => {
     const r = await runPreflight(deps({ git: fakeGit({ merge: true }) }));
     expect(byId(r, "git-merge")).toMatchObject({ status: "fail" });
@@ -77,13 +102,22 @@ describe("runPreflight: git checks", () => {
     expect(byId(r, "git-merge")).toMatchObject({ status: "fail", detail: expect.stringContaining("rebase") });
   });
 
-  it("warns when the branch diverged from upstream, passes when only ahead", async () => {
+  it("warns when the branch diverged from upstream, passes when only ahead or behind", async () => {
     const diverged = await runPreflight(deps({ git: fakeGit({ upstream: "origin/main", counts: "2\t3\n" }) }));
     expect(byId(diverged, "git-diverged")).toMatchObject({ status: "warn" });
     expect(byId(diverged, "git-diverged")!.detail).toContain("2 ahead, 3 behind");
 
     const ahead = await runPreflight(deps({ git: fakeGit({ upstream: "origin/main", counts: "2\t0\n" }) }));
-    expect(byId(ahead, "git-diverged")).toMatchObject({ status: "pass" });
+    expect(byId(ahead, "git-diverged")).toMatchObject({ status: "pass", detail: expect.stringContaining("2 commit(s) ahead") });
+    expect(byId(ahead, "git-diverged")?.detail).not.toContain("in sync");
+
+    const behind = await runPreflight(deps({ git: fakeGit({ upstream: "origin/main", counts: "0\t3\n" }) }));
+    expect(byId(behind, "git-diverged")).toMatchObject({ status: "pass", detail: expect.stringContaining("3 commit(s) behind") });
+  });
+
+  it("warns when the upstream counts cannot be read (never 'in sync')", async () => {
+    const r = await runPreflight(deps({ git: fakeGit({ upstream: "origin/main", countsFail: "no such ref" }) }));
+    expect(byId(r, "git-diverged")).toMatchObject({ status: "warn", detail: expect.stringContaining("could not read upstream state") });
   });
 
   it("skips git checks (pass) outside a repository", async () => {
@@ -104,6 +138,15 @@ describe("runPreflight: container runtime", () => {
     expect(byId(r, "container")).toMatchObject({ status: "fail" });
     expect(byId(r, "container")!.fix).toContain("podman");
     expect(r.ok).toBe(false);
+  });
+
+  it("warns (does not hang) when the container probe times out", async () => {
+    const r = await runPreflight(deps({
+      timeoutMs: 20,
+      detectContainer: () => new Promise(() => {}),
+    }));
+    expect(byId(r, "container")).toMatchObject({ status: "warn", detail: expect.stringContaining("timed out") });
+    expect(r.ok).toBe(true);
   });
 
   it("does not probe the runtime when every node is host-isolated", async () => {
@@ -200,9 +243,29 @@ describe("runPreflight: models", () => {
     expect(byId(await runPreflight(deps({ models: { getAvailable: async () => [noTools] } })), "model:p/m")?.detail).toContain("tool calls");
   });
 
-  it("warns (not fails) when there is no model registry to check against", async () => {
+  it("passes (does not block) when there is no model registry to check against", async () => {
     const r = await runPreflight(deps({ models: undefined }));
-    expect(byId(r, "models")).toMatchObject({ status: "warn" });
+    expect(byId(r, "models")).toMatchObject({ status: "pass", detail: expect.stringContaining("not checked") });
+    expect(r.ok).toBe(true);
+  });
+
+  it("fails a graph with no model at all even without a registry (real-app wiring)", async () => {
+    const r = await runPreflight(deps({
+      graph: graph({ defaultModel: undefined }),
+      resolvedDefaultModel: null,
+      models: undefined,
+    }));
+    expect(byId(r, "models")).toMatchObject({ status: "fail", detail: expect.stringContaining("no model connected") });
+    expect(r.ok).toBe(false);
+  });
+
+  it("passes when no node needs a model", async () => {
+    const r = await runPreflight(deps({
+      graph: graph({ defaultModel: undefined, nodes: [node({ kind: "milestone", prompt: "" })] }),
+      resolvedDefaultModel: null,
+      models: undefined,
+    }));
+    expect(byId(r, "models")).toMatchObject({ status: "pass" });
     expect(r.ok).toBe(true);
   });
 });

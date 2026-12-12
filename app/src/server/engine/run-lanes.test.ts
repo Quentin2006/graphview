@@ -403,7 +403,8 @@ describe("lane engine", () => {
     ] });
     writeFileSync(join(dir, ".env"), "SECRET=1");
     symlinkSync(dir, join(dir, ".graph", "g", "refs"));
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // force: .env is deliberately uncommitted in this fixture (dirty-tree warn).
+    expect((await post("/api/graphs/g/run", { force: true })).status).toBe(200);
     const done = await waitDone("g");
     const roots = getNodeFileRoots(done.nodes.a.conversationId!)!;
     // The project root (and anything below it) must not become a read root.
@@ -655,7 +656,8 @@ describe("lane engine", () => {
     ] });
     const started = await post("/api/graphs/g/run");
     expect(started.status).toBe(409);
-    expect(started.body.errors.join(" ")).toMatch(/unsafe mount/);
+    // The preflight gate refuses the protected mount before the engine sees it.
+    expect(started.body.errors.join(" ")).toMatch(/Mounts: refusing mount "\/etc\/shadow"/);
   }, 90_000);
 
   it("Podman missing blocks a container run with setup instructions, not a host-only graph", async () => {

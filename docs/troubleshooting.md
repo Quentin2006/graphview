@@ -152,7 +152,7 @@ fix. **Fail** rows block the start until fixed; **Warning** rows (dirty
 tree, diverged branch, over-budget estimate) can be overridden with
 **Start anyway**. The same checks back `GET /api/graphs/:name/run/preflight`,
 and `POST /run` refuses to start past a failure (or past a warning
-without `{force: true}`).
+without `{force: true}`). Resuming or attaching to an already-started run is not gated on warnings — only failures block it. Scheduled automations are not preflight-gated; other direct engine starts bypass this gate too.
 
 ## Run blocked: "not a git repository"
 

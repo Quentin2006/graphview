@@ -229,6 +229,20 @@ describe("resolveCanonicalMounts", () => {
     expect(resolveCanonicalMounts([m("/etc/hosts")]).ok).toBe(true);
   });
 
+  it("denies /run and its children (D-Bus, Wayland, keyring, podman state), including via /var/run", async () => {
+    const uid = String(process.getuid?.() ?? 1000);
+    const paths = ["/run", `/run/user/${uid}`, `/run/user/${uid}/bus`, `/var/run/user/${uid}`, "/var/run"];
+    for (const path of paths) {
+      for (const mode of ["ro", "rw"] as const) {
+        const r = resolveCanonicalMounts([m(path, mode)]);
+        expect(r.ok, `${path} ${mode}`).toBe(false);
+        if (!r.ok) expect(r.error).toMatch(/protected directory/);
+      }
+    }
+    // A /tmp path that merely contains "run" is not a /run child.
+    expect(resolveCanonicalMounts([m("/tmp/run-notes")]).ok).toBe(true);
+  });
+
   it("denies Graphview's config directory and its parents", async () => {
     const root = await realpath(await temp());
     const cfg = join(root, "srv", "graphview-config");

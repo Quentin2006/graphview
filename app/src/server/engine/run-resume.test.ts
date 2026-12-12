@@ -562,6 +562,16 @@ describe("node conversation resume", () => {
     expect(items.some((i) => i.kind === "user" && /run was paused and has resumed/i.test(i.text ?? ""))).toBe(true);
   }, 60_000);
 
+  it("continue without start carries the source run's parameters into the child", async () => {
+    await setup({ ...graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), params: [{ name: "target", default: "src" }] }, 0, true);
+    expect((await post("/api/graphs/g/run", { params: { target: "lib" } })).status).toBe(200);
+    expect((await waitDone("g")).params).toEqual({ target: "lib" });
+    expect((await post("/api/graphs/g/finish", { force: true })).status).toBe(200);
+    expect((await post("/api/graphs/g/continue", { newName: "g2" })).status).toBe(201);
+    expect((await post("/api/graphs/g2/run")).status).toBe(200);
+    expect((await waitDone("g2")).params).toEqual({ target: "lib" });
+  }, 60_000);
+
   it("pause then Run keeps the spec fingerprint the conversation was started with", async () => {
     await setup(graphOf([agent("a", "BASH sleep 3; WRITE result.txt|ok; SUBMIT", ["result.txt"])]));
     expect((await post("/api/graphs/g/run")).status).toBe(200);

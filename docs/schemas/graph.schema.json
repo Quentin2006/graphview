@@ -10,6 +10,11 @@
     "goal": { "type": "string" },
     "version": { "type": "integer", "minimum": 1 },
     "defaultModel": { "type": "string" },
+    "params": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/param" },
+      "description": "Launch parameters, usable as ${name} in node prompts and the goal (uniqueness is a validator rule)."
+    },
     "parallelCap": false,
     "services": {
       "type": "array",
@@ -124,6 +129,17 @@
           }
         }
       ]
+    },
+    "param": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$", "not": { "const": "__proto__" } },
+        "label": { "type": "string" },
+        "description": { "type": "string" },
+        "default": { "type": "string" },
+        "required": { "type": "boolean" }
+      }
     },
     "extensionPin": {
       "type": "object",

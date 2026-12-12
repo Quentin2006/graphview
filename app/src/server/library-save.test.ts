@@ -30,6 +30,10 @@ const partArgs = (name: string, over: Record<string, unknown> = {}) => ({
   entries: ["a"], exits: [{ node: "b" }],
   ...over,
 });
+const templateArgs = (name: string, over: Record<string, unknown> = {}) => ({
+  kind: "template", name, title: `Template ${name}`, description: `Reusable ${name}`, reasoning: "seen twice",
+  graph: { name, goal: "g", version: 1, nodes: [agentNode("a", ["a.md"])], edges: [], ...over },
+});
 
 beforeEach(async () => {
   projectDir = mkdtempSync(join(tmpdir(), "graphview-library-save-project-"));
@@ -137,6 +141,13 @@ describe("save_library_entry handler", () => {
     expect(other.ok).toBe(true);
     expect(other.text).toContain("part:pair-alt");
     expect((await store.get("part", "pair-alt", projectDir))?.version).toBe(1);
+  });
+
+  it("treats params as part of a template's identity", async () => {
+    expect((await handler()(CONV, templateArgs("tpl"))).ok).toBe(true);
+    const changed = await handler()(CONV, templateArgs("tpl", { params: [{ name: "target", default: "lib" }] }));
+    expect(changed.ok).toBe(true);
+    expect(changed.text).toContain("version 2");
   });
 
   it("serializes concurrent architect saves: version bumps are sequential, no lost update", async () => {

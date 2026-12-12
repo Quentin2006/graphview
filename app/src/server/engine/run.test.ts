@@ -272,6 +272,37 @@ describe("MVP run engine", () => {
     expect(peak).toBeLessThanOrEqual(2);
   }, 120_000);
 
+  it("resolves launch parameters, stores them on the run and exposes them in the view", async () => {
+    await setup({
+      name: "p", goal: "parameter demo", version: 1,
+      params: [{ name: "target", default: "src" }, { name: "note", required: true }],
+      nodes: [node("a", "A", "WRITE out.txt|ok; SUBMIT", ["out.txt"])], edges: [],
+    });
+    expect((await post("/api/graphs/p/run", { params: {} })).status).toBe(409);
+    expect((await post("/api/graphs/p/run", { params: { note: "x", typo: "y" } })).status).toBe(409);
+    expect((await post("/api/graphs/p/run", { params: { note: "hello" } })).status).toBe(200);
+    const done = await waitDone("p");
+    expect(done.params).toEqual({ target: "src", note: "hello" });
+  }, 120_000);
+
+  it("resumes a run that started before the graph added a required parameter", async () => {
+    await setup({
+      name: "p", goal: "resume without stored params", version: 1,
+      nodes: [node("a", "A", "BASH sleep 2; SUBMIT", [])], edges: [],
+    });
+    expect((await post("/api/graphs/p/run")).status).toBe(200);
+    await until("the node to run", async () => (await view("p"))?.status === "running");
+    expect((await post("/api/graphs/p/run/pause")).status).toBe(200);
+    await until("the run to pause", async () => (await view("p"))?.status === "paused");
+    // The graph gains a required parameter after the run started, so the run has no stored value.
+    const path = join(dir, ".graph", "p", "graph.json");
+    const g = JSON.parse(readFileSync(path, "utf8"));
+    g.params = [{ name: "note", required: true }];
+    writeFileSync(path, JSON.stringify(g));
+    expect((await post("/api/graphs/p/run")).status).toBe(200);
+    expect((await waitDone("p")).status).toBe("done");
+  }, 120_000);
+
   it("schedules a wide waiting graph without re-reading the run doc once per node", async () => {
     setRunSettings({ parallelCap: 4, maxAttempts: 1 });
     const width = 200;

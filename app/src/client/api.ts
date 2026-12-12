@@ -245,7 +245,7 @@ function makeProjectApi(projectId: string) {
       fetch(`${graphPath(name)}/proposal/history`).then((r) => json<{ history: Proposal[] }>(r)).then((b) => b.history),
     approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
     discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
-    run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),
+    run: (name: string, params?: Record<string, string>) => post(`${graphPath(name)}/run`, params ? { params } : undefined).then((r) => json<{ ok: true }>(r)),
     pause: (name: string) => post(`${graphPath(name)}/run/pause`).then((r) => json<{ ok: true }>(r)),
     /** Stop = pause server-side (run task aborted, status paused, completed nodes kept; Resume restarts it). */
     stop: (name: string) => post(`${graphPath(name)}/run/stop`).then((r) => json<{ ok: true; status: string }>(r)),

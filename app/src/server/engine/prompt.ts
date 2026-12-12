@@ -133,6 +133,7 @@ Pass the complete graph object, not a string, as \`graph\`: name (exactly "${gra
 - Omit \`kind\` for a normal agent. Only a condition sets \`condition: { routes: [{ name, description }, ...], default? }\`; the optional default names a declared route. Give each route a destination.
 - Only a join sets \`join: { mode: "merge-all" }\` or \`join: { mode: "pick-one", pickBy, criteria? }\`. For pick-one, set pickBy to "user" or "agent"; include criteria only for (and always with) "agent".
 - Edges have \`from\`, \`to\`, and \`label\`; optionally \`fork: true\` to start a branch or \`route\` to name a condition's route.
+- Optionally declare \`params: [{ name, label?, description?, default?, required? }]\` and use \`\${name}\` in node prompts or the goal when the user wants one graph reused with different values. A placeholder that is not a declared parameter is left as written.
 
 ${modelsSection(availableModels)}
 

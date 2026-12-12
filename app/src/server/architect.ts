@@ -672,10 +672,10 @@ const stripModels = (nodes: unknown): unknown => Array.isArray(nodes)
   ? nodes.map((n) => { if (!isObj(n)) return n; const { model: _m, ...rest } = n; return rest; })
   : nodes;
 
-/** Dedupe hash input: models stripped (like the store); template graph name/version/defaultModel excluded. Parts include entries/exits: the interface is part of the identity. */
+/** Dedupe hash input: models stripped (like the store); template graph name/version/defaultModel excluded. Parts include entries/exits: the interface is part of the identity; params are part of a template's identity. */
 function libraryHash(entry: LibraryEntry): string {
   return entry.kind === "template"
-    ? canonical({ goal: entry.graph.goal, nodes: stripModels(entry.graph.nodes), edges: entry.graph.edges })
+    ? canonical({ goal: entry.graph.goal, nodes: stripModels(entry.graph.nodes), edges: entry.graph.edges, params: entry.graph.params })
     : canonical({ nodes: stripModels(entry.nodes), edges: entry.edges, entries: entry.entries, exits: entry.exits });
 }
 

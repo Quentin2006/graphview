@@ -1,6 +1,7 @@
 // Join-node helpers: group lookup, branch change summaries, merge planning and the fixed prompts.
 // All git calls happen here through worktree.ts (engine-owned); agents never run git history commands.
 import type { Graph, GraphNode } from "../../shared/types.ts";
+import { interpolateParams, type ParamValues } from "../../shared/params.ts";
 import type { WorkspaceMap } from "./workspaces.ts";
 import { changedFiles, diffStat, mergeInto, snapshot } from "./worktree.ts";
 
@@ -54,7 +55,7 @@ export function joinSummary(state: JoinState): string {
 }
 
 /** The Join's resolver/picker conversation gets its own fixed rules (no shell git, no history edits). */
-export function joinInstructions(node: GraphNode, base: string): string {
+export function joinInstructions(node: GraphNode, base: string, params?: ParamValues): string {
   const mode = node.join?.mode ?? "merge-all";
   const extra = mode === "pick-one"
     ? `
@@ -68,7 +69,7 @@ export function joinInstructions(node: GraphNode, base: string): string {
 - The engine has already applied the branches listed in your first message to the parent workspace. Conflict markers (if any) and the check failure are listed there too.
 - Repair the conflicted files in the parent workspace with read/write/edit/bash; keep changes limited to the files in your contract. NEVER run git commit, merge, checkout or worktree commands.
 - Call submit_output(files, summary) to finish; files must be this node's declared outputs (they may be []). The app runs this node's check command, if any, in the parent workspace.`;
-  return `${base}${extra}`;
+  return interpolateParams(`${base}${extra}`, params);
 }
 
 /** First message of a resolver conversation after a merge conflict or a failed check. */

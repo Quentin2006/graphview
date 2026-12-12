@@ -243,6 +243,8 @@ export interface LiveRunState {
   graphPr?: GraphPrInfo;
   /** Identity of this run's lineage: where it was continued from. Absent on legacy runs. */
   lineage?: RunLineage;
+  /** Launch parameter values this run started with (graph params). Absent when the graph has none. */
+  params?: Record<string, string>;
   /** Lanes created for this run, keyed by lane id. Optional on old runs. */
   lanes?: Record<string, LaneInfo>;
   /** Notes added by the engine (uncommitted changes left out, container port recreate, image rebuild, ...). */

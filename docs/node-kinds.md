@@ -90,7 +90,7 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 - Reviews the full `gv/<graph>/main` diff in a visible conversation.
 - On approve: engine opens/updates the single graph PR. If `mergeNeedsApproval` is on (default), merge holds in user inbox.
 - If base branch moved ahead (unmergeable): engine **raises** instead of opening a broken PR.
-- On changes: raised **once**; never re-reviewed on unchanged diff.
+- On changes: raised **once**; never re-reviewed on unchanged diff. The feedback must cite a numbered review contract clause (C1–C6), prior rounds are passed into the next review, and three changes rounds in a row escalate to the user.
 - Retry/pause/abort must leave it restartable — no persisted verdict state.
 
 ### Edges

@@ -47,7 +47,7 @@ import {
   type ForkDoc, type GraphSetup, type WorkspaceMap,
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
-import { graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
+import { escalationText, graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, REVIEW_ESCALATE_AFTER, type ReviewHistoryEntry, type ReviewSnapshot } from "./milestone.ts";
 import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
@@ -365,6 +365,8 @@ export type NodeRunRec = {
   reviewSnapshot: ReviewSnapshot | null;
   /** Feedback from a raise, keyed by patch; not a pending verdict or signal. */
   rejectedReview: { diffKey: string; details: string } | null;
+  /** Every changes verdict on this milestone, oldest first: passed into the next review round. */
+  reviewHistory: ReviewHistoryEntry[];
   /** Parked milestone-parent merge conflict: the resolver worktree awaiting resolution; null when none. */
   milestoneResolver: { dir: string; parentDir: string; files: string[]; head: string; target: string } | null;
   /** Lane checkpoint at the start of the current attempt (container lanes only); the rewind target. */
@@ -742,6 +744,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     usageArchived: normalizeNodeUsage(r.usageArchived),
     reviewSnapshot: r.reviewSnapshot ?? null,
     rejectedReview: r.rejectedReview ?? null,
+    reviewHistory: r.reviewHistory ?? [],
     milestoneResolver: r.milestoneResolver ?? null,
     checkpointStartSha: r.checkpointStartSha ?? null,
     checkpointLastSha: r.checkpointLastSha ?? null,
@@ -2717,10 +2720,22 @@ export function createRunEngine(opts: RunEngineOptions): {
       const d = await runDoc(tx, name);
       const rec = d.nodes[nodeId];
       if (rec?.status !== "running" || rec.seq !== seq || isSuperseded(name, nodeId, seq)) return;
-      if (rejectedReview) rec.rejectedReview = rejectedReview;
+      if (rejectedReview) {
+        rec.rejectedReview = rejectedReview;
+        rec.reviewHistory = [...(rec.reviewHistory ?? []), rejectedReview];
+      }
+      const rounds = rec.reviewHistory ?? [];
+      // Enough changes rounds in a row: stop the review loop and hand the decision to the user.
+      const escalate = kind === "changes-requested" && rounds.length >= REVIEW_ESCALATE_AFTER;
+      const text = escalate ? escalationText(rounds, details) : details;
       // A held node is parked, not working: its timing stops here and a release opens a new segment.
       closeSegment(rec, "needs-user");
-      raise(d, nodeId, kind, details);
+      raise(d, nodeId, kind, text);
+      if (escalate) {
+        // raise() dedupes an unresolved raise of the same kind, so update that item too.
+        const item = d.inbox.find((i) => i.node === nodeId && i.kind === "raise" && i.reason === kind && !i.resolved);
+        if (item) { item.text = text; item.to = "user"; }
+      }
     }, ctx);
     await wakeRun(name);
   }
@@ -4656,7 +4671,8 @@ Do the work now.`;
       resolveFailItems(d, nodeId);
     }, ctx);
     const message = graphPrMessage({ graph, node, patch: review.patch, base: refs.base, head: refs.head,
-      approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs });
+      approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs,
+      history: rec.reviewHistory });
     await startConversation(name, nodeId, runTaskId, {
       instructions: graphPrInstructions(baseNodePrompt(node, undefined, false, refsDir(name))), tools: milestoneTools,
       firstMessage: message, resumeMessage: message,
@@ -5653,7 +5669,7 @@ Do the work now.`;
 
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
-      lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
+      lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, reviewHistory: [], milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
       specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
       cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,

@@ -15,7 +15,8 @@ import { ApiError, humanError, type ProjectApi, type Proposal } from "./api.ts";
 import { displayStatus, isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { Markdown } from "./Markdown.tsx";
 import { AttachButton, AttachmentStrip, ChatImages, pasteImages, useAttachments, useDropZone } from "./Attachments.tsx";
-import { ActionCard, DiffView, RaisedMarker, StepsGroup } from "./Timeline.tsx";
+import { ActionCard, RaisedMarker, StepsGroup } from "./Timeline.tsx";
+import { DiffViewer } from "./DiffViewer.tsx";
 import { raisedMarkers, statusNote, weaveActions, type Block, type StepsBlock } from "./timeline.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { GraphNodeEditor } from "./GraphNodeEditor.tsx";
@@ -1087,8 +1088,7 @@ function MilestoneResult({ live }: { live: LiveNode | null }) {
  * Live per-lane diff (committed + uncommitted tracked changes vs the lane's parent branch).
  * Fetches on mount/Refresh and polls every 4 s while the node runs.
  * Keyed by graph+node by the caller, so state resets (and any poll cleans up) on node change.
- * Renders through Timeline's DiffView: unified-diff header lines are space-prefixed so it
- * shows them as context instead of slicing a meaningful first character.
+ * Renders through the D5 DiffViewer (file tree, unified/side-by-side) over the raw unified diff.
  */
 function LaneDiffCard({ client, graph, node, running }: {
   client: ProjectApi; graph: string; node: GraphNode; running: boolean;
@@ -1123,20 +1123,6 @@ function LaneDiffCard({ client, graph, node, running }: {
     const timer = window.setInterval(() => void load(), 4000);
     return () => { window.clearInterval(timer); ctlRef.current?.abort(); };
   }, [running, load]);
-  const archDiff = useMemo(() => {
-    if (!data?.diff) return null;
-    const lines = data.diff.split("\n");
-    if (lines[lines.length - 1] === "") lines.pop();
-    let added = 0;
-    let removed = 0;
-    const mapped = lines.map((l) => {
-      if (/^(diff --git |index |--- |\+\+\+ |@@|Binary |new file mode|deleted file mode|old mode |new mode |similarity |rename |\\)/.test(l)) return " " + l;
-      if (l.startsWith("+")) added++;
-      else if (l.startsWith("-")) removed++;
-      return l;
-    });
-    return { path: node.id, added, removed, lines: mapped, ...(data.truncated ? { truncated: true } : {}) };
-  }, [data, node.id]);
   return (
     <div className="card">
       <div className="chead"><I.Graph /><h4>Lane changes</h4>
@@ -1148,7 +1134,7 @@ function LaneDiffCard({ client, graph, node, running }: {
         {noLane && "No changes yet — the diff appears after this node runs."}
         {error && <Errors errors={[error]} />}
         {!error && !noLane && data && !data.diff.trim() && <>No changes vs <code>{data.ref}</code>.</>}
-        {data && data.diff.trim() && archDiff && <DiffView diff={archDiff} />}
+        {data && data.diff.trim() && <DiffViewer diff={data.diff} truncated={data.truncated} />}
       </div>
     </div>
   );

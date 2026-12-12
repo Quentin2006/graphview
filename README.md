@@ -111,15 +111,16 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
   - `defaultNodeModel`: the model nodes use unless a graph or node picks another.
   - `titleModel`: the model that names new graphs (falls back to `defaultNodeModel`, then `architectModel`).
   - `subagentModel`: the model subagents use (falls back to the catalog's Savant, then the parent node's model, then `defaultNodeModel`).
+  - `verifyModel`: the vision model that judges browser-verification screenshots (falls back to `defaultNodeModel`, then `architectModel`).
   - `customEndpoints`: custom endpoints (`id`, `name`, `baseUrl`, `api`, `keyless`, and `models[]` with an optional `images` flag).
   - `prBackend`: the per-node PR backend, `auto`, `github` or `local` (default `auto`: GitHub PRs when the project has a GitHub remote and `gh` is signed in, otherwise PRs recorded locally).
   - `hostReview`: how a risky host command escalates, `ask` or `auto` (default `ask`: it waits for you; `auto` asks a reviewer model first).
   - `workers`: remote worker machines (`id`, `label`, `dest` as `[user@]host`, `enabled`, `maxLanes` 1–8); absent or empty means local only.
-  - `run`: a partial object holding only the non-default global run settings (see Settings → Run limits); a key that is absent means its default.
+  - `run`: a partial object holding only the non-default global run settings (see Settings → Run limits), including browser verification's `verifyTimeoutSec` (capture timeout, default 60) and `verifyKeepPerNode` (evidence kept per node, default 10); a key that is absent means its default.
 
   The Settings dialog edits all of these (the model picks and custom endpoints under Models, `prBackend` under Runtime & Git, and `hostReview` and `run` under Run limits). A model you did not set falls back to the newest Claude Sonnet when Anthropic is signed in, otherwise to the first available model. An old `{"defaultModel": …}` file is migrated on load.
 - `~/.config/graphview/projects.json`: the extra projects you added.
-- `~/.local/share/graphview/<project id>/`: the run database, screenshot uploads, and per-lane git clones (`lanes/`), outside the repo and synced folders — copying a live SQLite file can corrupt it. Lane clones and labelled containers are removed when you Finish a graph or forget it.
+- `~/.local/share/graphview/<project id>/`: the run database, screenshot uploads, browser-verification evidence (`graphs/<graph>/evidence/`), and per-lane git clones (`lanes/`), outside the repo and synced folders — copying a live SQLite file can corrupt it. Lane clones and labelled containers are removed when you Finish a graph or forget it.
 
 ### Screenshots
 

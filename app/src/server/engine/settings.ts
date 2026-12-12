@@ -74,6 +74,7 @@ export interface Settings {
   defaultNodeModel?: string;
   titleModel?: string;
   subagentModel?: string;
+  verifyModel?: string;
   customEndpoints: EndpointConfig[];
   /** PR backend for the single graph PR; old settings.json files default to "auto". */
   prBackend?: PrBackend;
@@ -498,6 +499,8 @@ export class SettingsService {
   resolveArchitectModel(): Promise<ModelRef> { return this.#resolve(["architectModel", "defaultNodeModel"]); }
   resolveNodeModel(): Promise<ModelRef> { return this.#resolve(["defaultNodeModel", "architectModel"]); }
   resolveTitleModel(): Promise<ModelRef> { return this.#resolve(["titleModel", "defaultNodeModel", "architectModel"]); }
+  /** The browser-verify judge: its own role, then the node model, then the Architect model. */
+  resolveVerifyModel(): Promise<ModelRef> { return this.#resolve(["verifyModel", "defaultNodeModel", "architectModel"]); }
 
   /**
    * The model a spawned subagent uses: the explicit subagent role if usable -> the catalog's Savant ->
@@ -524,6 +527,7 @@ export class SettingsService {
       defaultNodeModel: await one(() => this.resolveNodeModel()),
       titleModel: await one(() => this.resolveTitleModel()),
       subagentModel: await one(() => this.resolveSubagentModel()),
+      verifyModel: await one(() => this.resolveVerifyModel()),
     };
   }
 }

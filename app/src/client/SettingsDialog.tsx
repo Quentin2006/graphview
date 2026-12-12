@@ -744,6 +744,7 @@ const ROLES: RoleDef[] = [
   { role: "architectModel", label: "Architect model", help: "Default for new Architect chats.", autoLabel: "Auto" },
   { role: "titleModel", label: "Title model", help: "Names new graphs.", autoLabel: "Same as Default agent model" },
   { role: "subagentModel", label: "Subagent model", help: "Model for subagents a node spawns.", autoLabel: "Savant (auto)" },
+  { role: "verifyModel", label: "Browser verify model", help: "Judges browser verification screenshots.", autoLabel: "Same as Default agent model" },
 ];
 
 function relativeTime(timestamp: string): string {

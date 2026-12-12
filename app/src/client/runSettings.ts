@@ -34,6 +34,8 @@ export const RUN_ADVANCED_GROUPS: ReadonlyArray<{ title: string; help: string; k
     keys: ["workerLossMaxRequeues"] },
   { title: "Browser verify", help: "Bound how long a browser verification may capture and how much evidence it keeps per node.",
     keys: ["verifyTimeoutSec", "verifyKeepPerNode"] },
+  { title: "Re-runs", help: "Reuse work after a re-run. Off by default.",
+    keys: ["incrementalRerun"] },
 ];
 
 /** Deliberately not rendered: kept in RUN_NUMBER_SPECS/server defaults, never PUT by the UI. */

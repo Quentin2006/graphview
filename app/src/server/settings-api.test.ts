@@ -120,7 +120,7 @@ describe("settings + models with nothing configured", () => {
     expect(s.body).toEqual({
       architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null, verifyModel: null,
       modelsRefreshedAt: null,
-      prBackend: "auto", hostReview: "ask", workers: [], run: defaultRunSettings(),
+      prBackend: "auto", hostReview: "ask", prBabysitter: false, workers: [], run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
       effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null, verifyModel: null }, ready: false, customEndpoints: [],
     });
@@ -176,6 +176,15 @@ describe("isolation settings and Podman status", () => {
     expect(updated.body).not.toHaveProperty("reviewModel");
     expect((await call("PUT", "/settings", { prBackend: "nope" })).status).toBe(400);
     expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ prBackend: "local" });
+  });
+
+  it("prBabysitter defaults off, round-trips, and rejects non-booleans", async () => {
+    expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ prBabysitter: false });
+    const updated = await call<SettingsView>("PUT", "/settings", { prBabysitter: true });
+    expect(updated.status).toBe(200);
+    expect(updated.body).toMatchObject({ prBabysitter: true });
+    expect((await call("PUT", "/settings", { prBabysitter: "yes" })).status).toBe(400);
+    expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ prBabysitter: true });
   });
 
   it("round-trips hostReview, defaults it to ask and rejects other values", async () => {

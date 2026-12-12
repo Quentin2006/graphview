@@ -82,6 +82,8 @@ export interface Settings {
   prBackend?: PrBackend;
   /** Host-gate review mode; old settings.json files default to "ask". */
   hostReview?: HostReview;
+  /** PR babysitter on/off; old settings.json files default to false (off). */
+  prBabysitter?: boolean;
   /** Remote worker machines; absent/empty = local only (today's behaviour). */
   workers?: WorkerConfig[];
   /** Overrides of the global run settings; a missing key means the default. */
@@ -94,6 +96,7 @@ export interface Settings {
 export const ISOLATION_DEFAULTS = {
   prBackend: "auto" as PrBackend,
   hostReview: "ask" as HostReview,
+  prBabysitter: false,
 };
 
 // ---- run settings: one global, live copy ---------------------------------------------------------------------
@@ -222,6 +225,8 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
   if (typeof raw.hostReview === "string" && (HOST_REVIEWS as readonly string[]).includes(raw.hostReview))
     settings.hostReview = raw.hostReview as HostReview;
   else if (raw.hostReview !== undefined) console.warn(`[graphview] ignoring invalid hostReview in settings.json: ${String(raw.hostReview)}`);
+  if (typeof raw.prBabysitter === "boolean") settings.prBabysitter = raw.prBabysitter;
+  else if (raw.prBabysitter !== undefined) console.warn(`[graphview] ignoring invalid prBabysitter in settings.json: ${String(raw.prBabysitter)}`);
   // Workers are additive: a bad entry is dropped with a warning, never blocks startup.
   if (raw.workers !== undefined) {
     const checked = checkWorkers(raw.workers);
@@ -374,7 +379,7 @@ export class SettingsService {
    * undefined leaves a field untouched.
    */
   update(patch: Partial<Record<ModelRole, string | null>> & Partial<{
-    prBackend: PrBackend; hostReview: HostReview; workers: WorkerConfig[]; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
+    prBackend: PrBackend; hostReview: HostReview; prBabysitter: boolean; workers: WorkerConfig[]; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
   }>): Promise<Settings> {
     return this.#serial(async () => {
       const next: Settings = { ...this.#data };
@@ -392,6 +397,10 @@ export class SettingsService {
       if (patch.hostReview !== undefined) {
         if ((HOST_REVIEWS as readonly string[]).includes(patch.hostReview)) next.hostReview = patch.hostReview;
         else errors.push("hostReview must be ask or auto");
+      }
+      if (patch.prBabysitter !== undefined) {
+        if (typeof patch.prBabysitter === "boolean") next.prBabysitter = patch.prBabysitter;
+        else errors.push("prBabysitter must be true or false");
       }
       if (patch.workers !== undefined) {
         const checked = checkWorkers(patch.workers);
@@ -424,10 +433,11 @@ export class SettingsService {
   }
 
   /** Isolation settings with defaults filled in, for GET /settings. */
-  isolation(): { prBackend: PrBackend; hostReview: HostReview } {
+  isolation(): { prBackend: PrBackend; hostReview: HostReview; prBabysitter: boolean } {
     return {
       prBackend: this.#data.prBackend ?? ISOLATION_DEFAULTS.prBackend,
       hostReview: this.#data.hostReview ?? ISOLATION_DEFAULTS.hostReview,
+      prBabysitter: this.#data.prBabysitter ?? ISOLATION_DEFAULTS.prBabysitter,
     };
   }
 

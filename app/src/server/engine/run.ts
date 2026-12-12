@@ -62,6 +62,7 @@ import { ensureLaneDeps } from "./deps-cache.ts";
 import {
   createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
 } from "./github.ts";
+import { fetchPrBabysitterEvents, pollPrBabysitter, startPrBabysitter, type PrBabysitterTarget } from "./pr-babysitter.ts";
 import {
   attachLaneContainer, cachedPodman, canonicalMountPath, containerFingerprint, detectPodman, ensureImage, laneContainerName, laneContainerStatus,
   listGraphviewContainers, reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner,
@@ -208,12 +209,12 @@ export const Grant = defineSignal({ name: "gv.grant", version: 1, schema: obj({ 
 export const RunPoke = defineSignal({ name: "gv.poke", version: 1, schema: obj({ ok: bool() }) });
 export const PickDone = defineSignal({ name: "gv.pick-done", version: 1, schema: obj({ branch: str(), changed: arr(str()), conflicts: arr(str()) }) });
 /** Runtime isolation settings. Tests set a provider directly; the server sets it from SettingsService. */
-export interface IsolationRuntimeSettings { prBackend: "auto" | "github" | "local"; hostReview?: "ask" | "auto" }
+export interface IsolationRuntimeSettings { prBackend: "auto" | "github" | "local"; hostReview?: "ask" | "auto"; prBabysitter?: boolean }
 let settingsProvider: () => IsolationRuntimeSettings = () => ({ prBackend: "auto", hostReview: "ask" });
 export function setIsolationSettingsProvider(fn: () => IsolationRuntimeSettings): void { settingsProvider = fn; }
 const isolationSettings = (): IsolationRuntimeSettings & { hostReview: "ask" | "auto" } => {
   const s = settingsProvider();
-  return { prBackend: s.prBackend, hostReview: s.hostReview ?? "ask" };
+  return { prBackend: s.prBackend, hostReview: s.hostReview ?? "ask", prBabysitter: s.prBabysitter ?? false };
 };
 
 /** One host-gate escalation sent to the auto-reviewer. `command`/transcript text is untrusted agent output. */
@@ -1748,6 +1749,8 @@ export interface RunApi {
    * message left queued in pi.inbox. A node that finished during the interrupt is dropped, never resurrected.
    */
   sendNodeMessage(name: string, node: string, text: string, mode?: "queue" | "interrupt"): Promise<{ ok: true } | { ok: false; reason: "unknown" | "not_running" | "question" | "held"; error: string }>;
+  /** PR babysitter: poll one graph's open GitHub graph PR now (the background loop does this on its interval when enabled). */
+  prBabysitterPoll?(name: string): Promise<{ delivered: number; skipped: number; error?: string }>;
   /** Architect: a complete graph.json was just written by edit_graph. Cancels running nodes that were deleted and schedules new ones. */
   syncGraph(name: string): Promise<{ removed: string[]; added: string[] }>;
   /** Architect: let a held (or needs-user) node continue in its own conversation. Refused for any other status. */
@@ -6146,6 +6149,65 @@ Do the work now.`;
     if (latest) await retireRun(name, latest);
   }
 
+  // ---- PR babysitter ------------------------------------------------------------------
+  // Polls each graph's open GitHub graph PR and steers new review comments / CI failures into the
+  // owning milestone node's conversation (queue mode: delivered at its next turn boundary). Dedupe
+  // claims live in the run doc's notifiedKeys ledger, so a delivered item is never re-sent after a
+  // restart; a refused delivery unclaims. Off unless the prBabysitter setting is on. Read-only
+  // toward GitHub: it never merges or pushes.
+  let babysitter: { stop(): void; pollNow(): Promise<void> } | undefined;
+  const babysitterDeps = {
+    fetchEvents: (t: PrBabysitterTarget) => fetchPrBabysitterEvents({ hostRepo: projectDir, number: t.number, runner: ghRunner }),
+    claim: (t: PrBabysitterTarget, key: string) => harness.commit(async (tx) => {
+      const d = await runDoc(tx, t.graph);
+      d.notifiedKeys ??= {};
+      return claimNotifiedKey(d.notifiedKeys, key, new Date().toISOString());
+    }, ctx).catch(() => false),
+    unclaim: async (t: PrBabysitterTarget, key: string) => {
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, t.graph);
+        if (d.notifiedKeys) delete d.notifiedKeys[key];
+      }, ctx);
+    },
+    deliver: async (t: PrBabysitterTarget, message: string): Promise<boolean> => {
+      const owner = await babysitterOwner(t.graph);
+      if (!owner) return false;
+      const sent = await api.sendNodeMessage(t.graph, owner, message, "queue");
+      return sent.ok;
+    },
+  };
+  async function babysitterOwner(name: string): Promise<string | null> {
+    const graph = await readGraph(name);
+    const doc = await readRun(name);
+    if (!graph || !doc) return null;
+    const milestones = graph.nodes.filter((n) => nodeKind(n) === "milestone");
+    return milestones.find((n) => doc.nodes[n.id]?.status === "running")?.id
+      ?? milestones.at(-1)?.id ?? null;
+  }
+  async function babysitterTargets(): Promise<PrBabysitterTarget[]> {
+    const out: PrBabysitterTarget[] = [];
+    let dirs: Array<{ name: string; isDirectory: () => boolean }> = [];
+    try { dirs = await readdir(join(projectDir, ".graph"), { withFileTypes: true }); } catch { return out; }
+    for (const d of dirs.filter((x) => x.isDirectory())) {
+      const pr = (await readRun(d.name).catch(() => null))?.graphPr;
+      if (pr?.backend === "github" && pr.state === "open" && pr.number)
+        out.push({ graph: d.name, number: pr.number, ...(pr.url ? { url: pr.url } : {}), headSha: pr.headSha });
+    }
+    return out;
+  }
+  const babysitterPollTarget = (t: PrBabysitterTarget) => pollPrBabysitter(babysitterDeps, t);
+  function startBabysitterOnce(): void {
+    babysitter ??= startPrBabysitter({
+      enabled: () => isolationSettings().prBabysitter === true,
+      targets: babysitterTargets,
+      fetchEvents: babysitterDeps.fetchEvents,
+      claim: babysitterDeps.claim,
+      unclaim: babysitterDeps.unclaim,
+      deliver: babysitterDeps.deliver,
+      onPollError: (t, error) => console.warn(`[graphview] PR babysitter for ${t.graph} PR #${t.number}: ${error}`),
+    });
+  }
+
   const api: RunApi = {
     setHarness(h: Harness): void {
       harness = h;
@@ -7147,6 +7209,12 @@ Do the work now.`;
       return { ok: true };
     },
 
+    async prBabysitterPoll(name) {
+      const target = (await babysitterTargets()).find((t) => t.graph === name);
+      if (!target) return { delivered: 0, skipped: 0, error: "this graph has no open GitHub graph PR" };
+      return babysitterPollTarget(target);
+    },
+
     async syncGraph(name) {
       const flattened = await readFlattened(name);
       const graph = flattened?.graph;
@@ -7407,6 +7475,8 @@ Do the work now.`;
     },
 
     async close() {
+      babysitter?.stop();
+      babysitter = undefined;
       for (const entry of sidebarViews.values()) void entry.stop();
       sidebarViews.clear();
       budgetPauseClosed = true;
@@ -7430,6 +7500,7 @@ Do the work now.`;
     },
 
     async reconcile() {
+      startBabysitterOnce();
       let dirs: Array<{ name: string; isDirectory: () => boolean }> = [];
       try { dirs = await readdir(join(projectDir, ".graph"), { withFileTypes: true }); } catch { return; }
       // Resolver worktree candidates for the orphan sweep at the end, listed BEFORE anything is

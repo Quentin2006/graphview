@@ -23,6 +23,11 @@ export default defineConfig({
     exclude: ["e2e/**", "**/e2e/**", "node_modules/**", "dist/**"],
     setupFiles: ["src/server/testing/setup.ts"],
     globalSetup: ["src/server/testing/global-setup.ts"],
+    // Vitest's JSON reporter does not print unhandled worker errors, so a worker rejection exits the
+    // run with code 1 and zero failed tests ("Vitest exited 1" with no cause). Log the real error.
+    onUnhandledError(error) {
+      console.error(`\n[vitest] ${error.type ?? "unhandled error"}:`, error);
+    },
     coverage: {
       provider: "v8",
       include: ["src/**/*.ts", "src/**/*.tsx"],

@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join as pathJoin } from "node:path";
 import { directiveModels } from "./directive-model.ts";
+import { KnowledgeStore } from "../knowledge.ts";
 import { createApp } from "../app.ts";
 import { shellNode } from "../testing/shellnode.ts";
 import { createEngine, type Engine } from "./engine.ts";
@@ -112,7 +113,8 @@ function graph(): Graph {
 
 describe("one graph with every node kind and edge type", () => {
   it("runs unattended to completion with all merges, retries and both milestones", async () => {
-    const { models, model } = directiveModels();
+    const systems: string[] = [];
+    const { models, model } = directiveModels(undefined, (s) => systems.push(s));
     dir = tmpDir("graphview-allkinds-");
     mkdirSync(pathJoin(dir, ".graph", "all-kinds"), { recursive: true });
     writeFileSync(pathJoin(dir, ".graph/all-kinds/graph.json"), JSON.stringify({ ...graph(), nodes: graph().nodes.map((n) => ({ ...n, isolation: "host" })), defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
@@ -129,7 +131,10 @@ describe("one graph with every node kind and edge type", () => {
     writeFileSync(pathJoin(dir, "node_modules/pkg/index.js"), "dependency\n");
     writeFileSync(pathJoin(dir, "unrelated.txt"), "user edit, never committed\n");
     setRunSettings({ maxAttempts: 5, parallelCap: 6, mergeNeedsApproval: false });
-    engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    // Approved knowledge must reach every LLM-backed node kind, not just agents.
+    const knowledge = new KnowledgeStore({ dir: dataDir });
+    await knowledge.save({ kind: "constitution", title: "No emojis", body: "Never use emojis in code." });
+    engine = await createEngine({ projectDir: dir, dataDir, models, knowledge, onPropose: async () => ({ ok: true, text: "stub" }) });
     app = createApp({ projectDir: dir, engine, defaultModel: model });
 
     expect((await app.request("/api/graphs/all-kinds/run", { method: "POST" })).status).toBe(200);
@@ -156,6 +161,14 @@ describe("one graph with every node kind and edge type", () => {
     expect(v.nodes.flaky.checkFailures).toBe(1);
     expect(existsSync(pathJoin(v.nodes.flaky.workspaceDir!, "flaky-marker"))).toBe(true);
     expect(v.inbox.filter((i) => i.kind === "failed" && !i.resolved)).toEqual([]);
+
+    // Knowledge reaches an agent, a join resolver and a milestone conversation alike.
+    for (const marker of ["WRITE seed.md|seed", "# Join rules (merge-all)", "# Milestone rules"]) {
+      const sys = systems.find((s) => s.includes(marker));
+      expect(sys, marker).toBeTruthy();
+      expect(sys).toContain("# Project knowledge (approved by the user)");
+      expect(sys).toContain("Never use emojis in code.");
+    }
 
     // File contents from branches, nested join, resolver, both picks and the retrying agent.
     expect(read("seed.md")).toBe("seed");

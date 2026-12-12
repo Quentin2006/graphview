@@ -266,6 +266,22 @@ export const PROTECTED_HOME_SUBTREES = [
 
 const insideOrEqual = (root: string, p: string): boolean => p === root || p.startsWith(root + "/");
 
+const mountHome = (home?: string): string =>
+  normalizePath(home ?? (typeof process !== "undefined" ? process.env.HOME ?? "/root" : "/root")) || "/";
+
+/**
+ * Lexical canonical form of a mount path: expand a leading `~`, collapse `//`, `.` segments and
+ * trailing slashes. No fs in the browser, so this is purely lexical; the server's
+ * canonicalMountPath additionally resolves symlinks before applying the same rules.
+ */
+function canonicalMount(path: string, homeRoot: string): string {
+  const expanded = path === "~" ? homeRoot
+    : path.startsWith("~/") || path.startsWith("~\\") ? homeRoot + "/" + path.slice(2)
+    : path;
+  const segs = normalizePath(expanded).split("/").filter((s) => s !== "" && s !== ".");
+  return expanded.startsWith("/") ? "/" + segs.join("/") : segs.join("/");
+}
+
 /**
  * Why a host mount path is unsafe, or null. Unlike pathProblem() this accepts absolute and "~" paths:
  * mounts are host paths deliberately bind-mounted into containers at the same absolute path.
@@ -273,20 +289,15 @@ const insideOrEqual = (root: string, p: string): boolean => p === root || p.star
 export function mountProblem(
   path: string,
   // `process` does not exist in the browser, where validateGraph also runs.
-  home: string = typeof process !== "undefined" ? process.env.HOME ?? "/root" : "/root",
+  home: string = mountHome(),
 ): string | null {
   if (typeof path !== "string" || path.trim() === "") return "is empty";
   if (path.includes("\0")) return "contains a NUL character";
   if (!path.startsWith("/") && !path.startsWith("~")) return "must be absolute or start with ~";
   if (path.split(/[\\/]/).includes("..")) return 'contains a ".." segment';
-  const homeRoot = normalizePath(home);
-  const expanded = path === "~" ? homeRoot
-    : path.startsWith("~/") || path.startsWith("~\\") ? homeRoot + "/" + path.slice(2)
-    : path;
-  // Lexical only (no fs in the browser): collapse "//", "." and trailing slashes. The server's
-  // canonicalMountPath resolves symlinks before applying the same rules.
-  const normalized = normalizePath(expanded) || "/";
-  if (normalized === "/" || normalized === "~" || normalized === homeRoot) return "is the home directory or filesystem root";
+  const homeRoot = mountHome(home);
+  const normalized = canonicalMount(path, homeRoot);
+  if (normalized === "/" || normalized === homeRoot) return "is the home directory or filesystem root";
   for (const dir of PROTECTED_MOUNT_DIRS) {
     if (normalized === dir) return `is the protected system directory "${dir}"`;
     // A parent of a protected directory would expose it (e.g. mounting "/" or "/us").
@@ -308,7 +319,7 @@ export function mountProblem(
   // Both the directory itself and any parent of it would expose the credentials.
   const configDir = typeof process !== "undefined" ? process.env.GRAPHVIEW_CONFIG_DIR : undefined;
   if (configDir) {
-    const cfg = normalizePath(configDir);
+    const cfg = canonicalMount(configDir, homeRoot);
     if (insideOrEqual(cfg, normalized) || cfg.startsWith(normalized + "/"))
       return "is Graphview's config directory or a parent of it";
   }
@@ -322,6 +333,7 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
     return;
   }
   if (value.length > 10) errors.push(`${w}: mounts must have at most 10 entries`);
+  const home = mountHome();
   const byPath = new Map<string, NodeMount>();
   for (const [i, raw] of value.entries()) {
     const at = `${w}: mounts[${i}]`;
@@ -333,8 +345,9 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
       errors.push(`${at}.why must be a non-empty sentence (at least 8 characters with a space)`);
     for (const k of Object.keys(raw)) if (k !== "path" && k !== "mode" && k !== "why") errors.push(`${at}: unknown field "${k}" in mount`);
     if (typeof raw.path === "string" && !problem) {
-      if (byPath.has(raw.path)) errors.push(`${w}: duplicate mount path "${raw.path}"`);
-      else byPath.set(raw.path, raw as unknown as NodeMount);
+      const canonical = canonicalMount(raw.path, home);
+      if (byPath.has(canonical)) errors.push(`${w}: duplicate mount path "${canonical}"`);
+      else byPath.set(canonical, raw as unknown as NodeMount);
     }
   }
   // A parent mount may only widen access if every descendant mount is at least as permissive.
@@ -425,6 +438,40 @@ function checkEgress(value: unknown, w: string, errors: string[]): void {
     errors.push(`${at}.why must be a non-empty sentence (at least 8 characters with a space)`);
 }
 
+/** Why a service seed is not a literal file path, or null. Existence is checked when the lane starts. */
+function seedProblem(p: string): string | null {
+  if (!isLiteral(p)) return "must be a literal file path, not a glob";
+  const last = p.split(/[\\/]/).at(-1) ?? "";
+  if (last === "" || last === "." || last === "..") return "must name a file, not a directory";
+  return null;
+}
+
+/** Validate the graph-level services field; returns errors in the same style as checkShape. */
+function checkServices(value: unknown, errors: string[]): void {
+  if (!Array.isArray(value)) {
+    errors.push("services must be an array");
+    return;
+  }
+  if (value.length > 2) errors.push("services must have at most 2 entries");
+  const kinds = new Set<string>();
+  for (const [i, raw] of value.entries()) {
+    const at = `services[${i}]`;
+    if (!isObj(raw)) { errors.push(`${at} must be an object`); continue; }
+    if (raw.kind !== "postgres" && raw.kind !== "redis") errors.push(`${at}.kind must be "postgres" or "redis"`);
+    else if (kinds.has(raw.kind)) errors.push(`services: duplicate service kind "${raw.kind}"`);
+    else kinds.add(raw.kind);
+    if (raw.seed !== undefined) {
+      if (typeof raw.seed !== "string") errors.push(`${at}.seed must be a string`);
+      else {
+        const problem = pathProblem(raw.seed) ?? seedProblem(raw.seed);
+        if (problem) errors.push(`${at}.seed ${problem}`);
+        else if (raw.kind === "postgres" && !raw.seed.endsWith(".sql")) errors.push(`${at}.seed must end with .sql for postgres`);
+      }
+    }
+    for (const k of Object.keys(raw)) if (k !== "kind" && k !== "seed") errors.push(`${at}: unknown field "${k}" in service`);
+  }
+}
+
 // ---- shape ---------------------------------------------------------------
 const KIND_FIELDS = ["join", "condition", "subgraph"] as const;
 
@@ -458,6 +505,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
   if (!Number.isInteger(g.version) || (g.version as number) < 1) errors.push("version must be a positive integer");
   if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
+  if (g.services !== undefined) checkServices(g.services, errors);
   checkNoRunSettings(g, "graph", errors, ["parallelCap"]);
   if (g.extensions !== undefined) {
     if (!Array.isArray(g.extensions)) errors.push("extensions must be an array");
@@ -667,6 +715,14 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
   if (!checkShape(input, errors, opts)) return { ok: false, errors };
   const g = input;
   const kinds = opts.kinds;
+
+  // Services run as lane sidecars on a private network: host nodes cannot reach them.
+  if (g.services?.length) {
+    const workers = g.nodes.filter((n) => (n.kind ?? "agent") === "agent" || n.kind === "join");
+    const host = workers.filter((n) => effectiveIsolation(n) === "host");
+    if (host.length) errors.push(`services are not available to host nodes: ${host.map((n) => `"${n.id}"`).join(", ")} must run in a container`);
+    if (!workers.some((n) => effectiveIsolation(n) === "container")) errors.push("services require at least one container agent or join node");
+  }
 
   const ids = new Set<string>();
   for (const n of g.nodes) {

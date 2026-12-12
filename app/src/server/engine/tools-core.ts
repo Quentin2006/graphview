@@ -123,6 +123,8 @@ export interface NodeToolHost {
   requestedNodeAborts: Set<number>;
 
   execForNode(name: string, nodeId: string, command: string, timeoutMs: number, signal?: AbortSignal, onOutput?: (chunk: string) => void): Promise<CheckResult>;
+  /** Stable fingerprint of a workspace tree (HEAD tree + diff + untracked contents); null when it cannot be read. */
+  workspaceMarker(dir: string): Promise<string | null>;
   runShell(command: string, timeoutMs: number, signal?: AbortSignal, cwd?: string, loginOutput?: (chunk: string) => void): Promise<CheckResult & { timedOut: boolean }>;
   runCheckInContainer(command: string, dir: string, signal?: AbortSignal, meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, mounts?: NodeMount[]): Promise<MilestoneCheckResult>;
   seedCheckDeps(dir: string): Promise<{ mounts: NodeMount[]; linked: string[] }>;
@@ -258,7 +260,7 @@ export class NodeToolService {
       reuseConversation,
       runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, runShell, seedCheckDeps, serialize,
       signalGateAllow, spacesFor, testMode, tip, trackCheck, transcriptTail,
-      validateOutputs, wakeRun,
+      validateOutputs, wakeRun, workspaceMarker,
     } = this.host;
     const { GateDecision, Grant } = this.host.signals;
     const { api, context } = call;
@@ -660,6 +662,18 @@ export class NodeToolService {
       }
       const files = validated.files;
 
+      // B24: a no-change claim is verified, not trusted. The declared outputs already passed the
+      // contract check above; the workspace must also be exactly as this start left it, or the node
+      // would be recording an abstention over its own edits. Compare before the check: a check with
+      // side effects (formatter, codegen, test artifacts) changes the workspace too, and the claim is
+      // about the node's edits, not the check's. The check still runs and can still fail the submit.
+      const noChange = args.noChange === true;
+      if (noChange) {
+        const marker = await workspaceMarker(rec.workspaceDir ?? projectDir);
+        if (rec.startMarker == null || marker === null || marker !== rec.startMarker)
+          return text("noChange was not accepted: the workspace changed since this attempt started (or could not be read). Submit your changes normally, or revert them, and explain in the summary what you verified.", true);
+      }
+
       if (node.output.check) {
         // An aborted conversation kills the check child; the await below keeps the lock until it exits.
         const checkStarted = Date.now();
@@ -698,6 +712,7 @@ export class NodeToolService {
         const d = await runDoc(tx, name);
         const current = d.nodes[where.node];
         if (current?.status !== "running" || current.seq !== rec.seq) return;
+        if (noChange) current.noChange = true;
         const checks = current.evidence?.checks ?? [];
         current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && checks.at(-1)?.command === node.output.check && checks.at(-1)?.exitCode === 0)) };
         markDone(d, where.node, args.summary, files, materialization ?? null);

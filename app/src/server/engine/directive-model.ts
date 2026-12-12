@@ -3,7 +3,7 @@ import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 
-/** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PICK branch|reason; VERDICT approve|summary; SUBMIT. */
+/** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PICK branch|reason; VERDICT approve|summary; SUBMIT; NOCHANGE summary. */
 export function directiveModels(
   architect?: (ctx: { messages: Message[] }) => ReturnType<typeof fauxAssistantMessage> | Promise<ReturnType<typeof fauxAssistantMessage>>,
   onSystem?: (text: string) => void,
@@ -76,6 +76,7 @@ export function directiveModels(
       return fauxAssistantMessage(fauxToolCall("submit_output", { verdict, summary, files: [] }), { stopReason: "toolUse" });
     }
     if (action === "SUBMIT") return fauxAssistantMessage(fauxToolCall("submit_output", { files: outputs(first), summary: "done" }), { stopReason: "toolUse" });
+    if (action.startsWith("NOCHANGE ")) return fauxAssistantMessage(fauxToolCall("submit_output", { files: outputs(first), summary: arg("NOCHANGE "), noChange: true }), { stopReason: "toolUse" });
     return fauxAssistantMessage("idle.");
   };
   faux.appendResponses(Array.from({ length: 3000 }, () => reply as any));

@@ -346,6 +346,10 @@ export type NodeRunRec = {
   lastCheckFailSha: string | null;
   /** Consecutive check failures with no file changes since the previous failed check. */
   noProgressChecks: number;
+  /** Workspace marker at this node start: a no-change submission is accepted only while the workspace still matches it. */
+  startMarker: string | null;
+  /** The node finished by verified abstention (submit_output with noChange) instead of producing a change. */
+  noChange: boolean;
   /** Last bash command this node ran, and how many times in a row that same command failed (the loop hint). */
   lastCommand: string | null;
   sameCommandCount: number;
@@ -754,6 +758,8 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkFailures: r.checkFailures ?? 0,
     lastCheckFailSha: r.lastCheckFailSha ?? null,
     noProgressChecks: r.noProgressChecks ?? 0,
+    startMarker: r.startMarker ?? null,
+    noChange: r.noChange ?? false,
     lastCommand: r.lastCommand ?? null,
     sameCommandCount: r.sameCommandCount ?? 0,
     isolation: r.isolation ?? "host",
@@ -1468,7 +1474,7 @@ function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = fals
 
 # Graphview node rules (fixed)
 ${where}
-- When your work is done, call submit_output(files, summary): the files you wrote, and a handoff summary the next node reads. The app checks that each declared output exists (globs must match at least one file), runs your check command if any, and records the result.
+- When your work is done, call submit_output(files, summary): the files you wrote, and a handoff summary the next node reads. The app checks that each declared output exists (globs must match at least one file), runs your check command if any, and records the result. If the task needs no change (you verified the workspace already satisfies it), submit with noChange: true and the evidence in the summary: the app accepts it only when nothing in your workspace changed since this attempt started (and your check, if any, passes).
 - Write the summary for the next node in this shape (one or two lines per heading; write "none" when a heading does not apply):
 ${SUMMARY_TEMPLATE.split("\n").map((line) => `  ${line}`).join("\n")}
 - When you need a decision from the user, call ask_user(question, options?). The answer comes back as the tool result; keep working after it.
@@ -1775,7 +1781,8 @@ export interface RunApi {
   /** Test-only: sizes of the process-lifetime caches, for the leak regression tests. */
   cacheStatsForTests?(): { lanes: number; hooks: number; superseded: number };
   /** Test-only: internal fields of one node's run record that the live view does not expose. */
-  nodeRecordForTests?(name: string, node: string): Promise<{ seq: number; notifyKey: string | null; rewinding: boolean } | null>;
+  nodeRecordForTests?(name: string, node: string): Promise<{ seq: number; notifyKey: string | null; rewinding: boolean;
+    status: string; startMarker: string | null; nextNotes: string | null; noProgressChecks: number } | null>;
   setHarness(h: Harness): void;
   /** Podman-backed lanes for one graph, inspected fresh on every call. */
   containers(name: string): Promise<LaneInspection[] | null>;
@@ -2065,6 +2072,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.checkpointLastSha = null;
       r.lastCheckFailSha = null;
       r.noProgressChecks = 0;
+      r.startMarker = null;
+      r.noChange = false;
       r.lastCommand = null;
       r.sameCommandCount = 0;
       r.status = "waiting";
@@ -2089,14 +2098,18 @@ export function createRunEngine(opts: RunEngineOptions): {
   }
 
   /**
-   * Stable fingerprint of a workspace tree: HEAD tree + diff vs HEAD + untracked file
-   * contents. A checkpoint commit sha alone is timestamped (stash create) and misses
-   * untracked files, so it cannot prove "nothing changed" between two failed checks.
+   * Stable fingerprint of a workspace tree: HEAD tree + diff vs HEAD + untracked and
+   * ignored entries + non-normal index flags. A checkpoint commit sha alone is
+   * timestamped (stash create) and misses untracked files, so it cannot prove
+   * "nothing changed" between two failed checks.
    * Null when dir is not a git worktree or any git command fails — an unknown digest
    * must never look like "no progress", so callers stay on the conservative path.
    * shortcut: untracked contents are capped at 64MB per file and 64MB in total;
-   * beyond the cap a file contributes only its size, so raise the caps if a node
-   * legitimately edits huge untracked files between failed checks.
+   * ignored entries contribute path+size+mtime for every entry (no sampling cap:
+   * truncating past a cap would hide edits to later-sorting paths, and ls-files
+   * already lists them all — one lstat per entry is the cost). A content edit
+   * that keeps both size and mtime, an edit under an assume-unchanged flag, or
+   * a changed global excludes file is still invisible.
    */
   async function workspaceMarker(dir: string): Promise<string | null> {
     try {
@@ -2150,6 +2163,23 @@ export function createRunEngine(opts: RunEngineOptions): {
           }
         } catch { h.update("unreadable"); }
       }
+      // Ignored files are invisible to status and diff above: a node could edit .env or a
+      // generated artifact and still claim noChange. ls-files lists them individually (status
+      // collapses an ignored directory to the directory itself), and metadata keeps this
+      // cheap on node_modules-sized trees. Every entry is statted: sampling the first N
+      // would miss edits to paths sorting after them (ls-files output is sorted).
+      const ignored = await gitRunner(["ls-files", "-o", "-i", "--exclude-standard", "-z"], dir, undefined, opts);
+      if (!ignored.ok) return null;
+      for (const path of ignored.stdout.split("\0").filter(Boolean)) {
+        try {
+          const st = await lstat(join(dir, path));
+          h.update(`ignored:${path}:${st.size}:${st.mtimeMs}`);
+        } catch { h.update(`ignored:${path}:unreadable`); }
+      }
+      // assume-unchanged / skip-worktree flags hide edits from status and diff; include them.
+      const flags = await gitRunner(["ls-files", "-v", "-z"], dir, undefined, opts);
+      if (!flags.ok) return null;
+      for (const entry of flags.stdout.split("\0")) if (entry && !entry.startsWith("H ")) h.update(`flag:${entry}`);
       return h.digest("hex");
     } catch { return null; }
   }
@@ -2183,7 +2213,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         ? `${why}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`
         : why;
       r.nextNotes = noProgress && !escalate
-        ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${why}`
+        ? `The output check failed and your last submission made no file changes. The check must pass before a noChange claim can be accepted, so edit the project files to repair the problem, then call submit_output again.\n${why}`
         : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
       if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raiseHeld(d, nodeId, "check-failed", detail);
       else if (r.conversationId !== null) {
@@ -3054,6 +3084,16 @@ export function createRunEngine(opts: RunEngineOptions): {
     // Lane prepared, inputs merged, before any conversation: checkpoint the attempt's start
     // (the deferred-conflict returns above skip this — a conflicted tree is never committed).
     await checkpointLane(name, nodeId, "start");
+    // Baseline for a no-change submission (B24): the workspace as this attempt started. Captured
+    // once per attempt (a continuation keeps it), and only then compared at submit time.
+    if (rec.startMarker == null) {
+      const startMarker = await workspaceMarker(dir);
+      await harness.commit(async (tx) => {
+        const r = (await runDoc(tx, name)).nodes[nodeId]!;
+        if (r.startMarker != null) return;
+        r.startMarker = startMarker;
+      }, ctx);
+    }
     return { ok: true };
   }
 
@@ -3366,6 +3406,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     recordFailure, recordCheckFailure, markDone, materializationFor, pushInbox, pushHeld, fireHeld, fireQuestion, closeSegment,
     raiseNode, wakeRun, fireLifecycleHook, reuseConversation, lockFor, activeChecks, trackCheck, requestedNodeAborts,
     execForNode, runShell, runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, checkFailure,
+    workspaceMarker,
     seedCheckDeps, checkGateSuffix,
     afterNodeAccepted, validateOutputs, mergeGraphHead, milestoneRefs, movedBase, graphPrInfo,
     completeMilestone: async (name, nodeId, rec, refs, summary, mergedSha) => {
@@ -3407,8 +3448,8 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   const submitOutput = defineTool({
     name: "submit_output",
-    description: "Finish your node with files and a summary. The engine validates outputs and runs the check before accepting. A milestone must pass files: [] and verdict: approve or changes.",
-    parameters: obj({ files: arr(str()), summary: str(), verdict: opt(str()) }),
+    description: "Finish your node with files and a summary. The engine validates outputs and runs the check before accepting. A milestone must pass files: [] and verdict: approve or changes. Pass noChange: true when the task needed no change: it is accepted only if the workspace is unchanged since this attempt started and the check passes.",
+    parameters: obj({ files: arr(str()), summary: str(), verdict: opt(str()), noChange: opt(bool()) }),
     replay: "safe",
     execute: async (args, api, context) =>
       piToolResult(await getNodeTools().submitOutput(await nodeToolCtx(Number(api.conversationId)), args, { api, context })),
@@ -4907,6 +4948,8 @@ Do the work now.`;
     r.inputsMerged = false;
     r.mergeConflict = null;
     r.milestoneResolver = null;
+    r.startMarker = null;
+    r.noChange = false;
     r.resumes = 0;
     r.resumeAt = null;
     r.lastModelError = null;
@@ -5818,7 +5861,7 @@ Do the work now.`;
       kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
       route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
-      lastCheckFailSha: null, noProgressChecks: 0, lastCommand: null, sameCommandCount: 0,
+      lastCheckFailSha: null, noProgressChecks: 0, startMarker: null, noChange: false, lastCommand: null, sameCommandCount: 0,
 
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
@@ -5958,6 +6001,7 @@ Do the work now.`;
         ...(r.route ? { route: r.route } : {}), ...(r.routeReason ? { routeReason: r.routeReason } : {}),
         ...(Object.keys(r.loopPasses).length ? { loopPasses: r.loopPasses } : {}), ...(r.checkFailures ? { checkFailures: r.checkFailures } : {}),
         ...(r.lastCheckFailSha ? { lastCheckFailSha: r.lastCheckFailSha } : {}), ...(r.noProgressChecks ? { noProgressChecks: r.noProgressChecks } : {}),
+        ...(r.noChange ? { noChange: true } : {}),
         ...(j?.picked ? { picked: j.picked } : {}), ...(j?.merged.length ? { mergedBranches: j.merged } : {}), ...(j?.conflicts.length ? { conflicts: j.conflicts } : {}),
         ...(r.resumes ? { resumes: r.resumes } : {}), ...(r.quotaResumes ? { quotaResumes: r.quotaResumes } : {}),
         ...(r.quotaParked && r.resumeAt ? { quotaParked: true } : {}), ...(r.conversationModel ? { model: r.conversationModel } : {}),
@@ -6697,6 +6741,8 @@ Do the work now.`;
           r.checkpointLastSha = null;
           r.lastCheckFailSha = null;
           r.noProgressChecks = 0;
+          r.startMarker = null;
+          r.noChange = false;
           r.lastCommand = null;
           r.sameCommandCount = 0;
         }
@@ -6825,6 +6871,7 @@ Do the work now.`;
           r.attempt = id === node ? (r.attempt > 0 ? r.attempt + 1 : 0) : 0;
           r.checkpointStartSha = null; r.checkpointLastSha = null;
           r.lastCheckFailSha = null; r.noProgressChecks = 0; r.lastCommand = null; r.sameCommandCount = 0;
+          r.startMarker = null; r.noChange = false;
           r.commandTaskId = null; r.failure = null; r.finishedAt = null;
           r.summary = null; r.outputFiles = null; r.evidence = null;
           r.nextNotes = null; r.resumeNote = null;
@@ -6965,6 +7012,8 @@ Do the work now.`;
           r.checkpointLastSha = rewound.sha;
           r.lastCheckFailSha = null;
           r.noProgressChecks = 0;
+          r.startMarker = null;
+          r.noChange = false;
           r.lastCommand = null;
           r.sameCommandCount = 0;
           // The merge pass was discarded with the rest of the attempt: its bases/branchFiles no longer
@@ -7011,6 +7060,8 @@ Do the work now.`;
             r.submitted = false;
             r.checkpointStartSha = null;
             r.checkpointLastSha = null;
+            r.startMarker = null;
+            r.noChange = false;
             r.freshNext = true;
             for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
           }, ctx).catch(() => {});
@@ -7397,7 +7448,8 @@ Do the work now.`;
 
     nodeRecordForTests: async (name, node) => {
       const r = (await readRun(name))?.nodes[node];
-      return r ? { seq: r.seq, notifyKey: r.notifyKey, rewinding: Boolean(r.rewinding) } : null;
+      return r ? { seq: r.seq, notifyKey: r.notifyKey, rewinding: Boolean(r.rewinding), status: r.status,
+        startMarker: r.startMarker ?? null, nextNotes: r.nextNotes ?? null, noProgressChecks: r.noProgressChecks ?? 0 } : null;
     },
 
     async close() {

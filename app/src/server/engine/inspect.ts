@@ -69,6 +69,7 @@ export function formatNode(node: GraphNode, live: LiveNode | undefined, detail: 
     `## ${node.id} — ${node.title} [${kindOf(node)}]`,
     `status: ${statusOf(live)}`,
     filesLine(live?.outputFiles, detail ? rs.detailMaxFiles : rs.overviewMaxFiles),
+    live?.noChange ? "outcome: no change (verified)" : undefined,
     usageLine(live, limit),
   ].filter((l): l is string => l !== undefined);
   if (live?.failure) lines.push(`failure:\n${head(live.failure, detail ? rs.detailChars : rs.failureChars)}`);

@@ -211,7 +211,7 @@ export function requiredScope(method: string, path: string): TokenScope {
   if (rest === "/graphs" || rest === "/graphs/sample") return "admin"; // goal-create runs the Architect on the host
   if (rest.endsWith("/proposal/approve")) return "admin"; // auto-approve
   if (rest.endsWith("/finish") || rest.endsWith("/run/reset")) return "admin";
-  if (rest.startsWith("/tokens") || rest.startsWith("/projects") || rest.startsWith("/settings")) return "admin";
+  if (rest.startsWith("/tokens") || rest.startsWith("/projects") || rest.startsWith("/settings") || rest.startsWith("/secrets")) return "admin";
   if (rest.startsWith("/automations")) return "admin"; // the scheduler starts runs (host work) without a request
   return "run";
 }

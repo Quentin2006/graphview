@@ -3,7 +3,7 @@
 // All Podman calls go through the injectable fake runner: no real container is needed.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -326,13 +326,39 @@ describe("lane engine", () => {
     expect(existsSync(join(hostLane.dir, "src/h.ts"))).toBe(true);
   }, 90_000);
 
+  it("gives a host-isolated node its declared secrets and layered env in bash", async () => {
+    const A = "sk-test-EXAMPLE-host-555555";
+    const LAYER = "sk-test-EXAMPLE-hostlayer-666666";
+    await setup({ name: "g", goal: "host secrets", version: 1, edges: [], nodes: [
+      node("h", `BASH echo "$A_ONLY"; BASH echo "$LAYER_ONLY"; BASH printf '%s\\n' "$A_ONLY" "$LAYER_ONLY" > observed.txt; WRITE h.txt|H; SUBMIT`, ["h.txt"], { isolation: "host", secrets: ["A_ONLY"] }),
+    ] });
+    writeFileSync(join(dir, ".env"), `LAYER_ONLY=${LAYER}\n`);
+    setSecret(dir, "A_ONLY", A);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.h.status).toBe("done");
+    // Host bash runs on the host with the same per-node env as container bash.
+    expect(readFileSync(join(done.nodes.h.workspaceDir!, "observed.txt"), "utf8")).toBe(`${A}\n${LAYER}\n`);
+    // Layered values are remembered too: echoing them into the transcript is redacted.
+    const items = JSON.stringify((await engine!.items(done.nodes.h.conversationId!)).items);
+    expect(items).not.toContain(A);
+    expect(items).not.toContain(LAYER);
+  }, 90_000);
+
   it("injects only a node's declared secrets and redacts their values from transcript and run view", async () => {
     const A = "sk-test-EXAMPLE-alpha-123456";
     const B = "sk-test-EXAMPLE-bravo-987654";
+    // Layered files reach every node too, so their values must be redacted like declared secrets.
+    const LAYER = "sk-test-EXAMPLE-layer-333333";
+    const CONTAINER = "sk-test-EXAMPLE-container-444444";
     const fake = await setup({ name: "g", goal: "secrets", version: 1, edges: [], nodes: [
-      node("a", `BASH echo ${A}; WRITE a.txt|A; SUBMIT`, ["a.txt"], { secrets: ["A_ONLY"] }),
+      node("a", `BASH echo ${A}; BASH echo ${LAYER}; BASH echo ${CONTAINER}; WRITE a.txt|A; SUBMIT`, ["a.txt"], {
+        secrets: ["A_ONLY"], output: { files: ["a.txt"], summary: true, check: `echo ${A}` },
+      }),
       node("b", `BASH echo ${B}; WRITE b.txt|B; SUBMIT`, ["b.txt"], { secrets: ["B_ONLY"] }),
     ] });
+    writeFileSync(join(dir, ".env"), `LAYER_ONLY=${LAYER}\n`);
+    writeFileSync(join(dir, ".graph", "container.env"), `CONTAINER_ONLY=${CONTAINER}\n`);
     setSecret(dir, "A_ONLY", A);
     setSecret(dir, "B_ONLY", B);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -344,12 +370,15 @@ describe("lane engine", () => {
     const aEnv = entry(A)!;
     const bEnv = entry(B)!;
     expect(aEnv.content).toContain(`A_ONLY=${A}`);
+    expect(aEnv.content).toContain(`LAYER_ONLY=${LAYER}`);
     expect(aEnv.content).not.toContain("B_ONLY");
     expect(bEnv.content).toContain(`B_ONLY=${B}`);
     expect(bEnv.content).not.toContain("A_ONLY");
-    // The agent echoed the value into its transcript: every read is redacted.
+    // A passing check whose command contains a secret still verifies: the stored command is redacted.
+    expect(done.nodes.a.evidence?.verified).toBe(true);
+    // The agent echoed the values into its transcript: every read is redacted.
     const aItems = JSON.stringify((await engine!.items(done.nodes.a.conversationId!)).items);
-    expect(aItems).not.toContain(A);
+    for (const value of [A, LAYER, CONTAINER]) expect(aItems).not.toContain(value);
     expect(aItems).toContain("[redacted]");
     // Not just reads: the bash tool result was stored redacted (write-time hook), not as plaintext.
     const storedEntries = await withStoredRun(async (harness) => {
@@ -360,12 +389,14 @@ describe("lane engine", () => {
     const bashResults = storedEntries.filter((e) => JSON.stringify(e).includes('"toolName":"bash"'));
     expect(bashResults.length).toBeGreaterThan(0);
     for (const e of bashResults) {
-      expect(JSON.stringify(e)).not.toContain(A);
+      for (const value of [A, LAYER, CONTAINER]) expect(JSON.stringify(e)).not.toContain(value);
       expect(JSON.stringify(e)).toContain("[redacted]");
     }
     const viewText = JSON.stringify(done);
-    expect(viewText).not.toContain(A);
-    expect(viewText).not.toContain(B);
+    for (const value of [A, B, LAYER, CONTAINER]) expect(viewText).not.toContain(value);
+    // The short-lived env file is gone after every exec.
+    const envDir = join(dataDir, "node-env");
+    expect(existsSync(envDir) ? readdirSync(envDir) : []).toEqual([]);
   }, 90_000);
 
   it("redacts a secret from a failed node's stored run record", async () => {
@@ -386,6 +417,55 @@ describe("lane engine", () => {
     // The run doc itself is stored redacted, not only the view.
     const stored = JSON.stringify(await storedRun("g"));
     expect(stored).not.toContain(A);
+  }, 90_000);
+
+  it("redacts a secret from a failed clean join's resolver conversation at rest", async () => {
+    const A = "sk-test-EXAMPLE-join-888888";
+    let checkFailed = false;
+    const fake = await setup({ name: "g", goal: "join secret", version: 1,
+      edges: [{ from: "root", to: "left", label: "left", fork: true }, { from: "root", to: "right", label: "right", fork: true },
+        { from: "left", to: "join", label: "join" }, { from: "right", to: "join", label: "join2" }],
+      nodes: [
+        node("root", "WRITE root.txt|root; SUBMIT", ["root.txt"]),
+        node("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
+        node("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
+        node("join", "WRITE joined.txt|J; SUBMIT", [], {
+          kind: "join", join: { mode: "merge-all" },
+          output: { files: [], summary: true, check: `echo ${A}; test -f joined.txt` },
+        }),
+      ] });
+    setSecret(dir, "A_ONLY", A);
+    // Fail the clean-join check once (its command text carries the secret); the resolver's re-check passes.
+    fake.failExec = (cmd) => {
+      if (checkFailed || !cmd.join(" ").includes(A)) return false;
+      checkFailed = true;
+      return true;
+    };
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.join.status).toBe("done");
+    expect(done.nodes.join.conversationId).not.toBeNull();
+    const entries = await withStoredRun(async (harness) => {
+      const conv = await harness.conversation(done.nodes.join.conversationId! as never, BACKGROUND_CONTEXT);
+      const page = await conv!.entries({} as any, 100, undefined, BACKGROUND_CONTEXT);
+      return page.items as unknown[];
+    });
+    expect(JSON.stringify(entries)).not.toContain(A);
+  }, 90_000);
+
+  it("redacts a held command and the stored last command at the write site", async () => {
+    const A = "sk-test-EXAMPLE-held-777777";
+    await setup({ name: "g", goal: "held secret", version: 1, edges: [], nodes: [
+      node("h", `BASH false ${A}; BASH echo ${A} && rm -rf scratch; SUBMIT`, ["h.txt"], { isolation: "host" }),
+    ] });
+    setSecret(dir, "A_ONLY", A);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("held command", async () => (await view("g"))?.inbox.find((i) => i.node === "h" && i.kind === "held" && !i.resolved));
+    // The stored doc, not only the redacted view, never carries the literal.
+    const stored = (await storedRun("g"))!;
+    expect(stored.nodes.h!.lastCommand).toBeTruthy();
+    expect(stored.nodes.h!.lastCommand).not.toContain(A);
+    expect(JSON.stringify(stored.inbox)).not.toContain(A);
   }, 90_000);
 
   it("file tools are confined to the clone plus mounts (realpath-checked)", async () => {

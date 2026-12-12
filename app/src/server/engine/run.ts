@@ -41,7 +41,7 @@ import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./it
 import { formatModel, parseModel, type ModelRef } from "./settings.ts";
 import { readJson, canonical } from "../fsutil.ts";
 import { redactSecrets } from "../export.ts";
-import { nodeEnvFor, readSecretStore, redactKnownSecretValues, redactKnownSecretValuesDeep, rememberSecretValues } from "./secrets.ts";
+import { nodeEnvFor, parseEnv, readSecretStore, redactKnownSecretValues, redactKnownSecretValuesDeep, rememberSecretValues } from "./secrets.ts";
 import type { SkillStore } from "../skills.ts";
 import type { KnowledgeStore } from "../knowledge.ts";
 import { knowledgeSection } from "../../shared/knowledge.ts";
@@ -2007,7 +2007,8 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   const pushInbox = (state: RunDocState, item: InboxRec): void => {
     if (state.inbox.some((i) => i.id === item.id)) return; // replay-safe dedupe
-    state.inbox = [...state.inbox, item];
+    // Stored verbatim, this outlives every redacted read: scrub at the write site.
+    state.inbox = [...state.inbox, redactKnownSecretValuesDeep(item)];
   };
 
   const pushHeld = (state: RunDocState, item: Omit<InboxRec, "kind" | "resolved">): void =>
@@ -2662,9 +2663,10 @@ export function createRunEngine(opts: RunEngineOptions): {
     webhookFetch: notifyFetch,
     legs: [pushNotifyLeg()],
   });
-  function fireNotifyWebhook(payload: NotifyWebhookPayload): void {
+  function fireNotifyWebhook(input: NotifyWebhookPayload): void {
     // Legacy lifecycle fires (node-done/node-failed) keep their exact payloads; canonical
-    // seams go through firePushEvent below.
+    // seams go through firePushEvent below. Both leave the server, so both are scrubbed.
+    const payload = redactKnownSecretValuesDeep(input);
     trackServerNotify((async () => {
       const url = await readNotifyWebhookUrl(notifyStore);
       if (!url) return;
@@ -2685,7 +2687,8 @@ export function createRunEngine(opts: RunEngineOptions): {
   });
   /** Post-commit canonical fire, claimed in the run doc's notifiedKeys ledger first so a
    *  tool replay or restart cannot re-fire the same durable item. Never throws to callers. */
-  async function firePushEvent(event: PushEvent): Promise<void> {
+  async function firePushEvent(input: PushEvent): Promise<void> {
+    const event = redactKnownSecretValuesDeep(input);
     await claimThenDispatch(
       () => harness.commit(async (tx) => {
         const d = await runDoc(tx, event.graph);
@@ -2891,6 +2894,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       const envFile = join(projectDir, ".graph", "container.env");
       const hasEnv = existsSync(envFile);
       const envContent = hasEnv ? await readFile(envFile).catch(() => undefined) : undefined;
+      // container.env reaches every exec in the lane, so its values are remembered for redaction.
+      if (envContent) rememberSecretValues(Object.values(parseEnv(String(envContent)).values));
       const runInput: BuildRunArgsInput = {
         name: containerName, image: image.tag, laneDir: dir, workdir: dir, mounts: laneMounts(graph, lane),
         ...(hasEnv ? { envFile } : {}),
@@ -3103,13 +3108,14 @@ export function createRunEngine(opts: RunEngineOptions): {
       return { ...r, killed: r.killed };
     }
     let envFile: string | undefined;
-    if (Object.keys(nodeEnv.vars).length) {
-      const envDir = join(dataDir, "node-env");
-      await mkdir(envDir, { recursive: true, mode: 0o700 });
-      envFile = join(envDir, `${process.pid}-${randomUUID()}.env`);
-      await writeFile(envFile, Object.entries(nodeEnv.vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n", { mode: 0o600 });
-    }
     try {
+      if (Object.keys(nodeEnv.vars).length) {
+        const envDir = join(dataDir, "node-env");
+        await mkdir(envDir, { recursive: true, mode: 0o700 });
+        // Assigned before the write: a partial 0600 file from a failed write is removed by the finally.
+        envFile = join(envDir, `${process.pid}-${randomUUID()}.env`);
+        await writeFile(envFile, Object.entries(nodeEnv.vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n", { mode: 0o600 });
+      }
       let handle: LaneHandle;
       try {
         if (!graph) throw new Error("The graph is unreadable.");
@@ -3146,7 +3152,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       return { ok: result.ok, out: result.out, code: result.code, killed: result.killed, groupAlive: false };
     } finally {
       // The env file exists only for this exec: no secret is left on disk after the command.
-      if (envFile) await rm(envFile, { force: true }).catch(() => {});
+      if (envFile) await rm(envFile, { force: true }).catch((e) => {
+        console.warn(`[graphview] could not remove the per-exec env file: ${(e as Error).message}`);
+      });
     }
   }
 
@@ -3445,12 +3453,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!name || !nodeId || seq === undefined) return "";
     const rec = (await readRun(name))?.nodes[nodeId];
     if (!rec || rec.seq !== seq) return "";
-    const same = isFailure && rec.lastCommand === command;
+    // Stored in the run doc (and read back by the view), so the stored form is the redacted one.
+    const safeCommand = redactKnownSecretValues(command);
+    const same = isFailure && rec.lastCommand === safeCommand;
     const count = same ? rec.sameCommandCount + 1 : isFailure ? 1 : 0;
     await harness.commit(async (tx) => {
       const r = (await runDoc(tx, name)).nodes[nodeId];
       if (!r || r.seq !== seq) return;
-      r.lastCommand = command;
+      r.lastCommand = safeCommand;
       r.sameCommandCount = count;
     }, ctx).catch(() => {});
     return count >= REPEAT_COMMAND_LIMIT
@@ -3545,8 +3555,11 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
       const env = api.env;
       if (!env) return text("no shell environment", true);
+      // Host bash gets the same per-node env as container bash (layered files + declared secrets).
+      const graph = where ? await readGraph(where.graph).catch(() => null) : null;
+      const nodeEnv = nodeEnvFor(projectDir, graph, graph?.nodes.find((n) => n.id === where?.node));
       const result = await env.exec(command, {
-        cwd: env.cwd, env: nodeShellEnv(), inheritEnv: false,
+        cwd: env.cwd, env: { ...nodeShellEnv(), ...nodeEnv.vars }, inheritEnv: false,
         timeout: timeoutSec ?? 600,
         onOutput: (chunk: string, _c: Context, _info: { stream: string }) => { void Promise.resolve(api.output(chunk)).catch(() => {}); },
       }, context);
@@ -4128,6 +4141,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       condition: node.condition ? { routes: node.condition.routes.map((r) => ({ name: r.name, description: r.description })), default: node.condition.default ?? null } : null,
       isolation: nodeIsolation(node),
       mounts: (node.mounts ?? []).map((m) => ({ path: m.path, mode: m.mode })),
+      secrets: [...(node.secrets ?? [])].sort(),
       model: await fingerprintModel(node, graph),
       ...(await fingerprintSkills(node)),
       container: await fingerprintContainer(doc, rec, node),
@@ -4410,11 +4424,11 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (node.output.check) {
       const containerJoin = rec.isolation === "container";
       const cls = containerJoin ? {} : classify(node.output.check);
-      if (cls.block) return `Check command blocked: ${cls.block} (${node.output.check})`;
-      if (cls.hold) return `Check command needs Allow (${node.output.check}); the resolver conversation can run it with bash`;
+      if (cls.block) return redactKnownSecretValues(`Check command blocked: ${cls.block} (${node.output.check})`);
+      if (cls.hold) return redactKnownSecretValues(`Check command needs Allow (${node.output.check}); the resolver conversation can run it with bash`);
       const lock = containerJoin ? { granted: true as const }
         : await lockFor(name).acquire(runTaskId, `lock.join-check.${node.id}.${rec.seq}`, ctx);
-      if (!lock.granted) return `Check command waited for the graph lock (${node.output.check}); retry after the lock is free`;
+      if (!lock.granted) return redactKnownSecretValues(`Check command waited for the graph lock (${node.output.check}); retry after the lock is free`);
       // Pause aborts this schedule invocation (and joins register a controller pauseRun aborts directly):
       // either signal kills the check, unlike the engine-wide background signal it used to run under.
       const key = joinCheckKey(name, node.id);
@@ -4434,7 +4448,8 @@ export function createRunEngine(opts: RunEngineOptions): {
         const failure = checkFailure(node.output.check, result);
         if (failure) {
           await recordCheckFailure(name, node.id, rec.seq, failure, result.groupAlive);
-          return (await readRun(name))?.nodes[node.id]?.status === "running" ? failure : null;
+          // This string is submitted as the resolver's first message and stored: never hand back the raw form.
+          return (await readRun(name))?.nodes[node.id]?.status === "running" ? redactKnownSecretValues(failure) : null;
         }
       } finally {
         if (joinCheckAborts.get(key) === checkAbort) joinCheckAborts.delete(key);
@@ -4455,7 +4470,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       const d = await runDoc(tx, name);
       const current = d.nodes[node.id];
       const checks = current.evidence?.checks ?? [];
-      current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && checks.at(-1)?.command === node.output.check && checks.at(-1)?.exitCode === 0)) };
+      // The stored check is redacted, so compare it to the redacted form of the raw check.
+      const storedCheck = node.output.check ? redactKnownSecretValues(node.output.check) : null;
+      current.evidence = { checks, ...captured, verified: captured.verified && (!storedCheck || (checks.length > 0 && checks.at(-1)?.command === storedCheck && checks.at(-1)?.exitCode === 0)) };
       d.joins[node.id] = plain(state);
       markDone(d, node.id, joinSummary(state), validated.files, materialization);
     }, ctx);

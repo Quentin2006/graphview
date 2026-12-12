@@ -699,7 +699,9 @@ export class NodeToolService {
         const current = d.nodes[where.node];
         if (current?.status !== "running" || current.seq !== rec.seq) return;
         const checks = current.evidence?.checks ?? [];
-        current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && checks.at(-1)?.command === node.output.check && checks.at(-1)?.exitCode === 0)) };
+        // The stored check is redacted, so compare it to the redacted form of the raw check.
+        const storedCheck = node.output.check ? String(redactSecrets(node.output.check)) : null;
+        current.evidence = { checks, ...captured, verified: captured.verified && (!storedCheck || (checks.length > 0 && checks.at(-1)?.command === storedCheck && checks.at(-1)?.exitCode === 0)) };
         markDone(d, where.node, args.summary, files, materialization ?? null);
       }, context);
       await fireLifecycleHook("node_done", name, where.node);

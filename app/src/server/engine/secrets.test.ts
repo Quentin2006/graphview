@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import {
   forgetSecretValues, loadEnvLayers, nodeEnvFor, parseEnv, readSecretStore, redactKnownSecretValues,
-  redactKnownSecretValuesDeep, removeSecret, secretNames, secretStoreMode, secretsPath, setSecret,
+  redactKnownSecretValuesDeep, rememberEnvLayerValues, removeSecret, secretNames, secretStoreMode,
+  secretsPath, setSecret, sweepNodeEnvFiles,
 } from "./secrets.ts";
 import { projectDataDir } from "./paths.ts";
 
@@ -56,6 +57,23 @@ describe("project secret store", () => {
     expect(removeSecret(projectDir, "A")).toBe(false);
     expect(readSecretStore(projectDir)).toEqual({});
   });
+
+  it("treats reserved JS property names as ordinary env names", () => {
+    const reserved = ["__proto__", "constructor", "toString"];
+    for (const name of reserved) expect(setSecret(projectDir, name, `value-of-${name}`)).toBeNull();
+    expect(secretNames(projectDir)).toEqual([...reserved].sort());
+    const env = nodeEnvFor(projectDir, { name: "g" }, { secrets: reserved });
+    expect(env.missing).toEqual([]);
+    for (const name of reserved) expect(env.vars[name]).toBe(`value-of-${name}`);
+    // A name that was never stored is missing, not inherited from Object.prototype.
+    expect(nodeEnvFor(projectDir, { name: "g" }, { secrets: ["valueOf"] })).toMatchObject({ missing: ["valueOf"] });
+    expect(removeSecret(projectDir, "toString")).toBe(true);
+    expect(removeSecret(projectDir, "toString")).toBe(false);
+    // A dotenv line with a reserved name is a plain entry too.
+    const parsed = parseEnv("__proto__=layered\n").values;
+    expect(Object.hasOwn(parsed, "__proto__")).toBe(true);
+    expect(parsed["__proto__"]).toBe("layered");
+  });
 });
 
 describe("layered env files", () => {
@@ -80,6 +98,32 @@ describe("layered env files", () => {
     expect(loadEnvLayers(projectDir, "g")).toEqual({ SHARED: "graph", ONLY_BASE: "1", ONLY_MIDDLE: "2", ONLY_GRAPH: "3" });
     // Without the graph layer the middle file still wins over .env.
     expect(loadEnvLayers(projectDir, "other")).toEqual({ SHARED: "middle", ONLY_BASE: "1", ONLY_MIDDLE: "2" });
+  });
+
+  it("remembers every layered value for redaction, since every node receives it", () => {
+    write(".env", "LAYER_TOKEN=layer-value-123456\n");
+    write(".graph/g/env", "GRAPH_TOKEN=graph-value-abcdef\n");
+    loadEnvLayers(projectDir, "g");
+    expect(redactKnownSecretValues("a layer-value-123456 b graph-value-abcdef")).toBe("a [redacted] b [redacted]");
+  });
+
+  it("remembers layer and container.env values at startup, before any node runs", () => {
+    write(".env", "FROM_DOT_ENV=startup-value-111\n");
+    write(".graph/g/env", "FROM_GRAPH_ENV=startup-value-222\n");
+    write(".graph/container.env", "FROM_CONTAINER_ENV=startup-value-333\n");
+    forgetSecretValues();
+    rememberEnvLayerValues(projectDir);
+    expect(redactKnownSecretValues("startup-value-111 startup-value-222 startup-value-333"))
+      .toBe("[redacted] [redacted] [redacted]");
+  });
+
+  it("sweeps stale per-exec env files left by a crash", () => {
+    const envDir = join(dataDir, "node-env");
+    mkdirSync(envDir, { recursive: true });
+    writeFileSync(join(envDir, "123-abc.env"), "TOKEN=stale\n");
+    writeFileSync(join(envDir, "123-def.env"), "TOKEN=stale\n");
+    sweepNodeEnvFiles(dataDir);
+    expect(readdirSync(envDir)).toEqual([]);
   });
 });
 
@@ -109,6 +153,24 @@ describe("known-secret redaction", () => {
     const out = redactKnownSecretValues(text);
     for (const form of [VALUE, json, url, b64, b64url]) expect(out).not.toContain(form);
     expect(out.match(/\[redacted\]/g)?.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it("scrubs newline, unpadded and embedded base64, hex, lowercase URL and unicode escapes", () => {
+    const SHORT = "abcd";
+    setSecret(projectDir, "TOKEN", VALUE);
+    setSecret(projectDir, "SHORT", SHORT);
+    const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
+    const forms = [
+      b64(`${VALUE}\n`), // echo $TOKEN | base64
+      b64(VALUE).replace(/=+$/, ""), // padding-stripped
+      b64(`Bearer ${VALUE}`), // a secret inside a larger encoded string
+      Buffer.from(`user:${VALUE}`, "utf8").toString("base64url"),
+      Buffer.from(VALUE, "utf8").toString("hex"),
+      encodeURIComponent(VALUE).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()),
+      VALUE.split("").map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""),
+      Buffer.from(SHORT, "utf8").toString("base64url"), // a short value's 6-char encoding
+    ];
+    for (const form of forms) expect(redactKnownSecretValues(`x ${form} y`), form).toBe("x [redacted] y");
   });
 
   it("redacts deep structures and stops after forget", () => {

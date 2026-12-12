@@ -15,7 +15,7 @@ import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntrie
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir, projectId } from "./paths.ts";
 import type { GlobalScheduler } from "./scheduler.ts";
-import { readSecretStore, rememberSecretValues } from "./secrets.ts";
+import { readSecretStore, rememberEnvLayerValues, rememberSecretValues, sweepNodeEnvFiles } from "./secrets.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
 import type { GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
@@ -209,6 +209,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
   // Redaction must cover stored secrets from the first read after a restart, before any node runs.
   rememberSecretValues(Object.values(readSecretStore(opts.projectDir)));
+  rememberEnvLayerValues(opts.projectDir);
   // One process per database (Pi Durable has no cross-process locking).
   let release: () => Promise<void>;
   try {
@@ -217,6 +218,9 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     if (e instanceof LockHeldError) throw new Error(`Graphview is already running for this project (${e.message})`);
     throw e;
   }
+  // A crash mid-exec can leave a 0600 env file (with secret values) behind: we hold the lock now,
+  // so nothing live owns one.
+  sweepNodeEnvFiles(dataDir);
 
   const guarded = (fn: (a: any) => Promise<string>) => async (args: any) => {
     try {

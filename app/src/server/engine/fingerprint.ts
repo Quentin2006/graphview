@@ -56,6 +56,8 @@ export interface SpecFpInput {
   condition: { routes: { name: string; description: string }[]; default: string | null } | null;
   isolation: string;
   mounts: { path: string; mode: string }[];
+  /** Declared secret names: they change what the node's process receives. */
+  secrets: string[];
   /** Resolved "provider/model", or null when it did not resolve (uncacheable). */
   model: string | null;
   skills: { name: string; sha256: string }[];
@@ -74,6 +76,7 @@ export function specFingerprint(spec: SpecFpInput): FpResult {
     inputFiles: spec.inputFiles, outputFiles: spec.outputFiles, check: spec.check,
     join: spec.join, condition: spec.condition, isolation: spec.isolation,
     mounts: [...spec.mounts].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : a.mode < b.mode ? -1 : a.mode > b.mode ? 1 : 0),
+    secrets: [...spec.secrets].sort(),
     model: spec.model, skills: [...spec.skills].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
     unknownSkills: [...spec.unknownSkills].sort(), architectSkills: [...spec.architectSkills].sort(),
     container: spec.container,

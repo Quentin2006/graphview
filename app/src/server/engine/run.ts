@@ -964,7 +964,65 @@ export class LockManager {
 // be closed.
 
 // fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
-const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
+// Global options between `git` and the subcommand: value-taking ones (-C/-c and
+// --git-dir/--work-tree/--namespace/--super-prefix/--config-env/--attr-source/--shallow-file,
+// attached or separate, quoted or not) consume their value; any other leading -option
+// (--no-pager, -p, --no-optional-locks, ...) is skipped as a bare token without consuming
+// the next word, so a read-only subcommand followed by a blocked word (git log commit)
+// stays allowed. --version/--help print and exit, so nothing after them is a subcommand.
+// Tokenised by hand: overlapping unbounded regex alternatives backtrack catastrophically
+// on a long run of options (e.g. many --git-dir=a tokens).
+const GIT_HISTORY = new Set(["commit", "push", "pull", "reset", "checkout", "switch", "branch", "merge", "rebase", "restore", "clean", "worktree", "update-ref", "cherry-pick", "revert", "tag", "am", "apply", "stash", "gc", "prune", "reflog", "commit-tree", "commit-graph"]);
+const GIT_VALUE_OPTS = new Set(["--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source", "--shallow-file"]);
+/** Read one shell word, joining '…', "…" and backslash-escaped segments; returns its unquoted text. */
+function readToken(s: string, i: number): [string, number] {
+  while (i < s.length && /\s/.test(s[i]!)) i++;
+  let tok = "";
+  while (i < s.length) {
+    const c = s[i]!;
+    if (/\s/.test(c)) break;
+    if (c === "\\") {
+      if (i + 1 >= s.length) { i++; break; }
+      if (s[i + 1] !== "\n") tok += s[i + 1]; // backslash-newline is a line continuation
+      i += 2;
+    } else if (c === "'") {
+      const end = s.indexOf("'", i + 1);
+      tok += s.slice(i + 1, end < 0 ? s.length : end);
+      i = end < 0 ? s.length : end + 1;
+    } else if (c === '"') {
+      for (i++; i < s.length && s[i] !== '"'; i++) {
+        if (s[i] === "\\" && i + 1 < s.length) i++;
+        tok += s[i];
+      }
+      i++;
+    } else {
+      tok += c;
+      i++;
+    }
+  }
+  return [tok, i];
+}
+function hasGitHistory(command: string): boolean {
+  const git = /\bgit\b/gi;
+  for (let m = git.exec(command); m; m = git.exec(command)) {
+    let i = m.index + m[0].length;
+    for (;;) {
+      const [tok, next] = readToken(command, i);
+      if (!tok) break;
+      i = next;
+      if (tok === "--version" || tok === "--help" || tok === "-v" || tok === "-h") break;
+      if (!tok.startsWith("-")) {
+        if (GIT_HISTORY.has(tok.toLowerCase())) return true;
+        break;
+      }
+      const eq = tok.indexOf("=");
+      const name = eq < 0 ? tok : tok.slice(0, eq);
+      // -C/-c and the listed long options take a separate value; anything with = has it attached.
+      if (eq < 0 && (name === "-C" || name === "-c" || GIT_VALUE_OPTS.has(name))) i = readToken(command, i)[1];
+    }
+  }
+  return false;
+}
 // A single pipe (not `||`) into a shell or scripting interpreter runs whatever the left side prints,
 // whatever fetched it, so every source is held. Publishing is irreversible, so all package managers are.
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|(?<!\|)\|(?!\|)\s*(?:sudo\s+)?(?:\S*\/)?(?:(?:ba|z|da|a|k)?sh|python[0-9.]*|node|deno|bun|perl|ruby|php)\b|\b(npm|pnpm|yarn|bun)\s+publish\b/;
@@ -1410,7 +1468,7 @@ export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 
 export function classify(command: string): Classified {
   const inner = unwrap(command);
-  if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
+  if (hasGitHistory(command) || hasGitHistory(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
   if (outsideWrite(command) || outsideWrite(inner))
     return { block: "the command writes outside the project folder" };

@@ -162,6 +162,8 @@ export interface Graph {
   edges: GraphEdge[];
   /** At most one per kind, at most 2 total. Absent means no services (old graphs stay valid). */
   services?: GraphService[];
+  /** Graph-level verify commands run on the combined result before a milestone merge. Absent on old graphs. */
+  verify?: string[];
   /** Extensions this graph's ext: kinds/tools come from. Stamped at Apply. */
   extensions?: GraphExtensionPin[];
 }

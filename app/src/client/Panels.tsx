@@ -26,6 +26,7 @@ import { ContainerView, PrChip } from "./ContainerView.tsx";
 import { HtmlPreview } from "./HtmlPreview.tsx";
 import { containerShortName, effectiveIsolation } from "./container.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
+import type { MergeReadiness } from "../shared/readiness.ts";
 
 const errText = (e: unknown): string => humanError(e);
 
@@ -1053,6 +1054,27 @@ function MilestoneResult({ live }: { live: LiveNode | null }) {
   </div>;
 }
 
+/** Merge readiness of a milestone: each upstream node's check, acceptance, findings and conflicts. */
+function MergeReadinessCard({ readiness }: { readiness: MergeReadiness }) {
+  const state = readiness.overridden ? "overridden" : readiness.blocked ? "blocked" : "ready";
+  return <div className="card kind-result">
+    <div className="chead"><I.Shield /><h4>Merge readiness</h4><span className="cmeta">{state}</span></div>
+    <div className="cbody">
+      {readiness.items.length === 0
+        ? <div>No upstream nodes.</div>
+        : <ul>
+          {readiness.items.map((i) => <li key={i.id}>
+            <code>{i.title || i.id}</code>{" "}
+            <span className="cmeta">{i.status} · {i.reviewed ? "accepted" : "not accepted"} · check {i.check} · {i.findings ?? 0} findings{i.conflicts?.length ? ` · conflicts ${i.conflicts.join(", ")}` : ""}</span>
+            {!i.verified && <div>{i.reasons.join("; ")}</div>}
+          </li>)}
+        </ul>}
+      {readiness.verify.length > 0 && <div><b>Verify suite:</b> <code>{readiness.verify.join(" && ")}</code></div>}
+      {readiness.override && <div>Overridden {readiness.override.at}: {readiness.override.reason}</div>}
+    </div>
+  </div>;
+}
+
 /**
  * Live per-lane diff (committed + uncommitted tracked changes vs the lane's parent branch).
  * Fetches on mount/Refresh and polls every 4 s while the node runs.
@@ -1135,13 +1157,15 @@ const NODE_TABS: { id: NodePanelTab; label: string }[] = [
  * Node chat. The header shows the node's model: editable (auto = graph default) for waiting/failed nodes,
  * read-only (node.model ?? graph.defaultModel) otherwise. A change calls client.setNodeModel, then `onAction`.
  */
-export function NodePanel({ client, graph, node, status, live, graphPr, providerCooldowns, inbox, onAction, onBack, onDismissToCanvas, onAnnounce, onRunGraph, onOpenSettings, readOnly = false, graphRunning, graphKey, hidden = false }: {
+export function NodePanel({ client, graph, node, status, live, graphPr, readiness, providerCooldowns, inbox, onAction, onBack, onDismissToCanvas, onAnnounce, onRunGraph, onOpenSettings, readOnly = false, graphRunning, graphKey, hidden = false }: {
   client: ProjectApi;
   graph: Graph; node: GraphNode; status: RunNodeStatus; live: (LiveNode & LiveConditionFields) | null;
   readOnly?: boolean;
   /** The whole graph is running: hide Edit (an already-open editor still relies on the server 409 backstop). */
   graphRunning?: boolean;
   graphPr?: GraphPrInfo;
+  /** Merge readiness of a milestone (upstream checks, review, findings, conflicts). */
+  readiness?: MergeReadiness;
   /** Active per-provider quota cooldown ends (ISO), keyed by model ref. */
   providerCooldowns?: Record<string, string>;
   inbox: LiveInboxItem[]; onAction: () => void; onBack: () => void;
@@ -1403,7 +1427,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     </>;
   } else if (held) {
     composer = <div className="card attn">
-      <div className="chead"><I.Shield /><h4>{held.reason === "graph PR merge" ? "Wants to merge the graph PR" : "Wants to run a command"}</h4></div>
+      <div className="chead"><I.Shield /><h4>{held.reason === "graph PR merge" ? "Wants to merge the graph PR" : held.reason === "merge readiness" ? "Merge blocked by unverified nodes" : "Wants to run a command"}</h4></div>
       <pre className="cmd"><code>{held.text}</code></pre>
       <div className="cactions">
         <button className="primary sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, held.node, held.taskId!, true))}>Allow once</button>
@@ -1559,6 +1583,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           {isCondition && <ConditionResult node={node} live={live} />}
           {nodeKind(node) === "join" && <JoinResult node={node} live={live} />}
           {nodeKind(node) === "milestone" && <MilestoneResult live={live} />}
+          {nodeKind(node) === "milestone" && readiness && <MergeReadinessCard readiness={readiness} />}
           {legacyCommand && <LegacyTaskDetails node={node} live={live} />}
           {status === "skipped" && <SkippedNote />}
           {hasSession ? <>

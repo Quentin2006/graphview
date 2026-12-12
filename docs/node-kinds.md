@@ -7,10 +7,12 @@
 ### Graph root
 
 ```jsonc
-{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "services": Service[]?, "nodes": Node[], "edges": Edge[] }
+{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "services": Service[]?, "verify": string[]?, "nodes": Node[], "edges": Edge[] }
 ```
 
 `services` declares seeded sidecars (`{ "kind": "postgres" | "redis", "seed"?: string }`, at most one per kind and 2 total). A `seed` is a repo-relative literal file path (no glob or directory; `.sql` for postgres). Services need at least one container agent or join and are rejected on host nodes.
+
+`verify` is an optional list of up to 20 shell commands (each non-empty, at most 500 characters) run once on the combined graph result before a milestone merge, after the milestone reviewed it. They run in the same ephemeral networkless check container as the milestone's `output.check` (with the same host-fallback gate). A failing command fails the milestone with `Graph verify failed` and nothing is merged. Old graphs without `verify` load unchanged.
 
 A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate.ts` ships at [`docs/schemas/graph.schema.json`](schemas/graph.schema.json). Paste `"$schema": "../../docs/schemas/graph.schema.json"` (relative to `.graph/<name>/graph.json`) at the top of a hand-edited `graph.json` for editor autocomplete; the app ignores the extra field — `checkShape` rejects unknown fields inside mounts, conditions, routes and egress, and rejects every global Run-setting name on a graph or node. Node `isolation`, `mounts` and `egress` are real fields (see the table below); edges have no egress/network field. Graph-wide rules (cycles, fork/join closure, upstream-produced inputs, overlapping parallel outputs, route/edge matching) are not expressible in JSON Schema and remain `validateGraph`'s job.
 
@@ -224,9 +226,10 @@ When `maxAttempts` reached: node stops with `needs-user` status, desktop notific
 
 1. Upstream and ungated work reaches `done` or `skipped`. Nodes gated by milestones can still be waiting.
 2. The milestone starts a visible conversation with the full `gv/<graph>/main` diff against the base. It submits an `approve` or `changes` verdict with its summary.
-3. On approve: the engine opens or updates the single graph PR. If `mergeNeedsApproval` is on, merge waits in the inbox. A later milestone opens a new PR once the previous one has merged.
-4. On changes: milestone raised **once** with feedback; never re-reviewed on unchanged diff.
-5. Before opening PR, engine checks whether remote base has commits the graph branch lacks; if so, **raises** instead of attempting unmergeable PR.
+3. On approve: the engine runs the graph `verify` suite (if any), then opens or updates the single graph PR. If `mergeNeedsApproval` is on, merge waits in the inbox. A later milestone opens a new PR once the previous one has merged.
+4. Before the merge, the engine computes **merge readiness** for every upstream node: unfinished nodes, checks that never ran or failed, merge conflicts, and unresolved inbox findings block it. A blocked merge parks in the inbox with the details; the user may override explicitly, and the override (node, blocked-set fingerprint, time, reason) is logged in the run record. The milestone panel shows the same readiness list.
+5. On changes: milestone raised **once** with feedback; never re-reviewed on unchanged diff.
+6. Before opening PR, engine checks whether remote base has commits the graph branch lacks; if so, **raises** instead of attempting unmergeable PR.
 
 Retry/pause/abort of milestone leaves it **restartable** — no persisted `waiting-for-verdict` state.
 

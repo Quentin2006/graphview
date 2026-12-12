@@ -987,3 +987,82 @@ async function seedParkedLoop(dir: string): Promise<number> {
     await storage.close(BACKGROUND_CONTEXT).catch(() => {});
   }
 }
+
+/** Seed an unresolved inbox finding for `node` before the engine owns the run storage. */
+async function seedUnresolvedFinding(nodeId: string): Promise<void> {
+  mkdirSync(fixture.dataDir, { recursive: true });
+  const { models } = directiveModels();
+  const storage = await openNodeSqliteStorage(join(fixture.dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(RunDoc, "delivery", "delivery") as any;
+      doc.inbox = [{ id: "seed-finding", kind: "question", node: nodeId, conversationId: 0, taskId: null,
+        text: "seeded unresolved finding", resolved: false }];
+    }, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
+
+it("blocks a milestone merge while an upstream node is unverified, and logs the override", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(withReview());
+  await seedUnresolvedFinding("a");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.reason).toBe("merge readiness");
+  expect(held.text).toContain("Merge blocked");
+  expect(held.text).toContain("- a:");
+  // Not merged yet: the graph branch holds a.txt, the checkout does not.
+  expect(existsSync(join(fixture.repo, "a.txt"))).toBe(false);
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(run.readinessOverrides).toHaveLength(1);
+  expect(run.readinessOverrides![0]).toMatchObject({ node: "m", reason: "user override at the merge gate" });
+  expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+}, 30_000);
+
+it("keeps the milestone merge blocked when the user denies the readiness override", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(withReview());
+  await seedUnresolvedFinding("a");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, false);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("held");
+  expect(run.readinessOverrides ?? []).toEqual([]);
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({ reason: "merge-denied" });
+  expect(existsSync(join(fixture.repo, "a.txt"))).toBe(false);
+}, 30_000);
+
+it("runs the graph-level verify suite on the combined result before the merge", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture({ ...withReview(), verify: ["echo verify-ran"] });
+  await fixture.open();
+  await fixture.start();
+  expect((await fixture.done()).nodes.m.status).toBe("done");
+  expect(fixture.podman.execs.some((e) => e.join(" ").includes("echo verify-ran"))).toBe(true);
+  expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+}, 30_000);
+
+it("fails the milestone when the graph-level verify suite fails", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  fixture = deliveryFixture({ ...withReview(), verify: ["grep -qx 'visible diff' a.txt && false"] });
+  // Host fallback: the fake container runtime cannot execute commands, and the host run needs its own gate.
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("held");
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({ reason: "check-failed", text: expect.stringContaining("Graph verify failed") });
+  expect(existsSync(join(fixture.repo, "a.txt"))).toBe(false);
+}, 30_000);

@@ -24,6 +24,7 @@ import type {
   NodeRunRec, RunDocState,
 } from "./run.ts";
 import { runSettings } from "./settings.ts";
+import { mergeReadiness, readinessSummary, type ReadinessNode } from "../../shared/readiness.ts";
 import type { Materialization } from "./fingerprint.ts";
 
 /** What a core returns: the text to hand back to the model, or the signal keys to park on. */
@@ -301,44 +302,49 @@ export class NodeToolService {
     // Container nodes have no command gate and no graph lock; checks run inside the lane container.
     // Milestone checks run in an ephemeral container, but fall back to the host only through this
     // same gate (below), so they always take it.
-    if (node.output.check && (isolation !== "container" || rec.kind === "milestone")) {
-      const cls = classify(node.output.check);
-      if (cls.block) return holdCheck(`Check command blocked: ${cls.block} (${node.output.check})`);
-      if (cls.hold) {
-        const suffix = checkGateSuffix(node.output.check);
-        const key = `held-check.${api.taskId}.${suffix}`;
-        const state = await api.readSignal(GateDecision, key, context);
-        if (state?.kind === "value" && !state.value.allow) return holdCheck(`The user denied the check command: ${node.output.check}`);
-        if (state === undefined) {
-          let reviewerAllowed = false;
-          if (isolationSettings().hostReview === "auto") {
-            const verdict = await autoReviewHost({
-              graph: name, node: where.node, command: node.output.check,
-              cwd: rec.workspaceDir ?? projectDir,
-              verdict: "hold", reason: "risky check command",
-              transcriptTail: await transcriptTail(Number(api.conversationId)),
-              signal: context.abortSignal, parentConversationId: Number(api.conversationId),
-            });
-            if (verdict?.decision === "allow") {
-              await recordHostReviewAllow(name, where.node, node.output.check, verdict.reason);
-              await signalGateAllow(api, key, context);
-              reviewerAllowed = true;
-            } else if (verdict?.decision === "deny") {
-              return holdCheck(`Auto-review denied the check command: ${verdict.reason} (${node.output.check})`);
-            }
-            // No verdict (timeout/error): fall through to the user held gate below, never auto-allow.
-          }
-          if (!reviewerAllowed) {
-            await api.commit(async (tx) => {
-              const doc = await runDoc(tx, name);
-              pushInbox(doc, {
-                id: `held-check-${api.taskId}-${suffix}`, kind: "held", node: where.node,
-                conversationId: Number(api.conversationId), taskId: Number(api.taskId),
-                text: node.output.check!, reason: "risky check command", resolved: false,
+    // A milestone also gates the graph-level verify suite here, before either runs below.
+    const gatedChecks = [node.output.check, ...(rec.kind === "milestone" ? graph.verify ?? [] : [])]
+      .filter((c): c is string => !!c?.trim());
+    if (gatedChecks.length && (isolation !== "container" || rec.kind === "milestone")) {
+      for (const command of gatedChecks) {
+        const cls = classify(command);
+        if (cls.block) return holdCheck(`Check command blocked: ${cls.block} (${command})`);
+        if (cls.hold) {
+          const suffix = checkGateSuffix(command);
+          const key = `held-check.${api.taskId}.${suffix}`;
+          const state = await api.readSignal(GateDecision, key, context);
+          if (state?.kind === "value" && !state.value.allow) return holdCheck(`The user denied the check command: ${command}`);
+          if (state === undefined) {
+            let reviewerAllowed = false;
+            if (isolationSettings().hostReview === "auto") {
+              const verdict = await autoReviewHost({
+                graph: name, node: where.node, command,
+                cwd: rec.workspaceDir ?? projectDir,
+                verdict: "hold", reason: "risky check command",
+                transcriptTail: await transcriptTail(Number(api.conversationId)),
+                signal: context.abortSignal, parentConversationId: Number(api.conversationId),
               });
-            }, context);
-            this.host.fireHeld(name, where.node, `held-check-${api.taskId}-${suffix}`, node.output.check!, Number(api.taskId));
-            return park([GateDecision.key(key)]);
+              if (verdict?.decision === "allow") {
+                await recordHostReviewAllow(name, where.node, command, verdict.reason);
+                await signalGateAllow(api, key, context);
+                reviewerAllowed = true;
+              } else if (verdict?.decision === "deny") {
+                return holdCheck(`Auto-review denied the check command: ${verdict.reason} (${command})`);
+              }
+              // No verdict (timeout/error): fall through to the user held gate below, never auto-allow.
+            }
+            if (!reviewerAllowed) {
+              await api.commit(async (tx) => {
+                const doc = await runDoc(tx, name);
+                pushInbox(doc, {
+                  id: `held-check-${api.taskId}-${suffix}`, kind: "held", node: where.node,
+                  conversationId: Number(api.conversationId), taskId: Number(api.taskId),
+                  text: command, reason: "risky check command", resolved: false,
+                });
+              }, context);
+              this.host.fireHeld(name, where.node, `held-check-${api.taskId}-${suffix}`, command, Number(api.taskId));
+              return park([GateDecision.key(key)]);
+            }
           }
         }
       }
@@ -485,37 +491,39 @@ export class NodeToolService {
         return text("Submit files: [], a summary and a verdict of approve or changes.", true);
       if (verdict === "changes" && !citedClauses(String(args.summary)).length)
         return text("A changes verdict must cite a review contract clause in its summary, e.g. \"C3: the retry path has no test\".", true);
-      if (node.output.check) {
+      if (gatedChecks.length) {
         const held = await lockFor(name).acquire(Number(api.taskId), "lock.submit", context);
         if (!held.granted) return park([Grant.key(held.key)]);
         try {
-          let result = await trackCheck(Number(api.conversationId), runMilestoneCheck(node.output.check, reviewed.head, context.abortSignal,
-            { graph: name, node: where.node, dockerfileRefs: [reviewed.head, reviewed.base] }));
-          if (result.containerUnavailable !== undefined) {
-            // Fail closed: candidate code must not run on the host because Podman/a container
-            // happened to be unavailable. The host fallback has its OWN gate: a risky-check
-            // Allow above (user or auto-reviewer) never counts as consent for the host run.
-            const suffix = checkGateSuffix(node.output.check);
-            const key = `held-check-host.${api.taskId}.${suffix}`;
-            const state = await api.readSignal(GateDecision, key, context);
-            if (state?.kind === "value" && !state.value.allow)
-              return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
-            if (state === undefined) {
-              await api.commit(async (tx) => {
-                const doc = await runDoc(tx, name);
-                pushInbox(doc, {
-                  id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
-                  conversationId: Number(api.conversationId), taskId: Number(api.taskId),
-                  text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
-                });
-              }, context);
-              this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, node.output.check!, Number(api.taskId));
-              return park([GateDecision.key(key)]);
+          for (const command of gatedChecks) {
+            let result = await trackCheck(Number(api.conversationId), runMilestoneCheck(command, reviewed.head, context.abortSignal,
+              { graph: name, node: where.node, dockerfileRefs: [reviewed.head, reviewed.base] }));
+            if (result.containerUnavailable !== undefined) {
+              // Fail closed: candidate code must not run on the host because Podman/a container
+              // happened to be unavailable. The host fallback has its OWN gate: a risky-check
+              // Allow above (user or auto-reviewer) never counts as consent for the host run.
+              const suffix = checkGateSuffix(command);
+              const key = `held-check-host.${api.taskId}.${suffix}`;
+              const state = await api.readSignal(GateDecision, key, context);
+              if (state?.kind === "value" && !state.value.allow)
+                return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${command}`);
+              if (state === undefined) {
+                await api.commit(async (tx) => {
+                  const doc = await runDoc(tx, name);
+                  pushInbox(doc, {
+                    id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
+                    conversationId: Number(api.conversationId), taskId: Number(api.taskId),
+                    text: command, reason: "run milestone check on host (container unavailable)", resolved: false,
+                  });
+                }, context);
+                this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, command, Number(api.taskId));
+                return park([GateDecision.key(key)]);
+              }
+              result = await trackCheck(Number(api.conversationId), runMilestoneCheckOnHost(command, reviewed.head, context.abortSignal));
             }
-            result = await trackCheck(Number(api.conversationId), runMilestoneCheckOnHost(node.output.check, reviewed.head, context.abortSignal));
+            const failure = checkFailure(command, result);
+            if (failure) return failCheck(graph.verify?.includes(command) ? `Graph verify failed: ${failure}` : failure, result.groupAlive);
           }
-          const failure = checkFailure(node.output.check, result);
-          if (failure) return failCheck(failure, result.groupAlive);
         } finally {
           await lockFor(name).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
         }
@@ -537,6 +545,41 @@ export class NodeToolService {
       if (reviewed.head !== refs.sha || reviewed.base !== refs.baseSha)
         return hold("base-moved", "The graph or base changed during review. Retry the milestone to review the new diff.");
       if (verdict === "changes") return hold("changes-requested", summary || "The milestone requested changes.");
+
+      const readinessNodes: Record<string, ReadinessNode> = Object.fromEntries(graph.nodes.map((n): [string, ReadinessNode] => {
+        const r = doc.nodes[n.id];
+        return [n.id, {
+          id: n.id, title: n.title, status: r?.status ?? "waiting", hasCheck: !!n.output.check,
+          failure: r?.failure ?? null, checkFailures: r?.checkFailures ?? 0,
+          conflicts: [...(doc.joins[n.id]?.conflicts ?? []), ...(r?.mergeConflict?.files ?? [])],
+          findings: doc.inbox.filter((i) => i.node === n.id && !i.resolved).length,
+        }];
+      }));
+      const readiness = mergeReadiness(graph, where.node, readinessNodes, doc.readinessOverrides);
+      if (readiness.blocked && !readiness.overridden) {
+        // Fail closed: a milestone may not merge while an upstream node is unverified. The user can
+        // override once, and the override is logged with the exact blocked set it covered.
+        const readinessTaskId = Number(api.taskId);
+        const readinessKey = `held-readiness.${readinessTaskId}`;
+        const readinessDecision = await api.readSignal(GateDecision, readinessKey, context);
+        if (readinessDecision === undefined) {
+          const blockedText = readinessSummary(readiness);
+          await api.commit(async (tx) => {
+            const d = await runDoc(tx, name);
+            pushHeld(d, { id: `held-readiness-${readinessTaskId}`, node: where.node, conversationId: Number(api.conversationId),
+              taskId: readinessTaskId, text: blockedText, reason: "merge readiness" });
+          }, context);
+          this.host.fireHeld(name, where.node, `held-readiness-${readinessTaskId}`, blockedText, readinessTaskId);
+          return park([GateDecision.key(readinessKey)]);
+        }
+        if (readinessDecision.kind !== "value" || !readinessDecision.value.allow)
+          return hold("merge-denied", "The user denied the merge: upstream nodes are unverified.");
+        await api.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          d.readinessOverrides = [...d.readinessOverrides, { node: where.node, fingerprint: readiness.fingerprint,
+            at: new Date().toISOString(), reason: "user override at the merge gate" }];
+        }, context);
+      }
 
       // The approval wait belongs to THIS durable tool task. A paused or aborted conversation
       // cannot leave a stored key that a later submission accidentally waits on.

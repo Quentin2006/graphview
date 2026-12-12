@@ -266,3 +266,25 @@ describe("node and Architect controls", () => {
     expect(panelStreamUrl("", false)).toBe("");
   });
 });
+
+describe("milestone merge readiness", () => {
+  it("lists upstream blockers and the graph verify suite", () => {
+    const m: GraphNode = { id: "m", title: "Ship", kind: "milestone", prompt: "", input: { files: [] }, output: { files: [], summary: true } };
+    const readiness = {
+      node: "m", blocked: true, overridden: false, fingerprint: "a:not finished (waiting)",
+      verify: ["npm test"],
+      items: [{ id: "a", title: "Build", status: "waiting" as const, hasCheck: true, check: "not-run" as const,
+        reviewed: false, verified: false, reasons: ["not finished (waiting)", "check has not run"] }],
+    };
+    const html = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph: { ...graph, nodes: [m] }, node: m, status: "waiting", live: null, readiness,
+      inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(html).toContain("Merge readiness");
+    expect(html).toContain("blocked");
+    expect(html).toContain("Build");
+    expect(html).toContain("not finished (waiting)");
+    expect(html).toContain("Verify suite:");
+    expect(html).toContain("npm test");
+  });
+});

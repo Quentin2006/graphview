@@ -75,8 +75,21 @@ describe("boot project precedence", () => {
     } finally { window.history.replaceState(null, "", "/"); }
   });
 
+  it("does not carry another project's saved graph into a project-only deep link", async () => {
+    localStorage.setItem("graphview:current", JSON.stringify({ projectId: "plast", name: "old-graph" }));
+    window.history.replaceState(null, "", "/?project=pdef");
+    try {
+      await render();
+      expect(graphFetches).not.toContain("pdef/old-graph");
+      expect(graphFetches).not.toContain("plast/old-graph");
+      expect(graphFetches.length).toBeGreaterThan(0);
+      expect(graphFetches.every((k) => k.startsWith("pdef/"))).toBe(true);
+    } finally { window.history.replaceState(null, "", "/"); }
+  });
+
   it("falls back to the default project when nothing was saved", async () => {
     await render();
+    expect(graphFetches.length).toBeGreaterThan(0);
     expect(graphFetches.every((k) => k.startsWith("pdef/"))).toBe(true);
   });
 });

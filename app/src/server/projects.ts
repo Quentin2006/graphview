@@ -1,6 +1,6 @@
 // Registry of the projects this server can serve, plus one lazily created engine per project.
 // The default project is always present and never persisted; extra ones live in <configDir>/projects.json.
-import { realpath, stat, lstat, mkdir, writeFile, rm } from "node:fs/promises";
+import { realpath, stat, mkdir, writeFile, rm } from "node:fs/promises";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
@@ -181,8 +181,6 @@ export function createProjects(opts: ProjectsOptions): Projects {
     const realParent = await realpath(parent).catch(() => null);
     return realParent && await isDir(realParent) ? join(realParent, name) : null;
   };
-
-  const targetExists = async (path: string) => await lstat(path).then(() => true, () => false);
 
   // create/clone run one at a time: their mkdir-then-check section races otherwise, and a failure must never
   // remove a directory another request made.

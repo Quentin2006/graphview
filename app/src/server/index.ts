@@ -2,8 +2,8 @@ import { serve } from "@hono/node-server";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app.ts";
-import { createEditGraphHandler, createProposeHandler, listArchitects, readArchitect } from "./architect.ts";
-import { createEngine } from "./engine/engine.ts";
+import { createEditGraphHandler, createProposeHandler, ensureSubgraphArchitect, listArchitectNames, listArchitects, listChildArchitects, readArchitect, readChildArchitect } from "./architect.ts";
+import { createEngine, type Engine } from "./engine/engine.ts";
 import { SkillStore } from "./skills.ts";
 import { LibraryStore } from "./library.ts";
 import { AutomationService } from "./automations.ts";
@@ -16,6 +16,7 @@ import { TokenStore } from "./api-tokens.ts";
 import { registerDirectiveModels } from "./engine/directive-model.ts";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { GlobalScheduler } from "./engine/scheduler.ts";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 // The default project: PROJECT_DIR if set, otherwise the directory Graphview was started in.
@@ -43,14 +44,18 @@ const demoArchitect = (ctx: { messages: Message[] }) => {
 };
 const { models, store, settings, modelsStore } = createGraphviewModels();
 registerDirectiveModels(models, demoMode, demoArchitect);
+const scheduler = new GlobalScheduler();
+settings.onRunSettingsChanged(() => scheduler.wakeAll());
 const defaultModel = await settings.resolveArchitectModel().catch(() => undefined);
 if (!defaultModel) console.log("[graphview] no model configured yet: open Settings in the browser to sign in");
 const skills = new SkillStore();
 const library = new LibraryStore();
+let engineRef: Engine | undefined;
 const engine = await createEngine({
   projectDir,
   models,
   settings,
+  scheduler,
   skills,
   library,
   onPropose: createProposeHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, settings, skills }),
@@ -58,10 +63,19 @@ const engine = await createEngine({
   onSaveLibraryEntry: createSaveLibraryEntryHandler(projectDir, library, skills),
   graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,
   conversationOfGraph: async (name) => (await readArchitect(projectDir, name))?.conversationId ?? null,
+  conversationOfSubgraph: async (name, node) => (await readChildArchitect(projectDir, name, node).catch(() => null))?.conversationId ?? null,
+  ensureSubgraphArchitect: async (name, node) => engineRef ? (await ensureSubgraphArchitect(projectDir, name, node, engineRef))?.conversationId ?? null : null,
+  subgraphOfConversation: async (id) => {
+    for (const name of await listArchitectNames(projectDir)) {
+      for (const [node, meta] of await listChildArchitects(projectDir, name)) if (meta.conversationId === id) return { graph: name, node };
+    }
+    return null;
+  },
   onEditGraph: createEditGraphHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, skills, ...(settings ? { settings } : {}) }),
 });
+engineRef = engine;
 
-const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, skills, library });
+const projects = createProjects({ defaultProjectDir: projectDir, models, settings, scheduler, defaultEngine: engine, skills, library });
 
 // One automation service for the whole server; the engine of a project is resolved lazily through
 // the projects registry (projects.get() creates a non-default project's engine on first use, which
@@ -91,7 +105,7 @@ const app = createApp({
   skills,
   library,
   automations,
-  settings: { models, store, settings, modelsStore },
+  settings: { models, store, settings, modelsStore, scheduler },
   remote,
   tokens,
 });

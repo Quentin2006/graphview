@@ -24,6 +24,7 @@ import type {
   NodeRunRec, RunDocState,
 } from "./run.ts";
 import { runSettings } from "./settings.ts";
+import type { Materialization } from "./fingerprint.ts";
 
 /** What a core returns: the text to hand back to the model, or the signal keys to park on. */
 export type ToolResult = { text: string; isError?: boolean } | { park: unknown[] };
@@ -98,7 +99,11 @@ export interface NodeToolHost {
   /** Point a node record at another conversation, releasing the roots of the one it leaves. */
   reuseConversation(r: { conversationId: number | null }, next: number | null): void;
   recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold?: boolean): Promise<void>;
-  markDone(doc: RunDocState, nodeId: string, summary: string, files: string[]): void;
+  markDone(doc: RunDocState, nodeId: string, summary: string, files: string[], materialization?: Materialization | null): void;
+  /** Provenance record for an accepted result; optional so hosts without fingerprints still work. */
+  materializationFor?(name: string, nodeId: string, part: {
+    summary: string; files: string[]; route?: string | null; routeReason?: string | null; picked?: string | null;
+  }): Promise<Materialization | null>;
   pushInbox(doc: RunDocState, item: InboxRec): void;
   pushHeld(doc: RunDocState, item: Omit<InboxRec, "kind" | "resolved">): void;
   /** Canonical push for a held approval item (design _11 PR2): claimed and dispatched, never throws. */
@@ -245,7 +250,7 @@ export class NodeToolService {
       applyJoinBranches, autoReviewHost, checkFailure, checkGateSuffix, checkTimeoutMs, classify,
       commitResolverTree, completeMilestone, contains, execForNode, fetchRemoteBase, fireLifecycleHook,
       graphBranchOf, graphPrInfo, headRef, isolationSettings, joinHeads, legacyHostTests,
-      lockFor, markDone, mergeGraphHead, milestoneRefs, movedBase, nap,
+      lockFor, markDone, mergeGraphHead, milestoneRefs, movedBase, nap, materializationFor,
       nodeIsolation, normalizeNodeUsage, plain, pushHeld, pushInbox, raiseNode,
       recUsageView, recordCheckFailure, recordFailure, recordHostReviewAllow, requestedNodeAborts, resolverStatus,
       reuseConversation,
@@ -667,10 +672,11 @@ export class NodeToolService {
         return text(`${accepted.error}\n${retrying ? "Graphview restarts the node automatically. " : ""}Stop here.`, true);
       }
       await recordResolvedJoin?.();
+      const materialization = await materializationFor?.(name, where.node, { summary: String(args.summary), files });
       await api.commit(async (tx) => {
         const d = await runDoc(tx, name);
         if (d.nodes[where.node]?.status !== "running" || d.nodes[where.node]?.seq !== rec.seq) return;
-        markDone(d, where.node, args.summary, files);
+        markDone(d, where.node, args.summary, files, materialization ?? null);
       }, context);
       await fireLifecycleHook("node_done", name, where.node);
       // The conversation can settle before the scheduler finishes registering its wait signal.

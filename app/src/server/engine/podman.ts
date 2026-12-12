@@ -470,7 +470,8 @@ const PROTECTED_MOUNT_DIRS = [
   "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/var", "/home", "/root",
 ] as const;
 
-const insideOrEqual = (root: string, p: string): boolean => p === root || p.startsWith(root + sep);
+// A root that already ends in the separator ("/", "C:\\") must not get a second one: "//" matches nothing.
+const insideOrEqual = (root: string, p: string): boolean => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
 
 export type CanonicalMountsResult =
   | { ok: true; mounts: NodeMount[] }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import { NODE_W } from "./layout.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
+import { readinessFromRun } from "../shared/readiness.ts";
 import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { backEdges, validateGraph } from "../shared/validate.ts";
@@ -2243,6 +2244,7 @@ export function App() {
             <NodePanel key={projectId + graph.name + nodeForPanel.id} client={client} graph={graph} node={nodeForPanel} readOnly={!!legacy} graphRunning={graphRunning} status={statuses[nodeForPanel.id]!}
               graphKey={curKey ?? undefined} hidden={activeTab !== "node"}
               live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} providerCooldowns={effLive?.providerCooldowns} inbox={panelInbox(nodeForPanel, graph, inbox)}
+              readiness={nodeForPanel.kind === "milestone" ? readinessFromRun(graph, effLive, nodeForPanel.id) : undefined}
               onAction={() => void refresh()} onBack={() => select({ type: "architect" })} onDismissToCanvas={() => setPhoneView("canvas")} onAnnounce={announce} onRunGraph={() => void toggleRun()}
               onOpenSettings={(tab, invoker) => openSettings(tab, invoker)} />
           )}

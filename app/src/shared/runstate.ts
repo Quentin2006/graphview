@@ -2,6 +2,7 @@
 
 import type { NodeKind, ServiceKind } from "./types.ts";
 import type { NodeOrigin, RunLineage } from "./lineage.ts";
+import type { ReadinessOverride } from "./readiness.ts";
 
 export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held" | "needs-user";
 export type GraphStatus = "draft" | "running" | "paused" | "done" | "attention" | "finished";
@@ -116,7 +117,7 @@ export interface LiveNode {
   picked?: string;
   /** Join: branches merged into the parent workspace. */
   mergedBranches?: string[];
-  /** Join: branches whose merge conflicted and was handed to the resolver agent. */
+  /** Join: files whose merge conflicted and await the resolver; cleared when the join completes. */
   conflicts?: string[];
   /** Transient model-error resumes used in the current attempt. */
   resumes?: number;
@@ -247,6 +248,8 @@ export interface LiveRunState {
   lanes?: Record<string, LaneInfo>;
   /** Notes added by the engine (uncommitted changes left out, container port recreate, image rebuild, ...). */
   notes?: string[];
+  /** User overrides of blocked milestone merges (logged with the readiness fingerprint they covered). */
+  readinessOverrides?: ReadinessOverride[];
   /** When the graph was finished, and the status it had before finishing. */
   finishedAt?: string;
   previousStatus?: GraphStatus;

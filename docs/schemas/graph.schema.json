@@ -22,6 +22,12 @@
       "items": { "$ref": "#/$defs/extensionPin" },
       "description": "Extensions this graph's ext: kinds and tools come from, pinned by manifest digest (stamped at Apply)."
     },
+    "verify": {
+      "type": "array",
+      "maxItems": 20,
+      "items": { "type": "string", "minLength": 1, "maxLength": 500 },
+      "description": "Graph-level verify commands, run once on the combined result before a milestone merge."
+    },
     "nodes": { "type": "array", "items": { "$ref": "#/$defs/node" } },
     "edges": { "type": "array", "items": { "$ref": "#/$defs/edge" } }
   },

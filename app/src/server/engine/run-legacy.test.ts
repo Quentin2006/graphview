@@ -134,6 +134,47 @@ describe("legacy run docs", () => {
     expect(partial.nodeProposals).toHaveLength(1);
   });
 
+  it("normalizes readinessOverrides: missing becomes [], malformed entries are dropped", () => {
+    const base = {
+      runTaskId: 1, status: "running" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {},
+      pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null,
+      baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [],
+    };
+    expect(normalizeRunDoc(base)!.readinessOverrides).toEqual([]);
+    const good = { node: "m", fingerprint: "fp", at: "2026-01-01T00:00:00.000Z", reason: "override" };
+    const doc = normalizeRunDoc({ ...base, readinessOverrides: [good, null, "x", { node: "m" }, { ...good, at: 3 }] } as any)!;
+    expect(doc.readinessOverrides).toEqual([good]);
+    expect(normalizeRunDoc({ ...base, readinessOverrides: "nope" } as any)!.readinessOverrides).toEqual([]);
+  });
+
+  it("migrates readinessOverrides once at startup: missing field becomes [] in the stored doc", async () => {
+    mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
+    writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify(graph, null, 2));
+    await seedLegacyDoc(graph.name);
+    // Strip the field the way a pre-v4 doc would not have it, then start the engine.
+    const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+    const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+    try {
+      await harness.commit(async (tx) => {
+        const doc = await tx.doc(RunDoc, graph.name, graph.name) as any;
+        delete doc.readinessOverrides;
+        delete doc.schemaVersion;
+      }, BACKGROUND_CONTEXT);
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+      await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+    }
+    await startEngine();
+    const migrated = await storedDoc(graph.name);
+    expect(migrated.schemaVersion).toBeGreaterThan(0);
+    expect(migrated.readinessOverrides).toEqual([]);
+    // The upgrade is once-only: a later action-only commit does not re-normalize nodes.
+    resetRunDocNormalizedNodesForTests();
+    await engine!.run.recordAction(graph.name, { tool: "test", title: "test action", reasoning: "", details: "" });
+    expect(runDocNormalizedNodesForTests()).toBe(0);
+    expect((await storedDoc(graph.name)).readinessOverrides).toEqual([]);
+  });
+
   it("runView and GET /api/graphs see an old done run; a never-run graph stays draft", async () => {
     mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
     writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));

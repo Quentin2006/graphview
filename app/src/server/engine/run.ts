@@ -41,6 +41,7 @@ import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./it
 import { formatModel, parseModel, type ModelRef } from "./settings.ts";
 import { readJson, canonical } from "../fsutil.ts";
 import { redactSecrets } from "../export.ts";
+import type { ReadinessOverride } from "../../shared/readiness.ts";
 import type { SkillStore } from "../skills.ts";
 import type { KnowledgeStore } from "../knowledge.ts";
 import { knowledgeSection } from "../../shared/knowledge.ts";
@@ -508,6 +509,8 @@ export type RunDocState = {
   providerCooldowns: Record<string, string>;
   /** Canonical push-event ids already claimed for dispatch (event id → ISO), the PR2 dedupe ledger. */
   notifiedKeys?: Record<string, string>;
+  /** User overrides of blocked milestone merges, logged with the readiness fingerprint they covered. */
+  readinessOverrides: ReadinessOverride[];
   subgraphs?: Record<string, { prefix: string; depth: number; exits: string[]; nodes: string[] }>;
 };
 
@@ -529,11 +532,11 @@ export type NodeProposalRec = {
 };
 
 /** Current stored RunDoc shape. Bump when normalizeRunDoc learns a default so old docs are upgraded exactly once. */
-const RUN_DOC_SCHEMA = 3;
+const RUN_DOC_SCHEMA = 4;
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {}, subgraphs: {} }),
+  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {}, readinessOverrides: [], subgraphs: {} }),
   checkpointWhen: () => false,
 });
 
@@ -858,6 +861,9 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     startedAt: typeof doc.startedAt === "string" ? doc.startedAt : null,
     providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
     notifiedKeys: Object.fromEntries(Object.entries(doc.notifiedKeys ?? {}).filter(([, v]) => typeof v === "string")),
+    readinessOverrides: Array.isArray(doc.readinessOverrides)
+      ? doc.readinessOverrides.filter((o) => o && typeof o.node === "string" && typeof o.fingerprint === "string" && typeof o.at === "string" && typeof o.reason === "string")
+      : [],
     subgraphs: doc.subgraphs ?? {},
   };
   pruneRunDocHistory(full);
@@ -4434,7 +4440,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       const current = d.nodes[node.id];
       const checks = current.evidence?.checks ?? [];
       current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && checks.at(-1)?.command === node.output.check && checks.at(-1)?.exitCode === 0)) };
-      d.joins[node.id] = plain(state);
+      // Clear historical conflicts with the done mark: remaining conflicts are reported
+      // via mergeConflict, and readiness must never block on a resolved join.
+      d.joins[node.id] = plain({ ...state, conflicts: [] });
       markDone(d, node.id, joinSummary(state), validated.files, materialization);
     }, ctx);
     await fireLifecycleHook("node_done", name, node.id);
@@ -6002,6 +6010,7 @@ Do the work now.`;
       ...(doc.graphPr ? { graphPr: doc.graphPr } : {}),
       ...(Object.keys(doc.lanes ?? {}).length ? { lanes: doc.lanes } : {}),
       ...(doc.notes?.length ? { notes: doc.notes } : {}),
+      ...(doc.readinessOverrides.length ? { readinessOverrides: doc.readinessOverrides } : {}),
       ...(doc.finishedAt ? { finishedAt: doc.finishedAt } : {}),
       ...(doc.previousStatus ? { previousStatus: doc.previousStatus } : {}),
       ...(doc.actions.length ? { actions: doc.actions } : {}),

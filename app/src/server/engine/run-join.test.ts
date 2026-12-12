@@ -217,7 +217,7 @@ setTimeout(() => process.exit(0), 30000);
     const v = await waitDone("g");
     expect(v.status).toBe("done");
     expect(v.nodes.join.status).toBe("done");
-    expect(v.nodes.join.conflicts).toEqual(["shared.txt"]);
+    expect(v.nodes.join.conflicts).toBeUndefined(); // resolved: historical conflicts cleared on completion
     expect(v.nodes.join.mergedBranches).toEqual(["left", "right"]);
     expect(v.nodes.join.conversationId).not.toBeNull();
     expect(readFileSync(join(dir, "shared.txt"), "utf8")).toBe("resolved");
@@ -398,7 +398,8 @@ it("resolves a fork conflict in the join lane and records both branches as ances
   try {
     await run.open(); await run.start();
     const done = await run.done();
-    expect(done.nodes.join).toMatchObject({ status: "done", conflicts: ["common.txt"], mergedBranches: ["left", "right"] });
+    expect(done.nodes.join).toMatchObject({ status: "done", mergedBranches: ["left", "right"] });
+    expect(done.nodes.join.conflicts).toBeUndefined(); // resolved: historical conflicts cleared on completion
     expect(done.nodes.join.conversationId).not.toBeNull();
     for (const branch of ["left", "right"]) expect(run.git(["merge-base", `gv/delivery/f/${branch}`, run.branch])).toBe(run.git(["rev-parse", `gv/delivery/f/${branch}`]));
     expect(run.git(["show", `${run.branch}:common.txt`])).toBe("resolved");

@@ -1570,3 +1570,22 @@ describe("subgraph nodes", () => {
     expect(errs(g).join("\n")).toMatch(/at most 1200 edges/);
   });
 });
+
+// ---- verify suite ---------------------------------------------------------
+describe("verify", () => {
+  const withVerify = (verify: unknown): Graph =>
+    ({ ...base([node("a", [], ["a.md"])], []), verify } as Graph);
+
+  it("accepts a verify suite and old graphs without one", () => {
+    expect(errs(withVerify(["npm test", "npm run lint"]))).toEqual([]);
+    expect(errs(base([node("a", [], ["a.md"])], []))).toEqual([]);
+  });
+
+  it("rejects malformed verify suites", () => {
+    expect(errs(withVerify("npm test")).join("\n")).toMatch(/verify must be an array/);
+    expect(errs(withVerify([1])).join("\n")).toMatch(/verify\[0\] must be a non-empty command string/);
+    expect(errs(withVerify([" "])).join("\n")).toMatch(/verify\[0\] must be a non-empty command string/);
+    expect(errs(withVerify(["x".repeat(501)])).join("\n")).toMatch(/at most 500 characters/);
+    expect(errs(withVerify(Array.from({ length: 21 }, (_, i) => `cmd${i}`))).join("\n")).toMatch(/at most 20 commands/);
+  });
+});

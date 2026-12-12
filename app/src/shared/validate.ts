@@ -472,6 +472,19 @@ function checkServices(value: unknown, errors: string[]): void {
   }
 }
 
+/** Validate the graph-level verify suite: shell commands run on the combined result before a milestone merge. */
+function checkVerify(value: unknown, errors: string[]): void {
+  if (!Array.isArray(value)) {
+    errors.push("verify must be an array of command strings");
+    return;
+  }
+  if (value.length > 20) errors.push("verify must have at most 20 commands");
+  value.forEach((cmd, i) => {
+    if (typeof cmd !== "string" || !cmd.trim()) errors.push(`verify[${i}] must be a non-empty command string`);
+    else if (cmd.length > 500) errors.push(`verify[${i}] must be at most 500 characters`);
+  });
+}
+
 // ---- shape ---------------------------------------------------------------
 const KIND_FIELDS = ["join", "condition", "subgraph"] as const;
 
@@ -506,6 +519,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
   if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
   if (g.services !== undefined) checkServices(g.services, errors);
+  if (g.verify !== undefined) checkVerify(g.verify, errors);
   checkNoRunSettings(g, "graph", errors, ["parallelCap"]);
   if (g.extensions !== undefined) {
     if (!Array.isArray(g.extensions)) errors.push("extensions must be an array");

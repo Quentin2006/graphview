@@ -600,6 +600,8 @@ export function App() {
   const initialViewRef = useRef<DeepLink | null>(bootLink);
   const historyViewRef = useRef<DeepLink | null>(null);
   const [historyReady, setHistoryReady] = useState(false);
+  const [selectionSettledKey, setSelectionSettledKey] = useState<string | null>(null);
+  const userViewNavigation = useRef(false);
   /** Identity of the New graph draft; null when not drafting. */
   const [draft, setDraft] = useState<{ projectId: string; n: number } | null>(null);
   const [query, setQuery] = useState("");
@@ -882,14 +884,17 @@ export function App() {
     const onPopState = () => {
       const link = parseViewUrl(window.location.href);
       if (!link) return;
+      userViewNavigation.current = false;
       const hasProject = !!link.project && projects.some((p) => p.id === link.project && !p.missing);
       const project = hasProject ? link.project : projects.find((p) => p.isDefault && !p.missing)?.id ?? projects.find((p) => !p.missing)?.id;
       if (!project) return;
       if (!hasProject) window.history.replaceState(null, "", serializeViewUrl({ project, graph: null, tab: "chat" }));
       historyViewRef.current = link;
+      const targetKey = project && link.project === project && link.graph ? `${project}/${link.graph}` : null;
+      const sameGraph = targetKey === curKeyRef.current;
       setDraft(null);
       setCurrent({ projectId: project, name: link.project === project ? link.graph ?? null : null });
-      setData(null); setLive(null); setLiveStale(false); setLoadError("");
+      if (!sameGraph) { setData(null); setLive(null); setLiveStale(false); setLoadError(""); }
       setSel(link.node ? { type: "node", id: link.node } : { type: "architect" });
       setPanelTab(link.tab ?? (link.node ? "node" : "chat"));
     };
@@ -900,14 +905,25 @@ export function App() {
   useEffect(() => {
     if (!projectsLoaded || name && (!data || data.graph.name !== name)) return;
     if (initialViewRef.current?.project === projectId && initialViewRef.current.graph === name) return;
+    if (curKey && selectionSettledKey !== curKey) return;
+    if (sel.type === "node" && (!data || !data.graph.nodes.some((n) => n.id === sel.id)
+      && !data.proposal?.graph.nodes.some((n) => n.id === sel.id))) return;
     if (!historyReady) {
       const url = serializeViewUrl({ project: projectId, graph: name, node: sel.type === "node" ? sel.id : null, tab: panelTab });
       try { window.history.replaceState(null, "", url); } catch { /* history unavailable */ }
       setHistoryReady(true);
       return;
     }
-    pushViewUrl(window.history, window.location, { project: projectId, graph: name, node: sel.type === "node" ? sel.id : null, tab: panelTab });
-  }, [projectsLoaded, historyReady, projectId, name, data, sel, panelTab]);
+    const view = { project: projectId, graph: name, node: sel.type === "node" ? sel.id : null, tab: panelTab };
+    if (userViewNavigation.current) {
+      userViewNavigation.current = false;
+      pushViewUrl(window.history, window.location, view);
+    } else {
+      const url = serializeViewUrl(view);
+      if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== url)
+        window.history.replaceState(null, "", url);
+    }
+  }, [projectsLoaded, historyReady, projectId, name, data, sel, panelTab, curKey, selectionSettledKey]);
 
   // Header error strip is transient: auto-expire after 6s (persistent load failures live in loadError).
   useEffect(() => {
@@ -1176,7 +1192,7 @@ export function App() {
   // Selected node per graph: explicit URL state wins over the saved selection. Same restored-for guard as above.
   const selRestoredFor = useRef<string | null>(null);
   useEffect(() => {
-    if (!curKey) { selRestoredFor.current = null; return; }
+    if (!curKey) { selRestoredFor.current = null; setSelectionSettledKey(null); return; }
     if (!data || !name || data.graph.name !== name) return;
     const historyView = historyViewRef.current;
     if (historyView?.project === projectId && historyView.graph === name) {
@@ -1185,10 +1201,12 @@ export function App() {
       setPanelTab(historyView.tab ?? (validNode ? "node" : "chat"));
       historyViewRef.current = null;
       selRestoredFor.current = curKey;
+      setSelectionSettledKey(curKey);
       return;
     }
     if (selRestoredFor.current === curKey) return;
     selRestoredFor.current = curKey;
+    setSelectionSettledKey(curKey);
     const launch = initialViewRef.current;
     if (launch?.project === projectId && launch.graph === name) {
       const validNode = launch.node && (data.graph.nodes.some((n) => n.id === launch.node) || data.proposal?.graph.nodes.some((n) => n.id === launch.node));
@@ -1224,6 +1242,7 @@ export function App() {
   }, [data, sel]);
 
   const select = (s: Selection) => {
+    userViewNavigation.current = true;
     setSel(s);
     setPanelTab(s.type === "node" ? "node" : "chat");
     setPhoneView((v) => phoneViewAfterSelect(v, s.type === "node"));
@@ -1288,6 +1307,8 @@ export function App() {
     setDrawerOpen(false);
     setPhoneView("canvas");
     const next = openGraphState(current, pid, graphName);
+    if (next.current?.projectId !== current?.projectId || next.current?.name !== current?.name)
+      userViewNavigation.current = true;
     if (next.reset) {
       // Stash the loaded graph so a failed switch can retain it (stale-while-error in the loader).
       if (data && curKey && projectId && name && data.graph.name === name)
@@ -2112,7 +2133,10 @@ export function App() {
     } else {
       panel = (
         <div className="panelcol">
-          <PanelTabs tab={activeTab} hasNode={!!nodeForPanel} onChange={setPanelTab} />
+          <PanelTabs tab={activeTab} hasNode={!!nodeForPanel} onChange={(tab) => {
+            userViewNavigation.current = true;
+            setPanelTab(tab);
+          }} />
           {/* Both panels stay mounted (hidden when inactive) so composer/editor drafts
               and streams survive tab switches; LS drafts (#1) back this up across remounts. */}
           {nodeForPanel && (

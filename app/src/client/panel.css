@@ -137,6 +137,14 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .card .cbody { font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; min-width: 0; }
 .panel .card .cbody .md { font-size: 13px; }
 .panel .card .cmeta { margin-left: auto; }
+/* failure triage: the fixed class plus an expandable previous-attempt digest */
+.panel .card .triage { font-size: 12px; color: var(--muted); }
+.panel .card .triage summary { cursor: pointer; user-select: none; }
+.panel .card .triage .digest {
+  margin: 6px 0 0; padding: 8px 10px; max-height: 220px; overflow: auto; background: var(--bg);
+  border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  font: 11.5px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
 .panel .card .cmd {
   margin: 0; padding: 8px 10px; max-height: 160px; overflow: auto; background: var(--bg); border: 1px solid var(--line-soft);
   border-radius: var(--radius-sm); font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;

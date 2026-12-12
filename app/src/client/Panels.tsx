@@ -1047,6 +1047,18 @@ function ResumeNotice({ live, providerCooldowns }: { live: LiveNode; providerCoo
   </div>;
 }
 
+/** Failure class + the bounded previous-attempt digest, shown wherever a failure is explained. */
+function FailureTriage({ live }: { live: LiveNode | null }) {
+  if (!live?.failureClass && !live?.failureDigest) return null;
+  return <>
+    {live.failureClass && <div className="triage">Failure class: {live.failureClass.replace(/_/g, " ")}</div>}
+    {live.failureDigest && <details className="triage">
+      <summary>Previous attempt digest</summary>
+      <pre className="digest">{live.failureDigest}</pre>
+    </details>}
+  </>;
+}
+
 const isLegacyCommand = (n: GraphNode): boolean => (nodeKind(n) as string) === "command";
 
 /** Legacy graphs only: the card of a removed command node, shown read-only. */
@@ -1458,6 +1470,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     composer = <div className="card attn">
       <div className="chead"><I.Alert /><h4>{status === "needs-user" ? "Needs your help" : "Held"}</h4></div>
       <div className="cbody">{details ? <Markdown text={details} /> : statusNote(status)}</div>
+      <FailureTriage live={live} />
       {raised && <div className="cactions"><button className="sm" disabled={busy}
         onClick={() => retryNode()}>Retry</button></div>}
     </div>;
@@ -1491,6 +1504,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     composer = <div className="card fail">
       <div className="chead"><I.Fail /><h4>Failed</h4></div>
       {live?.failure && <div className="cbody"><Markdown text={live.failure} /></div>}
+      <FailureTriage live={live} />
       {errorLine && <div className="cbody">{errorLine}</div>}
       <div className="cactions">
         <button className="primary sm" disabled={busy}

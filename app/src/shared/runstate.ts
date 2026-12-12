@@ -6,6 +6,10 @@ import type { NodeOrigin, RunLineage } from "./lineage.ts";
 export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held" | "needs-user";
 export type GraphStatus = "draft" | "running" | "paused" | "done" | "attention" | "finished";
 
+/** Fixed triage classes for a failed attempt (stored on the run record, shown in the node panel and raise turn). */
+export type FailureClass = "check_failed" | "provider_error" | "timeout_limit" | "contract_violation" | "merge_conflict" | "crash" | "unknown";
+export const FAILURE_CLASSES: readonly FailureClass[] = ["check_failed", "provider_error", "timeout_limit", "contract_violation", "merge_conflict", "crash", "unknown"];
+
 /** Where a node ran. Container nodes get a lane clone and a container. */
 export type NodeIsolation = "container" | "host";
 
@@ -100,6 +104,10 @@ export interface LiveNode {
   evidence?: NodeEvidence;
   /** Why the node failed (check failure or invalid output). */
   failure?: string;
+  /** Fixed triage class of the last failed attempt; absent on old runs. */
+  failureClass?: FailureClass;
+  /** Compact, redacted, bounded digest of the last failed attempt (injected into the next attempt). */
+  failureDigest?: string;
   // Node-kind additions. All optional; old runs keep the original shape.
   /** Effective node kind (defaults to "agent" for old graphs). */
   kind?: NodeKind;

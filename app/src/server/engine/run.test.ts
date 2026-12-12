@@ -619,6 +619,10 @@ setTimeout(() => process.exit(0), 500);
     const failed = await waitDone("g");
     expect(failed.nodes.a.status).toBe("held");
     expect(failed.nodes.a.failure).toMatch(/Check command failed.*exit 1.*intentional check failure/s);
+    // The failure is classified and distilled for the node panel and the next attempt.
+    expect(failed.nodes.a.failureClass).toBe("check_failed");
+    expect(failed.nodes.a.failureDigest).toContain("Previous attempt");
+    expect(failed.nodes.a.failureDigest).toContain("intentional check failure");
 
     // Fix the check in the same folder; no git branch to bring up to date.
     await until("the failed conversation to become idle", async () => !(await engine!.items(failed.nodes.a.conversationId!)).busy);
@@ -633,6 +637,36 @@ setTimeout(() => process.exit(0), 500);
     // A9: the superseded conversation was told why it stopped, at the start of the continued run.
     const supersededNote = items.find((i) => i.kind === "sys" && /superseded by a Retry/.test(i.text ?? ""));
     expect(supersededNote?.text).toContain("Graphview restarts this node");
+    // Retry carries the digest of the failed attempt, not just the raw check text.
+    expect(continuation?.text).toContain("Previous attempt");
+    expect(continuation?.text).toContain("intentional check failure");
+  }, 120_000);
+
+  it("contract failure → manual Retry carries the digest via the nextNotes fallback", async () => {
+    // A contract raise sets no nextNotes (unlike a check failure), so Retry must fall back to
+    // [repairNotes(...), failureDigest] at run.ts retryNode — exercise that branch specifically.
+    await setup({ name: "g", goal: "contract retry demo", version: 1,
+      nodes: [one(node("a", "A", "SUBMIT; SUBMIT ON RETRY", ["src/missing.ts"]))], edges: [] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await waitDone("g");
+    expect(failed.nodes.a.status).toBe("held");
+    expect(failed.nodes.a.failure).toMatch(/does not exist/);
+    expect(failed.nodes.a.failureClass).toBe("contract_violation");
+    expect(failed.nodes.a.failureDigest).toContain("contract_violation");
+    expect(failed.nodes.a.failureDigest).toContain("does not exist");
+
+    // Supply the missing output, then manual Retry: the continuation is the fallback notes.
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src", "missing.ts"), "ok\n");
+    await until("the failed conversation to become idle", async () => !(await engine!.items(failed.nodes.a.conversationId!)).busy);
+    expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status, done.nodes.a.failure).toBe("done");
+    const items = (await engine!.items(done.nodes.a.conversationId!)).items as any[];
+    const continuation = items.find((i) => i.kind === "user" && /Your previous attempt failed/.test(i.text ?? ""));
+    expect(continuation?.text).toContain("Previous attempt");
+    expect(continuation?.text).toContain("contract_violation");
+    expect(continuation?.text).toContain("does not exist");
   }, 120_000);
 
   it("fails a node whose literal output is missing", async () => {

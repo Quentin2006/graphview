@@ -8,7 +8,7 @@ import { backEdges, validateGraph } from "../shared/validate.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
 import { subscribeRunStream } from "./runStream.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
-import { parseDeepLink, stripDeepLink, type DeepLink } from "./deepLink.ts";
+import { parseDeepLink, parseViewUrl, pushViewUrl, serializeViewUrl, stripDeepLink, type DeepLink } from "./deepLink.ts";
 import { api, ApiError, humanError, isNetworkError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { Canvas, type CanvasMode, type FitPadding, type Selection } from "./Canvas.tsx";
 import { buildPlanDiagramHtml } from "./PlanDiagram.tsx";
@@ -70,12 +70,13 @@ function lsDraftJson<T>(key: string, fallback: T, valid: (v: unknown) => v is T)
   return fallback;
 }
 
-/** Notification deep link (?project=&graph=&node=&item=), captured once at boot and stripped from the URL. */
+/** Shareable view route, or legacy notification query, captured once at boot. */
 const bootLink = ((): DeepLink | null => {
   if (typeof window === "undefined") return null;
-  const link = parseDeepLink(window.location.search);
+  const pathLink = window.location.pathname.startsWith("/p/");
+  const link = pathLink ? parseViewUrl(window.location.href) : parseDeepLink(window.location.search);
   if (!link) return null;
-  try { window.history.replaceState(null, "", stripDeepLink(window.location.href)); } catch { /* keep the URL */ }
+  if (!pathLink) try { window.history.replaceState(null, "", stripDeepLink(window.location.href)); } catch { /* keep the URL */ }
   return link;
 })();
 
@@ -596,6 +597,9 @@ export function App() {
   const [current, setCurrent] = useState<Current | null>(null);
   /** The launch deep link is consumed by the first projects load; later loads keep the current selection. */
   const bootLinkRef = useRef<DeepLink | null>(bootLink);
+  const initialViewRef = useRef<DeepLink | null>(bootLink);
+  const historyViewRef = useRef<DeepLink | null>(null);
+  const [historyReady, setHistoryReady] = useState(false);
   /** Identity of the New graph draft; null when not drafting. */
   const [draft, setDraft] = useState<{ projectId: string; n: number } | null>(null);
   const [query, setQuery] = useState("");
@@ -872,6 +876,39 @@ export function App() {
   }, []);
   useEffect(() => { void loadProjects(); }, [loadProjects]);
 
+  // Direct links and browser history restore a view after projects are known. Unknown projects fall back
+  // to the normal project picker; graph and node misses are handled by the existing 404/selection guards.
+  useEffect(() => {
+    const onPopState = () => {
+      const link = parseViewUrl(window.location.href);
+      if (!link) return;
+      const hasProject = !!link.project && projects.some((p) => p.id === link.project && !p.missing);
+      const project = hasProject ? link.project : projects.find((p) => p.isDefault && !p.missing)?.id ?? projects.find((p) => !p.missing)?.id;
+      if (!project) return;
+      if (!hasProject) window.history.replaceState(null, "", serializeViewUrl({ project, graph: null, tab: "chat" }));
+      historyViewRef.current = link;
+      setDraft(null);
+      setCurrent({ projectId: project, name: link.project === project ? link.graph ?? null : null });
+      setData(null); setLive(null); setLiveStale(false); setLoadError("");
+      setSel(link.node ? { type: "node", id: link.node } : { type: "architect" });
+      setPanelTab(link.tab ?? (link.node ? "node" : "chat"));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [projects]);
+
+  useEffect(() => {
+    if (!projectsLoaded || name && (!data || data.graph.name !== name)) return;
+    if (initialViewRef.current?.project === projectId && initialViewRef.current.graph === name) return;
+    if (!historyReady) {
+      const url = serializeViewUrl({ project: projectId, graph: name, node: sel.type === "node" ? sel.id : null, tab: panelTab });
+      try { window.history.replaceState(null, "", url); } catch { /* history unavailable */ }
+      setHistoryReady(true);
+      return;
+    }
+    pushViewUrl(window.history, window.location, { project: projectId, graph: name, node: sel.type === "node" ? sel.id : null, tab: panelTab });
+  }, [projectsLoaded, historyReady, projectId, name, data, sel, panelTab]);
+
   // Header error strip is transient: auto-expire after 6s (persistent load failures live in loadError).
   useEffect(() => {
     if (!error) return;
@@ -1073,6 +1110,9 @@ export function App() {
         // Deleted elsewhere: drop it from the (possibly stale) list so the first-graph effect cannot reopen it,
         // and blank like graphDeleted (no zombie canvas/panel for a graph that no longer exists).
         setGraphsByProject((m) => ({ ...m, [projectId]: m[projectId]?.filter((g) => g.name !== name) }));
+        initialViewRef.current = null;
+        historyViewRef.current = null;
+        window.history.replaceState(null, "", serializeViewUrl({ project: projectId, graph: null, tab: "chat" }));
         setCurrent({ projectId, name: null });
         setData(null); setLive(null); setSel({ type: "architect" }); setPanelTab("chat"); setLoadError("");
         void refreshProjectGraphs(projectId);
@@ -1133,13 +1173,31 @@ export function App() {
   }, [refsKey, referencedIds]);
   // Switching graphs or leaving the page inside the debounce window writes the pending refs instead of dropping them.
   useEffect(() => () => refsPersist.current!.flush(), [refsKey]);
-  // Selected node per graph: restore once this graph's data is in, persist on change
-  // (an explicit architect selection clears it). Same restored-for guard as above.
+  // Selected node per graph: explicit URL state wins over the saved selection. Same restored-for guard as above.
   const selRestoredFor = useRef<string | null>(null);
   useEffect(() => {
     if (!curKey) { selRestoredFor.current = null; return; }
-    if (!data || !name || data.graph.name !== name || selRestoredFor.current === curKey) return;
+    if (!data || !name || data.graph.name !== name) return;
+    const historyView = historyViewRef.current;
+    if (historyView?.project === projectId && historyView.graph === name) {
+      const validNode = historyView.node && (data.graph.nodes.some((n) => n.id === historyView.node) || data.proposal?.graph.nodes.some((n) => n.id === historyView.node));
+      setSel(validNode ? { type: "node", id: historyView.node! } : { type: "architect" });
+      setPanelTab(historyView.tab ?? (validNode ? "node" : "chat"));
+      historyViewRef.current = null;
+      selRestoredFor.current = curKey;
+      return;
+    }
+    if (selRestoredFor.current === curKey) return;
     selRestoredFor.current = curKey;
+    const launch = initialViewRef.current;
+    if (launch?.project === projectId && launch.graph === name) {
+      const validNode = launch.node && (data.graph.nodes.some((n) => n.id === launch.node) || data.proposal?.graph.nodes.some((n) => n.id === launch.node));
+      setSel(validNode ? { type: "node", id: launch.node! } : { type: "architect" });
+      setPanelTab(launch.tab ?? (validNode ? "node" : "chat"));
+      initialViewRef.current = null;
+      setHistoryReady(true);
+      return;
+    }
     const saved = lsDraftJson(draftKey("selected", curKey), null as { id: string } | null,
       (v): v is { id: string } => typeof v === "object" && v !== null && typeof (v as { id?: unknown }).id === "string");
     if (saved && data.graph.nodes.some((n) => n.id === saved.id)) {

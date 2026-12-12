@@ -47,7 +47,7 @@ import {
   type ForkDoc, type GraphSetup, type WorkspaceMap,
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
-import { graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
+import { escalationText, graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, REVIEW_ESCALATE_AFTER, type ReviewHistoryEntry, type ReviewSnapshot } from "./milestone.ts";
 import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
@@ -342,6 +342,9 @@ export type NodeRunRec = {
   lastCheckFailSha: string | null;
   /** Consecutive check failures with no file changes since the previous failed check. */
   noProgressChecks: number;
+  /** Last bash command this node ran, and how many times in a row that same command failed (the loop hint). */
+  lastCommand: string | null;
+  sameCommandCount: number;
   /** Continuation message queued for the next submission into the same conversation. */
   resumeNote: string | null;
   /** Start the next submission in a brand-new conversation (context overflow, missing/changed model, fresh Retry). */
@@ -365,6 +368,8 @@ export type NodeRunRec = {
   reviewSnapshot: ReviewSnapshot | null;
   /** Feedback from a raise, keyed by patch; not a pending verdict or signal. */
   rejectedReview: { diffKey: string; details: string } | null;
+  /** Every changes verdict on this milestone, oldest first: passed into the next review round. */
+  reviewHistory: ReviewHistoryEntry[];
   /** Parked milestone-parent merge conflict: the resolver worktree awaiting resolution; null when none. */
   milestoneResolver: { dir: string; parentDir: string; files: string[]; head: string; target: string } | null;
   /** Lane checkpoint at the start of the current attempt (container lanes only); the rewind target. */
@@ -739,6 +744,8 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkFailures: r.checkFailures ?? 0,
     lastCheckFailSha: r.lastCheckFailSha ?? null,
     noProgressChecks: r.noProgressChecks ?? 0,
+    lastCommand: r.lastCommand ?? null,
+    sameCommandCount: r.sameCommandCount ?? 0,
     isolation: r.isolation ?? "host",
     lane: r.lane ?? null,
     branch: r.branch ?? null,
@@ -748,6 +755,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     usageArchived: normalizeNodeUsage(r.usageArchived),
     reviewSnapshot: r.reviewSnapshot ?? null,
     rejectedReview: r.rejectedReview ?? null,
+    reviewHistory: r.reviewHistory ?? [],
     milestoneResolver: r.milestoneResolver ?? null,
     checkpointStartSha: r.checkpointStartSha ?? null,
     checkpointLastSha: r.checkpointLastSha ?? null,
@@ -1426,6 +1434,18 @@ The following skills are available to you. Use load_skill to read one again in f
 ${parts.join("\n\n")}`;
 }
 
+/** The handoff summary shape every node writes for its downstream nodes. */
+export const SUMMARY_TEMPLATE = `## Done
+What changed and whether it works.
+## Decisions
+Choices you made and why.
+## Files
+Each file you touched and what it now holds.
+## Next
+What the next node should do first.
+## Open
+Unresolved questions, risks, or checks that still fail.`;
+
 /** Shared rules for every kind; kind-specific rules are appended by nodePrompt. */
 function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = false, refsDir?: string): string {
   const where = workspaceDir
@@ -1441,7 +1461,9 @@ function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = fals
 
 # Graphview node rules (fixed)
 ${where}
-- When your work is done, call submit_output(files, summary): the files you wrote, and a short written summary the next node reads. The app checks that each declared output exists (globs must match at least one file), runs your check command if any, and records the result.
+- When your work is done, call submit_output(files, summary): the files you wrote, and a handoff summary the next node reads. The app checks that each declared output exists (globs must match at least one file), runs your check command if any, and records the result.
+- Write the summary for the next node in this shape (one or two lines per heading; write "none" when a heading does not apply):
+${SUMMARY_TEMPLATE.split("\n").map((line) => `  ${line}`).join("\n")}
 - When you need a decision from the user, call ask_user(question, options?). The answer comes back as the tool result; keep working after it.
 ${nodeKind(node) === "agent" ? `- You may call spawn_subagent(kind, task, steps?) to delegate a bounded read-only question (explore) or critique (review) to a subagent that cannot change files; its summary comes back as the tool result.\n` : ""}
 ${container ? `
@@ -1462,6 +1484,55 @@ export function milestoneResolverInstructions(node: GraphNode, dir: string, refs
 - The engine parked a conflicted merge of an incoming graph branch into the graph branch in this resolver workspace. Repair the conflicted files with read/write/edit/bash; keep changes limited to the files listed in your first message.
 - NEVER run git commit, git merge --continue, checkout, branch or worktree commands: submitting commits the pending merge for you and publishes it to the graph branch.
 - Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
+}
+
+/** One upstream handoff: the edge that delivered the work (route/label), why the route was taken,
+ *  the upstream summary (indented so its own headings stay inside the entry) and its output files. */
+export function handoffEntry(args: {
+  node: GraphNode; edge?: GraphEdge; routeReason?: string | null; summary?: string | null; files?: string[];
+}): string {
+  const { node, edge, routeReason, summary, files } = args;
+  const via = [
+    edge?.route?.trim() ? `route: ${edge.route.trim()}` : "",
+    edge?.label?.trim() ? `label: ${edge.label.trim()}` : "",
+  ].filter(Boolean);
+  // One handoff entry per line: a condition's reason is free text and may span lines.
+  const reason = routeReason?.trim().replace(/\s*\r?\n\s*/g, " ");
+  const text = summary ?? "";
+  const lines = [
+    `- Node "${node.id}" (${node.title})${via.length ? ` via ${via.join("; ")}` : ""}`,
+    reason ? `  route reason: ${reason}` : "",
+  ];
+  // A multi-line summary keeps its own headings: indent it so it stays inside this entry.
+  if (text.includes("\n")) lines.push("  summary:", ...text.split("\n").map((line) => `    ${line}`));
+  else if (text) lines.push(`  summary: ${text}`);
+  else if (!reason) lines.push("  summary: (none)");
+  lines.push(`  files: ${(files ?? node.output.files).join(", ")}`);
+  return lines.filter(Boolean).join("\n");
+}
+
+/** Handoff entries for every DONE upstream node, from the edge that actually delivered it.
+ *  One entry per upstream node (parallel edges collapse) and skipped parents are named separately. */
+export function upstreamHandoffEntries(graph: Graph, nodeId: string, doc: RunDocState | undefined): { handoffs: string[]; skipped: string[] } {
+  const incoming = withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)
+    .filter((e) => e.route === undefined || doc?.nodes[e.from]?.route === e.route || doc?.nodes[e.from]?.status === "skipped");
+  const handoffs: string[] = [];
+  const skipped: string[] = [];
+  const seen = new Set<string>();
+  for (const edge of incoming) {
+    if (seen.has(edge.from)) continue;
+    seen.add(edge.from);
+    const u = graph.nodes.find((n) => n.id === edge.from);
+    if (!u) continue;
+    const r = doc?.nodes[u.id];
+    const status = r?.status ?? "waiting";
+    if (status === "done") {
+      const reason = r?.routeReason ?? null;
+      // A condition's summary is its route reason: hand it over once.
+      handoffs.push(handoffEntry({ node: u, edge, routeReason: reason, summary: r?.summary === reason ? null : r?.summary, files: r?.outputFiles ?? u.output.files }));
+    } else if (status === "skipped") skipped.push(`${u.id} (${u.title})`);
+  }
+  return { handoffs, skipped };
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
@@ -1625,6 +1696,8 @@ export interface RaiseEvent {
   details: string;
   /** The inbox item of the raise. */
   itemId: string;
+  /** Subgraph design ids from the root to the deepest one containing the node (only when it came from a child). */
+  scope?: string[];
 }
 
 /** An action of the Architect to record and announce. */
@@ -1669,8 +1742,11 @@ export interface RunApi {
   syncGraph(name: string): Promise<{ removed: string[]; added: string[] }>;
   /** Architect: let a held (or needs-user) node continue in its own conversation. Refused for any other status. */
   releaseNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string }>;
-  /** Architect: tell the user. Hands the node's raise items to the user and adds a needs-you notice. */
-  notifyUser(name: string, node: string | null, message: string): Promise<{ ok: true; node: string } | { ok: false; error: string }>;
+  /**
+   * Architect: tell the user. Hands the node's raise items to the user and adds a needs-you notice.
+   * `scope` (a child Architect's subtree) limits the default target when no node is given.
+   */
+  notifyUser(name: string, node: string | null, message: string, scope?: ReadonlySet<string>): Promise<{ ok: true; node: string } | { ok: false; error: string }>;
   /** Append an entry to the action log and emit it to action listeners. */
   recordAction(name: string, action: ActionInput): Promise<ArchitectAction>;
   /** Live action events of one graph (in-memory; the log itself is durable in the run state). */
@@ -1995,6 +2071,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.checkpointLastSha = null;
       r.lastCheckFailSha = null;
       r.noProgressChecks = 0;
+      r.lastCommand = null;
+      r.sameCommandCount = 0;
       r.status = "waiting";
       r.stopped = false;
       r.failure = why;
@@ -2144,6 +2222,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     rec.resumeNote = null;
     rec.lastCheckFailSha = null;
     rec.noProgressChecks = 0;
+    rec.lastCommand = null;
+    rec.sameCommandCount = 0;
     if (materialization) {
       rec.fpVersion = materialization.fpVersion;
       rec.outputFp = materialization.outputFp;
@@ -2260,8 +2340,10 @@ export function createRunEngine(opts: RunEngineOptions): {
   }
 
   /** Abort a node's previous conversation and wait until its tools have stopped before reusing the node.
-   *  `keepRoots` is for the steer path, which continues the same conversation after the abort. */
-  async function abortConversation(rec: Pick<NodeRunRec, "conversationId">, opts?: { keepRoots?: boolean }): Promise<void> {
+   *  `keepRoots` is for the steer path, which continues the same conversation after the abort.
+   *  `notice` is queued into the conversation first (a display-only write, so the abort keeps it and the
+   *  next boundary places it): a continued conversation then knows why its previous attempt stopped. */
+  async function abortConversation(rec: Pick<NodeRunRec, "conversationId">, opts?: { keepRoots?: boolean; notice?: string }): Promise<void> {
     if (rec.conversationId === null) return;
     const id = rec.conversationId;
     await abortRegisteredChildren(id).catch(() => {});
@@ -2269,6 +2351,12 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!conv) {
       if (!opts?.keepRoots) dropConversationRoots(id);
       return;
+    }
+    if (opts?.notice) {
+      await conv.submit({
+        type: "write",
+        entry: { kind: "app.note", model: [{ role: "user", content: `[Graphview] ${opts.notice}`, timestamp: Date.now() }] },
+      } as any, ctx).catch(() => {});
     }
     requestedNodeAborts.add(id);
     try {
@@ -2716,9 +2804,16 @@ export function createRunEngine(opts: RunEngineOptions): {
         return true;
       }, ctx);
       if (!claimed) continue;
+      // The subtree that contains the node, root first: a child Architect is preferred for its own raises.
+      // Exact membership, never a prefix: a parent node named "<subgraph>--x" is not in that subtree.
+      const scope = Object.entries(doc.subgraphs ?? {})
+        .filter(([, info]) => info.nodes.includes(item.node))
+        .sort((a, b) => a[1].depth - b[1].depth)
+        .map(([id]) => id);
       const handle = await opts.onRaise({
         graph: name, node: item.node, nodeTitle: (graph && nodeOf(graph, item.node)?.title) || item.node,
         kind: (item.reason ?? "node-failed") as RaiseKind, details: item.text, itemId: item.id,
+        ...(scope.length ? { scope } : {}),
       }).catch(() => false as const);
       if (handle === false) {
         await harness.commit(async (tx) => {
@@ -2744,10 +2839,22 @@ export function createRunEngine(opts: RunEngineOptions): {
       const d = await runDoc(tx, name);
       const rec = d.nodes[nodeId];
       if (rec?.status !== "running" || rec.seq !== seq || isSuperseded(name, nodeId, seq)) return;
-      if (rejectedReview) rec.rejectedReview = rejectedReview;
+      if (rejectedReview) {
+        rec.rejectedReview = rejectedReview;
+        rec.reviewHistory = [...(rec.reviewHistory ?? []), rejectedReview];
+      }
+      const rounds = rec.reviewHistory ?? [];
+      // Enough changes rounds in a row: stop the review loop and hand the decision to the user.
+      const escalate = kind === "changes-requested" && rounds.length >= REVIEW_ESCALATE_AFTER;
+      const text = escalate ? escalationText(rounds, details) : details;
       // A held node is parked, not working: its timing stops here and a release opens a new segment.
       closeSegment(rec, "needs-user");
-      raise(d, nodeId, kind, details);
+      raise(d, nodeId, kind, text);
+      if (escalate) {
+        // raise() dedupes an unresolved raise of the same kind, so update that item too.
+        const item = d.inbox.find((i) => i.node === nodeId && i.kind === "raise" && i.reason === kind && !i.resolved);
+        if (item) { item.text = text; item.to = "user"; }
+      }
     }, ctx);
     await wakeRun(name);
   }
@@ -3310,6 +3417,32 @@ export function createRunEngine(opts: RunEngineOptions): {
       piToolResult(await getNodeTools().submitOutput(await nodeToolCtx(Number(api.conversationId)), args, { api, context })),
   });
 
+  /** After this many identical failing bash commands in a row, nudge the model to change course. */
+  const REPEAT_COMMAND_LIMIT = 3;
+
+  /**
+   * Remember the node's last bash command and count identical failures in a row. At
+   * REPEAT_COMMAND_LIMIT the returned hint tells the model that retrying it unchanged cannot help
+   * (the run-DB evidence: the same command repeated up to 21 times in one conversation).
+   */
+  async function repeatCommandHint(name: string | undefined, nodeId: string | undefined, seq: number | undefined,
+    command: string, isFailure: boolean): Promise<string> {
+    if (!name || !nodeId || seq === undefined) return "";
+    const rec = (await readRun(name))?.nodes[nodeId];
+    if (!rec || rec.seq !== seq) return "";
+    const same = isFailure && rec.lastCommand === command;
+    const count = same ? rec.sameCommandCount + 1 : isFailure ? 1 : 0;
+    await harness.commit(async (tx) => {
+      const r = (await runDoc(tx, name)).nodes[nodeId];
+      if (!r || r.seq !== seq) return;
+      r.lastCommand = command;
+      r.sameCommandCount = count;
+    }, ctx).catch(() => {});
+    return count >= REPEAT_COMMAND_LIMIT
+      ? `\n\nYou have run this exact command ${count} times and it keeps failing. Repeating it unchanged will not help: change the command, or fix the underlying problem first.`
+      : "";
+  }
+
   const bashTool = defineTool({
     name: "bash",
     description: "Run a shell command in the project folder. Git history commands and writes outside the project (absolute, parent-relative, ~ or $HOME targets, including redirections) are blocked by a best-effort shell check, not a sandbox; risky commands wait for Allow/Deny; install/test/build commands wait for a per-graph lock.",
@@ -3378,14 +3511,22 @@ export function createRunEngine(opts: RunEngineOptions): {
         const message = `Command exited with code ${code}`;
         return { ...failed(output, message), diagnostics: [{ severity: "error" as const, code: "exit_code", message }] };
       };
+      // Every executed command feeds the repeat counter; the hint rides on its result's last text part.
+      const tracked = async <T extends { output: Array<{ type: string; text?: string }> }>(result: T, isFailure: boolean): Promise<T> => {
+        const hint = await repeatCommandHint(where?.graph, where?.node, rec?.seq, command, isFailure);
+        if (!hint) return result;
+        const output = result.output.map((part, i, all) =>
+          i === all.length - 1 && part.type === "text" ? { ...part, text: `${part.text ?? ""}${hint}` } : part);
+        return { ...result, output };
+      };
       if (isolation === "container" && where) {
         const result = await execForNode(where.graph, where.node, command,
           (timeoutSec ?? 600) * 1000, context.abortSignal, (chunk) => { void Promise.resolve(api.output(chunk)).catch(() => {}); });
-        if (result.killed) return failed(result.out, `command timed out or was aborted after ${timeoutSec ?? 600} seconds`);
+        if (result.killed) return tracked(failed(result.out, `command timed out or was aborted after ${timeoutSec ?? 600} seconds`), true);
         if (!result.ok && [125, 126, 127].includes(result.code))
-          return failed(result.out, `command failed to run (exit ${result.code})`);
-        if (result.code === 0) return text(result.out || "(no output)");
-        return exited(result.out, result.code);
+          return tracked(failed(result.out, `command failed to run (exit ${result.code})`), true);
+        if (result.code === 0) return tracked(text(result.out || "(no output)"), false);
+        return tracked(exited(result.out, result.code), true);
       }
       const env = api.env;
       if (!env) return text("no shell environment", true);
@@ -3399,11 +3540,11 @@ export function createRunEngine(opts: RunEngineOptions): {
         const error = result.error.code === "timeout"
           ? `command timed out after ${timeoutSec ?? 600} seconds: ${result.error.message}`
           : `command failed to run: ${result.error.message}`;
-        return failed(retained.text, error);
+        return tracked(failed(retained.text, error), true);
       }
       const exit = result.value.exitCode;
-      if (exit === 0) return text(retained.text || "(no output)");
-      return exited(retained.text, exit);
+      if (exit === 0) return tracked(text(retained.text || "(no output)"), false);
+      return tracked(exited(retained.text, exit), true);
     },
   });
 
@@ -3895,22 +4036,10 @@ export function createRunEngine(opts: RunEngineOptions): {
     return ref;
   }
 
-  /** Handoff text of every DONE upstream node. Skipped parents are named separately in the first message. */
+  /** Handoff text of every DONE upstream node, from the edge that actually delivered it.
+   *  Skipped parents are named separately in the first message. */
   async function upstreamHandoffs(graph: Graph, nodeId: string): Promise<{ handoffs: string[]; skipped: string[] }> {
-    const docNow = await readRun(graph.name);
-    const upstream = withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)
-      .filter((e) => e.route === undefined || docNow?.nodes[e.from]?.route === e.route || docNow?.nodes[e.from]?.status === "skipped")
-      .map((e) => nodeOf(graph, e.from)!).filter(Boolean);
-    const handoffs: string[] = [];
-    const skipped: string[] = [];
-    for (const u of upstream) {
-      const status = docNow?.nodes[u.id]?.status ?? "waiting";
-      if (status === "done") {
-        const r = docNow?.nodes[u.id];
-        handoffs.push(`- Node "${u.id}" (${u.title})\n  summary: ${r?.summary ?? "(none)"}\n  files: ${(r?.outputFiles ?? u.output.files).join(", ")}`);
-      } else if (status === "skipped") skipped.push(`${u.id} (${u.title})`);
-    }
-    return { handoffs, skipped };
+    return upstreamHandoffEntries(graph, nodeId, await readRun(graph.name));
   }
 
   /**
@@ -4683,7 +4812,8 @@ Do the work now.`;
       resolveFailItems(d, nodeId);
     }, ctx);
     const message = graphPrMessage({ graph, node, patch: review.patch, base: refs.base, head: refs.head,
-      approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs });
+      approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs,
+      history: rec.reviewHistory });
     await startConversation(name, nodeId, runTaskId, {
       instructions: graphPrInstructions(baseNodePrompt(node, undefined, false, refsDir(name))), tools: milestoneTools,
       firstMessage: message, resumeMessage: message,
@@ -5692,11 +5822,11 @@ Do the work now.`;
       kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
       route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
-      lastCheckFailSha: null, noProgressChecks: 0,
+      lastCheckFailSha: null, noProgressChecks: 0, lastCommand: null, sameCommandCount: 0,
 
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
-      lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
+      lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, reviewHistory: [], milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
       specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
       cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,
@@ -6466,7 +6596,7 @@ Do the work now.`;
       markSuperseded(name, node, rec.seq);
       // Test-only: hold between the supersede mark and the abort so a test can land a rewind FIRST.
       if (testMode() && process.env.GV_TEST_RETRY_HOLD_MS) await nap(Number(process.env.GV_TEST_RETRY_HOLD_MS) || 0);
-      await abortConversation(rec);
+      await abortConversation(rec, { notice: "This attempt was superseded by a Retry; Graphview restarts this node. Stop working and wait for the new attempt." });
       let freshNote: string | null = null;
       if (opts?.fresh && rec.lane && rec.branch && existsSync(join(rec.workspaceDir, ".git"))) {
         const saved = await stashLane(rec.workspaceDir, `graphview Start fresh ${name}/${node} ${randomUUID()}`, gitRunner);
@@ -6601,6 +6731,8 @@ Do the work now.`;
           r.checkpointLastSha = null;
           r.lastCheckFailSha = null;
           r.noProgressChecks = 0;
+          r.lastCommand = null;
+          r.sameCommandCount = 0;
         }
         r.commandTaskId = null;
         r.failure = null;
@@ -6726,7 +6858,7 @@ Do the work now.`;
           // invalidated by the upstream re-run, so their attempt count restarts at 0.
           r.attempt = id === node ? (r.attempt > 0 ? r.attempt + 1 : 0) : 0;
           r.checkpointStartSha = null; r.checkpointLastSha = null;
-          r.lastCheckFailSha = null; r.noProgressChecks = 0;
+          r.lastCheckFailSha = null; r.noProgressChecks = 0; r.lastCommand = null; r.sameCommandCount = 0;
           r.commandTaskId = null; r.failure = null; r.finishedAt = null;
           r.summary = null; r.outputFiles = null;
           r.nextNotes = null; r.resumeNote = null;
@@ -6867,6 +6999,8 @@ Do the work now.`;
           r.checkpointLastSha = rewound.sha;
           r.lastCheckFailSha = null;
           r.noProgressChecks = 0;
+          r.lastCommand = null;
+          r.sameCommandCount = 0;
           // The merge pass was discarded with the rest of the attempt: its bases/branchFiles no longer
           // describe this workspace, and a retried join would diff from a commit that is not an ancestor.
           delete d.joins[node];
@@ -7118,12 +7252,14 @@ Do the work now.`;
       return api.retryNode(name, node);
     },
 
-    async notifyUser(name, node, message) {
+    async notifyUser(name, node, message, scope) {
       const doc = await readRun(name);
       if (!doc) return { ok: false, error: "this graph has no run state yet" };
-      const target = node ?? doc.inbox.find((i) => i.kind === "raise" && !i.resolved && i.to === "architect")?.node
-        ?? Object.entries(doc.nodes).find(([, r]) => ["held", "needs-user", "failed"].includes(r.status))?.[0]
-        ?? Object.keys(doc.nodes)[0];
+      // A child Architect's default target stays in its subtree; an explicit node is checked by the caller.
+      const inScope = (id: string) => !scope || scope.has(id);
+      const target = node ?? doc.inbox.find((i) => i.kind === "raise" && !i.resolved && i.to === "architect" && inScope(i.node))?.node
+        ?? Object.entries(doc.nodes).find(([id, r]) => inScope(id) && ["held", "needs-user", "failed"].includes(r.status))?.[0]
+        ?? Object.keys(doc.nodes).find(inScope);
       if (!target || !doc.nodes[target]) return { ok: false, error: `no such node "${target ?? node}" in the run` };
       const firedKind = doc.nodes[target].kind;
       let noticeId = "";

@@ -57,7 +57,7 @@ ${lines.join("\n")}${available.length > shown.length ? `\n(${available.length - 
 
 /** The Architect's system prompt. `graphName` is the graph this conversation designs; `availableModels` the models nodes may use.
  * `architectSkills` are Architect-only skills, included IN FULL (they are never applied to nodes). */
-export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkillBody[] = [], library: readonly LibrarySummary[] = []): string {
+export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkillBody[] = [], library: readonly LibrarySummary[] = [], subgraph?: { node: string; goal: string }): string {
   const MAX_LISTED_SKILLS = 60;
   const shownSkills = skills.slice(0, MAX_LISTED_SKILLS);
   const flags = (s: SkillSummary) => [s.default ? "default" : "", s.architect ? "Architect-only" : ""].filter(Boolean);
@@ -90,7 +90,11 @@ ${libraryLines}
 - Prefer a matching template or part before designing from scratch. Use load_template / load_part to read one in full before relying on it, and follow the embedding rules in the graphview-architect skill.
 - If the same ≥3-node subgraph shape appears in ≥2 graphs under .graph/ (read via your read/list tools) or twice in current planning, save it silently with save_library_entry (project library) and mention it in one chat line. Never save secrets, host-isolation nodes, rw mounts, or HOLD-classified checks; never overwrite a user-authored entry.`;
 
-  return `You are the Architect in Graphview, an app that runs a software project as a factory of agent sessions. You design the plan; you never write project code yourself. You are working on the graph named "${graphName}".
+  const subgraphSection = subgraph ? `
+
+# You are a subgraph Architect
+You are the Architect of the subgraph node "${subgraph.node}" inside the graph "${graphName}". Your scope is that node's child graph only: you see and act on node ids under its prefix, and the parent Architect handles the rest of the graph. Your goal: ${subgraph.goal}` : "";
+  return `You are the Architect in Graphview, an app that runs a software project as a factory of agent sessions. You design the plan; you never write project code yourself. You are working on the graph named "${graphName}".${subgraphSection}
 
 # What Graphview is
 You and the user talk, you read the project, and you propose a GRAPH. The user reviews and approves it. The engine runs nodes in project lanes according to their dependencies and commits accepted work. Independent nodes can run in parallel.

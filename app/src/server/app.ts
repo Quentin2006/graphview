@@ -5,14 +5,14 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { basename, join, resolve } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
-import { loadGraph, stripGlobalRunSettings, validateGraph } from "../shared/validate.ts";
+import { loadGraph, NODE_ID_RE, stripGlobalRunSettings, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
 import {
-  applyProposal, architectStatePaths, createArchitectForGraph, deleteGraphState, discardProposal, listArchitectNames, maxAttachments, readArchitect, readProposal, readProposalChecked,
-  sendArchitectMessage, writeArchitect, type ArchitectMeta, type Proposal,
+  applyProposal, architectStatePaths, createArchitectForGraph, deleteGraphState, discardProposal, ensureSubgraphArchitect, listArchitectNames, maxAttachments, readArchitect, readChildArchitect, readProposal, readProposalChecked,
+  sendArchitectMessage, writeArchitect, writeChildArchitect, type ArchitectMeta, type Proposal,
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
 import { isPreviewAsset, previewHeaders, readPreviewFile } from "./preview.ts";
@@ -37,6 +37,7 @@ import { buildExportBundle } from "./export.ts";
 import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
 import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
+import { runDoctor, type DoctorSeams } from "./doctor.ts";
 import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
@@ -118,6 +119,8 @@ export interface AppOptions {
   omarchyThemeDir?: string;
   /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
   importFetch?: typeof fetch;
+  /** Command/detector overrides for GET /api/doctor; tests inject stubs so no real binaries run. */
+  doctor?: DoctorSeams;
 }
 
 /** A steering message to a node is at most this long. */
@@ -1010,6 +1013,119 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return c.json({ busy, last: items.at(-1)?.kind ?? null });
     });
 
+    // A subgraph node's own Architect (design _4 PR3): the same chat surface as the graph Architect,
+    // scoped to its subtree. The conversation is created lazily on first open.
+    const childMeta = async (name: string, node: string): Promise<{ meta: ArchitectMeta } | { error: string; status: 400 | 404 | 503 }> => {
+      if (!NAME_RE.test(name)) return { error: "bad graph name", status: 400 };
+      if (!NODE_ID_RE.test(node)) return { error: "bad node id", status: 400 };
+      if (!engine) return { error: "the engine is not running", status: 503 };
+      const meta = await ensureSubgraphArchitect(projectDir, name, node, engine);
+      if (!meta) return { error: `no subgraph node "${node}" in graph "${name}"`, status: 404 };
+      return { meta };
+    };
+
+    api.post("/graphs/:name/subgraphs/:node/architect/messages", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      const found = await childMeta(name, node);
+      if ("error" in found) return c.json({ errors: [found.error] }, found.status);
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const { text, attachments: rawAttachments, mode } = (body ?? {}) as { text?: unknown; attachments?: unknown; mode?: unknown };
+      if (typeof text !== "string" || text.trim() === "") return c.json({ errors: ["text must be a non-empty string"] }, 400);
+      if (mode !== undefined && mode !== "queue" && mode !== "interrupt") return c.json({ errors: ['mode must be "queue" or "interrupt"'] }, 400);
+      const attached = await checkAttachments(rawAttachments);
+      if (!attached.ok) return c.json({ errors: [attached.error] }, 400);
+      if (!(await engine!.hasConversation(found.meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
+      return keyed(name, async () => {
+        const fresh = await readChildArchitect(projectDir, name, node);
+        if (!fresh) return c.json({ errors: [`no subgraph node "${node}" in graph "${name}"`] }, 404);
+        if (attached.ids.length) {
+          let ref: ModelRef | undefined;
+          try { ref = parseModel(fresh.model); } catch { ref = undefined; }
+          const refused = imageGate(ref);
+          if (refused) return c.json({ errors: [refused] }, 422);
+        }
+        let sent: Awaited<ReturnType<typeof sendArchitectMessage>> | undefined;
+        try {
+          sent = await sendArchitectMessage(projectDir, name, fresh, text.trim(), attached.ids, engine!, undefined, undefined, mode === "interrupt" ? "interrupt" : "queue");
+        } catch (e) {
+          if (e instanceof UploadError) return c.json({ errors: [e.message] }, e.status);
+          throw e;
+        }
+        return c.json({ ok: true, ...(sent?.queued ? { queued: true } : {}) });
+      });
+    });
+
+    api.get("/graphs/:name/subgraphs/:node/architect/stream", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      const found = await childMeta(name, node);
+      if ("error" in found) return c.json({ errors: [found.error] }, found.status);
+      if (!(await engine!.hasConversation(found.meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
+      c.header("cache-control", "no-cache");
+      return streamSSE(c, async (stream) => {
+        const signal = c.req.raw.signal;
+        const closed = new Promise<void>((resolve) => {
+          stream.onAbort(() => resolve());
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        let stop: () => Promise<void> = () => Promise.resolve();
+        let done = false;
+        let heartbeat: ReturnType<typeof setInterval> | undefined;
+        const cleanup = async () => {
+          if (done) return;
+          done = true;
+          sender.close();
+          if (heartbeat !== undefined) clearInterval(heartbeat);
+          await stop().catch(() => {});
+          await stream.close().catch(() => {});
+        };
+        const sender = createSseSender({
+          write: (m) => stream.writeSSE(m),
+          onError: () => void cleanup(),
+        });
+        stop = await engine!.watch(found.meta.conversationId, (e) => {
+          sender.send(e.type, JSON.stringify(e));
+          if (stream.aborted) void cleanup();
+        });
+        heartbeat = setInterval(() => {
+          if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
+          sender.send("heartbeat", new Date().toISOString());
+        }, 15_000);
+        try { await closed; } finally { await cleanup(); }
+      });
+    });
+
+    api.post("/graphs/:name/subgraphs/:node/architect/model", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      const found = await childMeta(name, node);
+      if ("error" in found) return c.json({ errors: [found.error] }, found.status);
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const checked = await checkModelRef((body as { model?: unknown } | null)?.model);
+      if (!checked.ok) return c.json({ errors: [checked.error] }, 400);
+      return keyed(name, async () => {
+        const meta = await readChildArchitect(projectDir, name, node);
+        if (!meta) return c.json({ errors: [`no subgraph node "${node}" in graph "${name}"`] }, 404);
+        if (!(await engine!.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
+        const model = formatModel(checked.ref);
+        if (meta.model === model) return c.json({ ok: true, model });
+        let switched;
+        try { switched = await engine!.setArchitectModel(meta.conversationId, checked.ref); } catch (e) {
+          return c.json({ errors: [`could not switch the Architect model: ${(e as Error).message}`] }, 500);
+        }
+        if (!switched.ok) {
+          return switched.busy
+            ? c.json({ errors: ["the Architect is answering right now — wait for it to finish, then switch the model"] }, 409)
+            : c.json({ errors: [switched.error] }, 404);
+        }
+        await writeChildArchitect(projectDir, name, node, { ...meta, model });
+        return c.json({ ok: true, model });
+      });
+    });
+
     api.post("/graphs/:name/proposal/approve", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
@@ -1691,7 +1807,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1760,6 +1876,20 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
         ...(detection.error ? { error: detection.error } : {}),
       }),
     });
+  });
+
+  // Environment doctor: one report of the tools, paths, project repo and optional services.
+  app.get("/api/doctor", async (c) => {
+    const requested = c.req.query("project");
+    const summary = requested ? (await registry.list()).find((p) => p.id === requested) : undefined;
+    const url = new URL(c.req.url);
+    return c.json(await runDoctor({
+      ...doctor,
+      projectDir: summary?.path ?? projectDir,
+      port: Number(url.port || process.env.PORT || 4317),
+      host: c.req.header("host") ?? url.host,
+      refresh: c.req.query("refresh") === "1",
+    }));
   });
 
   if (settings) setIsolationSettingsProvider(() => settings.settings.isolation());

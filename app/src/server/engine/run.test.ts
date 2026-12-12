@@ -625,6 +625,9 @@ setTimeout(() => process.exit(0), 500);
     const items = (await engine!.items(done.nodes.a.conversationId!)).items as any[];
     const continuation = items.find((i) => i.kind === "user" && /The output check failed/.test(i.text ?? ""));
     expect(continuation?.text).toMatch(/repair/is);
+    // A9: the superseded conversation was told why it stopped, at the start of the continued run.
+    const supersededNote = items.find((i) => i.kind === "sys" && /superseded by a Retry/.test(i.text ?? ""));
+    expect(supersededNote?.text).toContain("Graphview restarts this node");
   }, 120_000);
 
   it("fails a node whose literal output is missing", async () => {

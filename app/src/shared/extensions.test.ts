@@ -126,6 +126,15 @@ describe("extension kinds in validateGraph", () => {
       [fork("a", "b1"), fork("a", "b2"), edge("b1", "j"), edge("b2", "j")]), o)).toEqual([]);
   });
 
+  it("rejects race on an extension agent kind", () => {
+    const o = opts([["ext:demo:worker", { base: "agent" }]]);
+    const g = graph(
+      [node("a"), node("w", { kind: "ext:demo:worker", race: 2, input: { files: ["a.md"] } })],
+      [edge("a", "w")],
+    );
+    expect(errs(g, o).join()).toMatch(/race is only allowed on agent nodes \(kind is "ext:demo:worker"\)/);
+  });
+
   it("honours branchRoot false and routes false", () => {
     const restricted = opts([["ext:demo:worker", { base: "agent", capabilities: { branchRoot: false } }]]);
     const g = graph([node("a"), node("b1", { kind: "ext:demo:worker", input: { files: ["a.md"] } }), node("b2", { input: { files: ["a.md"] } }), node("j", { kind: "join", prompt: "", output: { files: [], summary: true }, join: { mode: "merge-all" }, input: { files: ["b1.md", "b2.md"] } })],

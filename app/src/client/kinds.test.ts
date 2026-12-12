@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { LiveInboxItem, NodeUsage } from "../shared/runstate.ts";
 import { nodeKind, analyzeWorkspaces } from "../shared/validate.ts";
-import { askOptionsFor, attemptLabel, branchTint, conditionChoice, conditionRouteEdges, conditionRoutesLabel, edgeStroke, formatTokenCount, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, loopPassLabel, milestoneSpecLabel, outputTail, panelInbox, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, shortFileLabel, shortHash, usageAmountLabel, usageLabel, usageTitle } from "./kinds.ts";
+import { askOptionsFor, attemptLabel, branchTint, conditionChoice, conditionRouteEdges, conditionRoutesLabel, edgeStroke, formatTokenCount, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, loopPassLabel, milestoneSpecLabel, outputTail, ownerNodeId, panelInbox, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, shortFileLabel, shortHash, usageAmountLabel, usageLabel, usageTitle } from "./kinds.ts";
 import { displayStatus, finishedCount, isFinishedStatus, ST } from "./status.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -32,6 +32,18 @@ describe("kind helpers", () => {
     expect(panelInbox(sub, graph, inbox).map((i) => i.id)).toEqual(["q-leaf"]);
     // The nested subgraph's design id equals the root node's id, but the real node's panel shows only its own items.
     expect(panelInbox(root, graph, inbox).map((i) => i.id)).toEqual(["q-root"]);
+  });
+
+  it("routes a race's attempt and join inbox items to the race node's panel", () => {
+    const up = n({ id: "up" });
+    const work = n({ id: "work", race: 2, input: { files: [] } });
+    const graph: Graph = { name: "g", goal: "", version: 1, nodes: [up, work], edges: [{ from: "up", to: "work", label: "x" }] };
+    const item = (node: string, id: string): LiveInboxItem => ({ id, kind: "raise", node, conversationId: 1, taskId: 1, text: id });
+    const inbox = [item("work--r2", "held-r2"), item("work--racejoin", "q-join"), item("work", "own"), item("other", "other")];
+    expect(panelInbox(work, graph, inbox).map((i) => i.id)).toEqual(["held-r2", "q-join", "own"]);
+    expect(ownerNodeId(graph, "work--r2")).toBe("work");
+    expect(ownerNodeId(graph, "work--racejoin")).toBe("work");
+    expect(ownerNodeId(graph, "other")).toBeUndefined();
   });
 
   it("condition card lists route names and reserves a detail line", () => {

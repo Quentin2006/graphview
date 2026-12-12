@@ -110,6 +110,16 @@ describe("flattenGraph", () => {
     if (!r.ok) expect(r.errors.join("\n")).toMatch(/qualified id "sub--inner" collides with subgraph/);
   });
 
+  it("caps race expansion at the flatten budget instead of allocating every attempt", () => {
+    const g = graph(
+      [node("up", [], ["a.md"]), { ...node("work", ["a.md"], ["out.md"]), race: 10_000 }],
+      [ed("up", "work")],
+    );
+    const flat = flattenGraph(g);
+    expect(flat.problems.join("\n")).toMatch(/may expand to at most 150 nodes/);
+    expect(flat.graph.nodes.length).toBeLessThan(200);
+  });
+
   it("materialises the child's defaultModel on nodes without one", () => {
     const child: Graph = { ...graph([node("leaf", [], ["x.md"])]), defaultModel: "child-model" };
     const flat = flattenGraph(graph([sg("sub", child, ["leaf"])]));

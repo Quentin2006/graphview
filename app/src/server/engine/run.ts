@@ -1633,6 +1633,29 @@ export function createRunEngine(opts: RunEngineOptions): {
     const g = raceGroupOf(doc, nodeId);
     return !!g && g.attempts.includes(nodeId);
   };
+  /**
+   * A retry or re-run of a race member after its lanes were cleaned starts fresh: drop the
+   * group's cleanup marker and the stale lane/branch/workspace pointers it left behind.
+   * A lane that is no longer in doc.lanes is gone even when another member cleared the marker first.
+   */
+  const reopenRaceGroup = (doc: RunDocState, nodeIds: string[]): void => {
+    const lanes = { ...doc.lanes };
+    const groups = new Set<string>();
+    for (const nodeId of nodeIds) {
+      const group = raceGroupOf(doc, nodeId);
+      const rec = doc.nodes[nodeId];
+      if (!group || !rec) continue;
+      const stale = (doc.cleanedRaces ?? []).includes(group.id) || (!!rec.lane && !doc.lanes[rec.lane]);
+      if (!stale) continue;
+      groups.add(group.id);
+      if (rec.lane) delete lanes[rec.lane];
+      rec.lane = null;
+      rec.branch = null;
+      rec.workspaceDir = projectDir;
+    }
+    doc.lanes = lanes;
+    if (groups.size) doc.cleanedRaces = (doc.cleanedRaces ?? []).filter((id) => !groups.has(id));
+  };
 
   /** Count check failures independently. The next submission is a continuation of the same attempt. */
   async function recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold = false): Promise<void> {
@@ -4884,6 +4907,9 @@ Do the work now.`;
       const joinId = info.exits[0]!;
       if (doc.nodes[joinId]?.status !== "done") continue;
       const attempts = info.nodes.filter((n) => n !== joinId);
+      // A retried attempt is live again: keep its lane until it settles, even though the
+      // already-published race join is done.
+      if (attempts.some((a) => !["done", "failed", "skipped"].includes(doc.nodes[a]?.status ?? ""))) continue;
       for (const a of attempts) {
         const rec = doc.nodes[a];
         if (!rec) continue;
@@ -4897,7 +4923,11 @@ Do the work now.`;
         }
         const dir = (rec.lane ? doc.lanes[rec.lane]?.dir : undefined) ?? rec.workspaceDir;
         if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
-        if (rec.branch) await gitRunner(["branch", "-D", rec.branch], projectDir).catch(() => undefined);
+        if (rec.branch) {
+          await gitRunner(["branch", "-D", rec.branch], projectDir).catch(() => undefined);
+          // The durable mirror ref outlives the branch and makes the next fetch non-fast-forward.
+          await gitRunner(["update-ref", "-d", `refs/graphview/${rec.branch}`], projectDir).catch(() => undefined);
+        }
       }
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
@@ -5411,11 +5441,17 @@ Do the work now.`;
         const joinId = info.exits[0]!;
         const joinRec = doc.nodes[joinId];
         const picked = doc.joins[joinId]?.picked ?? undefined;
-        const raceStatus = joinRec?.status === "waiting" && states.includes("running") ? "running" as const
-          : (joinRec?.status ?? "waiting");
+        // A held/needs-user attempt parks the whole race on the person; surface it on the
+        // rollup (with its raise item) instead of leaving the join looking silently waiting.
+        const attemptStates = info.nodes.filter((n) => n !== joinId).map((a) => doc.nodes[a]?.status ?? "waiting");
+        const parked = attemptStates.includes("held") ? "held" as const : attemptStates.includes("needs-user") ? "needs-user" as const : undefined;
+        const joinStatus = joinRec?.status ?? "waiting";
+        const raceStatus = joinStatus !== "waiting" ? joinStatus
+          : parked ?? (states.includes("running") ? "running" as const : "waiting" as const);
         const raceNode: LiveNode = {
           status: raceStatus, conversationId: joinRec?.conversationId ?? null, kind: "agent",
           ...(joinRec?.summary ? { summary: joinRec.summary } : {}),
+          ...(joinRec?.failure ? { failure: joinRec.failure } : {}),
           ...(joinRec?.outputFiles ? { outputFiles: joinRec.outputFiles } : {}),
           ...(usage ? { usage } : {}),
           ...(picked ? { picked } : {}),
@@ -6058,6 +6094,7 @@ Do the work now.`;
         // A join retry is a new merge pass: stale bases/branchFiles from the discarded attempt would
         // make it diff from a commit that may no longer be its ancestor and report inverted changes.
         delete d.joins[node];
+        reopenRaceGroup(d, [node]);
         for (const item of d.inbox) if (item.node === node && !item.resolved &&
           !(rec.rejectedReview && item.kind === "raise" && item.reason === "changes-requested")) item.resolved = true;
         if (d.status === "attention" || d.status === "done") d.status = "running";
@@ -6172,6 +6209,7 @@ Do the work now.`;
           delete d.joins[id];
           for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
         }
+        reopenRaceGroup(d, reset);
         // Routes reopened by resetting a condition in the closure (retryNode does the same).
         for (const id of reopenSkipped(graph, reset, statuses)) {
           if (d.nodes[id]) d.nodes[id].status = "waiting";

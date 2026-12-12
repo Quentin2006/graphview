@@ -30,6 +30,8 @@ async function until<T>(what: string, fn: () => Promise<T | undefined | null | f
 
 /** out.txt content per race attempt suffix ("r1" | "r2" | "r3"); set per test. */
 let attemptContents: Record<string, string> = {};
+/** Attempt suffix that submits without its declared output, to park it on a contract raise. */
+let attemptSkipOutput: string | null = null;
 
 function raceModels() {
   const faux = fauxProvider();
@@ -63,8 +65,10 @@ function raceModels() {
     const suffix = /--(r\d+)$/.exec(nodeId)?.[1];
     if (toolResults.length < outputs.length) {
       const path = outputs[toolResults.length]!;
+      // The designated attempt writes elsewhere, so its declared output is missing at submit time.
+      const written = suffix && suffix === attemptSkipOutput ? "wrong.txt" : path;
       const content = suffix ? (attemptContents[suffix] ?? `attempt-${suffix}`) : path === "base.txt" ? "base" : "down";
-      return fauxAssistantMessage(fauxToolCall("write", { path, content }), { stopReason: "toolUse" });
+      return fauxAssistantMessage(fauxToolCall("write", { path: written, content }), { stopReason: "toolUse" });
     }
     return fauxAssistantMessage(fauxToolCall("submit_output", { files: outputs, summary: `summary-${nodeId}` }), { stopReason: "toolUse" });
   };
@@ -84,6 +88,7 @@ beforeEach(() => {
   resetTestFakePodman();
   resetPodmanCache();
   attemptContents = {};
+  attemptSkipOutput = null;
   dataDir = mkdtempSync(join(tmpdir(), "graphview-race-data-"));
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
@@ -210,17 +215,49 @@ describe("race (best-of-N) runs", () => {
     for (const a of v.nodes.work.race!.attempts) expect(existsSync(a.workspaceDir!)).toBe(false);
   }, 180_000);
 
-  it("all attempts failing the check fails the node and publishes nothing", async () => {
+  it("all attempts failing the check fails the node, publishes nothing and says why", async () => {
     attemptContents = { r1: "bad", r2: "bad", r3: "bad" };
     await setup(raceGraph("grep -qx ok out.txt"));
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const v = await waitDone("g");
     expect(v.status).toBe("attention");
     expect(v.nodes.work.status).toBe("failed");
+    expect(v.nodes.work.failure).toMatch(/All 3 race attempts failed/);
     expect(v.nodes.work.race?.attempts.map((a) => a.status)).toEqual(["failed", "failed", "failed"]);
     expect(v.nodes.work.race?.picked).toBeUndefined();
     expect(v.nodes.down.status).not.toBe("done");
     const files = git("ls-tree", "-r", "--name-only", "gv/g/main");
     expect(files).not.toContain("out.txt");
+  }, 180_000);
+
+  it("surfaces a held race attempt on the rollup instead of waiting silently", async () => {
+    attemptContents = { r1: "one", r2: "two", r3: "three" };
+    attemptSkipOutput = "r2";
+    await setup(raceGraph("test -s out.txt"));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const v = await until("held race attempt", async () => {
+      const live = await view("g");
+      return live?.inbox.some((i) => i.node === "work--r2" && i.kind === "raise" && !i.resolved) ? live : null;
+    });
+    expect(v.nodes.work.status).toBe("held");
+    expect(v.nodes.work.race?.attempts.find((a) => a.id === "work--r2")?.status).toBe("held");
+  }, 180_000);
+
+  it("re-runs a race after cleanup with fresh attempt lanes", async () => {
+    attemptContents = { r1: "bad", r2: "ok", r3: "bad" };
+    await setup(raceGraph("grep -qx ok out.txt"));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const first = await waitDone("g");
+    expect(first.nodes.work.race?.picked).toBe("work--r2");
+    // Cleanup removed both the attempt branches and their durable mirror refs.
+    expect(git("for-each-ref", "--format=%(refname)", "refs/graphview/gv/g/f/")).toBe("");
+    attemptContents = { r1: "bad", r2: "still-bad", r3: "ok" };
+    const res = await post("/api/graphs/g/nodes/work/run-from-here", {});
+    expect(res.status).toBe(200);
+    const again = await waitDone("g");
+    expect(again.status).toBe("done");
+    expect(again.nodes.work.race?.picked).toBe("work--r3");
+    expect(mainFile("out.txt").trim()).toBe("ok");
+    expect(git("for-each-ref", "--format=%(refname)", "refs/graphview/gv/g/f/")).toBe("");
   }, 180_000);
 });

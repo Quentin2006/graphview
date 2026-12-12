@@ -429,7 +429,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
         if (n[f] === undefined) continue;
         if (kind !== owner[f]) errors.push(`${w}: "${f}" is only allowed on ${owner[f]} nodes (kind is "${kindId}")`);
       }
-      if (n.race !== undefined && kind !== "agent") errors.push(`${w}: race is only allowed on agent nodes (kind is "${kindId}")`);
+      if (n.race !== undefined && kindId !== "agent") errors.push(`${w}: race is only allowed on agent nodes (kind is "${kindId}")`);
       if (n.model !== undefined && kind === "milestone") errors.push(`${w}: model is not allowed on milestone nodes`);
       if (n.model !== undefined && kind === "subgraph") errors.push(`${w}: model is not allowed on subgraph nodes`);
       if (n.isolation !== undefined && kind !== "agent")
@@ -558,6 +558,29 @@ function branchMembers(spaces: Record<string, string>, g: Graph): Array<[string,
 }
 
 // ---- graph rules ---------------------------------------------------------
+/** Race (best-of-N) placement rules, shared by the top-level graph and every subgraph child. */
+function raceRuleErrors(nodes: GraphNode[], edges: GraphEdge[], back: GraphEdge[]): string[] {
+  const errors: string[] = [];
+  const isBack = new Set(back);
+  const fwd = edges.filter((e) => !isBack.has(e));
+  for (const n of nodes) {
+    if (n.race === undefined) continue;
+    const incoming = fwd.filter((e) => e.to === n.id);
+    if (!incoming.length)
+      errors.push(`node "${n.id}": race needs at least one incoming edge (attempts fork from the first parent)`);
+    if (incoming.some((e) => e.fork === true))
+      errors.push(`node "${n.id}": race is not allowed on a fork branch root; the attempts would leave the fork group`);
+    if (edges.some((e) => e.from === n.id && e.fork === true))
+      errors.push(`node "${n.id}": race is not allowed on a node with fork edges leaving it; fork from the downstream node instead`);
+    if (back.some((e) => e.to === n.id))
+      errors.push(`node "${n.id}": race is not allowed on a loop target; remove race or the back edge into it`);
+    const firstParent = incoming[0]?.from;
+    if (firstParent && edges.some((e) => e.from === firstParent && e.fork === true))
+      errors.push(`node "${n.id}": race attempts fork from "${firstParent}", which already starts a fork group; race is not allowed there`);
+  }
+  return errors;
+}
+
 function validateGraphBase(input: unknown, opts: ValidateOptions = {}): ValidationResult {
   const errors: string[] = [];
   if (!checkShape(input, errors, opts)) return { ok: false, errors };
@@ -882,21 +905,7 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
   }
 
   // ---- race (best-of-N) rules ------------------------------------------------
-  for (const n of g.nodes) {
-    if (n.race === undefined) continue;
-    const incoming = fwd.filter((e) => e.to === n.id);
-    if (!incoming.length)
-      errors.push(`node "${n.id}": race needs at least one incoming edge (attempts fork from the first parent)`);
-    if (incoming.some((e) => e.fork === true))
-      errors.push(`node "${n.id}": race is not allowed on a fork branch root; the attempts would leave the fork group`);
-    if (g.edges.some((e) => e.from === n.id && e.fork === true))
-      errors.push(`node "${n.id}": race is not allowed on a node with fork edges leaving it; fork from the downstream node instead`);
-    if (back.some((e) => e.to === n.id))
-      errors.push(`node "${n.id}": race is not allowed on a loop target; remove race or the back edge into it`);
-    const firstParent = incoming[0]?.from;
-    if (firstParent && g.edges.some((e) => e.from === firstParent && e.fork === true))
-      errors.push(`node "${n.id}": race attempts fork from "${firstParent}", which already starts a fork group; race is not allowed there`);
-  }
+  errors.push(...raceRuleErrors(g.nodes, g.edges, back));
 
   return errors.length ? { ok: false, errors } : { ok: true, graph: g };
 }
@@ -969,13 +978,18 @@ export function flattenGraph(g: Graph): FlattenedGraph {
         // join as the single exit. Registered in `subgraphs` (race: true) so the
         // run view rolls the group up under the original node id.
         raceIds.add(n.id);
-        const attemptIds = Array.from({ length: n.race }, (_, i) => `${id}--r${i + 1}`);
+        const attemptIds: string[] = [];
         const joinId = `${id}--racejoin`;
-        attemptIds.forEach((aid, i) => {
+        // The budget is checked as the race grows, like the subgraph loops: an unvalidated
+        // graph.json with race: 1000000 must stop at the cap, never allocate a million nodes.
+        for (let i = 0; i < n.race && !exhausted(); i++) {
+          const aid = `${id}--r${i + 1}`;
+          attemptIds.push(aid);
           nodes.push({ ...n, id: aid, race: undefined, title: `${n.title} (race ${i + 1}/${n.race})` });
           budget.nodes++;
           internal.push({ from: aid, to: joinId, label: n.title });
-        });
+          budget.edges++;
+        }
         nodes.push({
           id: joinId, title: `${n.title} (race pick)`, kind: "join",
           join: { mode: "pick-one", pickBy: "user" }, prompt: "", input: { files: [] },
@@ -1021,11 +1035,14 @@ export function flattenGraph(g: Graph): FlattenedGraph {
       if (raceIds.has(e.to) && !forkedRace.has(e.to)) {
         // First parent of a race node becomes the fork source for every attempt.
         forkedRace.add(e.to);
-        for (const from of outPorts.get(e.from) ?? [])
+        for (const from of outPorts.get(e.from) ?? []) {
           for (const to of inPorts.get(e.to) ?? []) {
+            if (exhausted()) break;
             budget.edges++;
             edges.push({ from: from.id, to, label: e.label, fork: true, ...(from.route !== undefined || e.route !== undefined ? { route: from.route ?? e.route } : {}) });
           }
+          if (exhausted()) break;
+        }
         continue;
       }
       for (const from of outPorts.get(e.from) ?? []) {
@@ -1121,9 +1138,8 @@ function validateSubgraphs(g: Graph, depth: number, path: string[], designIds = 
     // A loop's back edge is not a reason to call its target "not an entry".
     const back = new Set(backEdges(child));
     const entries = child.nodes.filter((cn) => !child.edges.some((e) => !back.has(e) && e.to === cn.id)).map((cn) => cn.id);
-    for (const cn of child.nodes)
-      if (cn.race !== undefined && entries.includes(cn.id))
-        errors.push(`${label}: race node "${cn.id}" is a subgraph entry; race attempts fork from an internal upstream node, so give "${cn.id}" an internal parent first`);
+    // Placement rules are graph rules, so a race inside a child gets the same checks as a root one.
+    errors.push(...raceRuleErrors(child.nodes, child.edges, [...back]).map((e) => `${label}: ${e}`));
     const part = validatePart(child.nodes, child.edges, entries, spec.exits);
     if (!part.ok) errors.push(...part.errors.map((e) => `${label}: ${e}`));
     errors.push(...bridgeErrors(n, child, entries, spec.exits).map((e) => `${label}: ${e}`));

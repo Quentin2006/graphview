@@ -263,10 +263,31 @@ export function pickQuestionOptions(node: GraphNode, graph: Graph, text: string,
   return askOptionsFor(graph.edges.filter((e) => e.fork === true && parents.has(e.to)).map((e) => e.to));
 }
 
-/** Inbox items shown on a node's panel: its own, plus every child's for a subgraph (children run under qualified ids). */
+/**
+ * The design node a run/inbox id belongs to: itself when real, else the shallowest subgraph
+ * or race panel that owns it. Used by activity rows and deep links, which only know design ids.
+ */
+export function ownerNodeId(graph: Graph, id: string): string | undefined {
+  if (graph.nodes.some((n) => n.id === id)) return id;
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  let owner: { id: string; depth: number } | undefined;
+  for (const [design, info] of Object.entries(flattenGraph(graph).subgraphs)) {
+    if (!info.nodes.includes(id)) continue;
+    const n = byId.get(design);
+    // Only a real group panel owns members; a plain node that happens to share a nested design id does not.
+    if (!n || (nodeKind(n) !== "subgraph" && n.race === undefined)) continue;
+    if (!owner || info.depth < owner.depth) owner = { id: design, depth: info.depth };
+  }
+  return owner?.id;
+}
+
+/** Inbox items shown on a node's panel: its own, plus every child's for a subgraph or race (children run under synthetic ids). */
 export function panelInbox(node: GraphNode, graph: Graph, inbox: LiveInboxItem[]): LiveInboxItem[] {
-  if (nodeKind(node) !== "subgraph" || !node.subgraph) return inbox.filter((i) => i.node === node.id);
-  const members = new Set(flattenGraph(graph).subgraphs[node.id]?.nodes ?? []);
+  const info = flattenGraph(graph).subgraphs[node.id];
+  const isSubgraph = nodeKind(node) === "subgraph" && !!node.subgraph;
+  const isRace = node.race !== undefined && !!info?.race;
+  if (!isSubgraph && !isRace) return inbox.filter((i) => i.node === node.id);
+  const members = new Set(info?.nodes ?? []);
   return inbox.filter((i) => i.node === node.id || members.has(i.node));
 }
 

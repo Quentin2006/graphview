@@ -15,6 +15,7 @@ import { commitAll, mergeIntoTarget, type GitRunner } from "./gitflow.ts";
 import { createPr, findGraphPr, mergePr, pushBranch, waitForMergeability, type GhRunner, type GraphPullRequest } from "./github.ts";
 import { branchRoots, groupForJoin, mergeBranch, type JoinState } from "./join.ts";
 import { routeNames } from "./condition.ts";
+import { classifyCheckFailure, type CheckFailureClass } from "./check-classify.ts";
 import { nodeKind, pathProblem } from "../../shared/validate.ts";
 import { graphPrBody } from "./milestone.ts";
 import type { RaiseKind } from "./raise.ts";
@@ -98,7 +99,7 @@ export interface NodeToolHost {
   recordFailure(doc: RunDocState, nodeId: string, why: string): void;
   /** Point a node record at another conversation, releasing the roots of the one it leaves. */
   reuseConversation(r: { conversationId: number | null }, next: number | null): void;
-  recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold?: boolean): Promise<void>;
+  recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold?: boolean, failureClass?: CheckFailureClass): Promise<void>;
   markDone(doc: RunDocState, nodeId: string, summary: string, files: string[], materialization?: Materialization | null): void;
   /** Provenance record for an accepted result; optional so hosts without fingerprints still work. */
   materializationFor?(name: string, nodeId: string, part: {
@@ -128,6 +129,10 @@ export interface NodeToolHost {
   runMilestoneCheck(command: string, head: string, signal?: AbortSignal, meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }): Promise<MilestoneCheckResult>;
   runMilestoneCheckOnHost(command: string, head: string, signal?: AbortSignal): Promise<MilestoneCheckResult>;
   checkFailure(command: string, result: CheckResult): string | null;
+  /** Rerun a failed check once in a fresh ephemeral container; null when the node is not container-isolated. */
+  rerunCheckFresh(name: string, nodeId: string, command: string, signal?: AbortSignal): Promise<MilestoneCheckResult | null>;
+  /** Record that a check failed once and passed on the fresh-container rerun, so the submission is accepted. */
+  recordFlakyCheck(name: string, nodeId: string, seq: number, command: string): Promise<void>;
   afterNodeAccepted(name: string, nodeId: string, summary: string): Promise<AcceptedResult>;
   validateOutputs(root: string, node: GraphNode): Promise<{ ok: true; files: string[] } | { ok: false; why: string }>;
   mergeGraphHead(name: string, head: string): Promise<{ ok: true } | { ok: false; error: string; conflicted?: string[] }>;
@@ -253,7 +258,7 @@ export class NodeToolService {
       lockFor, markDone, mergeGraphHead, milestoneRefs, movedBase, nap, materializationFor,
       nodeIsolation, normalizeNodeUsage, plain, pushHeld, pushInbox, raiseNode,
       recUsageView, recordCheckFailure, recordFailure, recordHostReviewAllow, requestedNodeAborts, resolverStatus,
-      reuseConversation,
+      reuseConversation, rerunCheckFresh, recordFlakyCheck,
       runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, runShell, seedCheckDeps, serialize,
       signalGateAllow, spacesFor, testMode, tip, trackCheck, transcriptTail,
       validateOutputs, wakeRun,
@@ -279,7 +284,7 @@ export class NodeToolService {
       await raiseNode(name, where.node, "check-failed", why, rec.seq);
       return text(why, true);
     };
-    const failCheck = async (why: string, forceHold = false) => {
+    const failCheck = async (why: string, forceHold = false, failureClass: CheckFailureClass = "code") => {
       if (testMode() && process.env.GV_TEST_ABORT_NODE === where.node) {
         void harness.abortTask(Number(api.taskId) as never, ctx).catch(() => {});
         for (let i = 0; i < 100 && !context.abortSignal?.aborted; i++) await nap(5);
@@ -291,7 +296,7 @@ export class NodeToolService {
         isSuperseded(name, where.node, rec.seq) ||
         (current?.status === "waiting" && current.conversationId === null && current.seq !== rec.seq);
       if (!requested) {
-        await recordCheckFailure(name, where.node, rec.seq, why, forceHold);
+        await recordCheckFailure(name, where.node, rec.seq, why, forceHold, failureClass);
       }
       const held = (await readRun(name))?.nodes[where.node]?.status === "held";
       return text(`${why}\n${held ? "This node is held." : "Graphview restarts the node automatically."} Stop here.`, true);
@@ -374,7 +379,7 @@ export class NodeToolService {
               const key = `held-check-host.${api.taskId}.${suffix}`;
               const gate = await api.readSignal(GateDecision, key, context);
               if (gate?.kind === "value" && !gate.value.allow)
-                return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
+                return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`, true, "environment");
               if (gate === undefined) {
                 await api.commit(async (tx) => {
                   const doc = await runDoc(tx, name);
@@ -390,7 +395,7 @@ export class NodeToolService {
               result = await trackCheck(Number(api.conversationId), runShell(node.output.check, checkTimeoutMs(), context.abortSignal, dir));
             }
             const failure = checkFailure(node.output.check, result);
-            if (failure) return failCheck(failure, result.groupAlive);
+            if (failure) return failCheck(failure, result.groupAlive, classifyCheckFailure(result));
             const postCheckStatus = await resolverStatus(dir);
             const offending = [...postCheckStatus.entries()]
               .filter(([path, xy]) => preCheckStatus.get(path) !== xy).map(([path]) => path);
@@ -489,6 +494,7 @@ export class NodeToolService {
         try {
           let result = await trackCheck(Number(api.conversationId), runMilestoneCheck(node.output.check, reviewed.head, context.abortSignal,
             { graph: name, node: where.node, dockerfileRefs: [reviewed.head, reviewed.base] }));
+          let onHost = false;
           if (result.containerUnavailable !== undefined) {
             // Fail closed: candidate code must not run on the host because Podman/a container
             // happened to be unavailable. The host fallback has its OWN gate: a risky-check
@@ -497,7 +503,7 @@ export class NodeToolService {
             const key = `held-check-host.${api.taskId}.${suffix}`;
             const state = await api.readSignal(GateDecision, key, context);
             if (state?.kind === "value" && !state.value.allow)
-              return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
+              return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`, true, "environment");
             if (state === undefined) {
               await api.commit(async (tx) => {
                 const doc = await runDoc(tx, name);
@@ -511,9 +517,23 @@ export class NodeToolService {
               return park([GateDecision.key(key)]);
             }
             result = await trackCheck(Number(api.conversationId), runMilestoneCheckOnHost(node.output.check, reviewed.head, context.abortSignal));
+            onHost = true;
           }
-          const failure = checkFailure(node.output.check, result);
-          if (failure) return failCheck(failure, result.groupAlive);
+          let failure = checkFailure(node.output.check, result);
+          let failureClass = classifyCheckFailure(result);
+          if (failure && !result.groupAlive && !onHost && !context.abortSignal?.aborted) {
+            // A flaky check must not spend an attempt: rerun once in a fresh container before failing.
+            const rerun = await trackCheck(Number(api.conversationId), runMilestoneCheck(node.output.check, reviewed.head, context.abortSignal,
+              { graph: name, node: where.node, dockerfileRefs: [reviewed.head, reviewed.base] }));
+            if (rerun.containerUnavailable === undefined && rerun.ok && rerun.code === 0) {
+              await recordFlakyCheck(name, where.node, rec.seq, node.output.check);
+              failure = null;
+            } else if (rerun.containerUnavailable === undefined) {
+              failure = `${failure}\nA rerun in a fresh container also failed:\n${checkFailure(node.output.check, rerun) ?? `exit ${rerun.code}`}`;
+              failureClass = classifyCheckFailure(rerun);
+            }
+          }
+          if (failure) return failCheck(failure, result.groupAlive, failureClass);
         } finally {
           await lockFor(name).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
         }
@@ -645,8 +665,20 @@ export class NodeToolService {
       if (node.output.check) {
         // An aborted conversation kills the check child; the await below keeps the lock until it exits.
         const check = await execForNode(name, where.node, node.output.check, checkTimeoutMs(), context.abortSignal);
-        const failure = checkFailure(node.output.check, check);
-        if (failure) return failCheck(failure, check.groupAlive);
+        let failure = checkFailure(node.output.check, check);
+        let failureClass = classifyCheckFailure(check);
+        if (failure && !check.groupAlive && !context.abortSignal?.aborted) {
+          // A flaky check must not spend an attempt: rerun once in a fresh container before failing.
+          const rerun = await rerunCheckFresh(name, where.node, node.output.check, context.abortSignal);
+          if (rerun && rerun.ok && rerun.code === 0) {
+            await recordFlakyCheck(name, where.node, rec.seq, node.output.check);
+            failure = null;
+          } else if (rerun) {
+            failure = `${failure}\nA rerun in a fresh container also failed:\n${checkFailure(node.output.check, rerun) ?? `exit ${rerun.code}`}`;
+            failureClass = classifyCheckFailure(rerun);
+          }
+        }
+        if (failure) return failCheck(failure, check.groupAlive, failureClass);
       }
 
       // Test-only: die after the check but before the durable completion commit.

@@ -440,7 +440,8 @@ it("fails the milestone check without running it on the host when the fallback i
   expect(held.id).toMatch(/^held-check-host-/);
   await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, false);
   const run = await fixture.done();
-  expect(run.nodes.m).toMatchObject({ status: "held", checkFailures: 1 });
+  expect(run.nodes.m).toMatchObject({ status: "held", envCheckFailures: 1, lastCheckClass: "environment" });
+  expect(run.nodes.m.checkFailures ?? 0).toBe(0);
   expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({
     reason: "check-failed", text: expect.stringContaining("user denied running it on the host"),
   });
@@ -533,7 +534,8 @@ it("fails the resolver submit without running its check on the host when the con
   expect(held.reason).toMatch(/container unavailable/);
   await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, false);
   const run = await fixture.done();
-  expect(run.nodes.m).toMatchObject({ status: "held", checkFailures: 1 });
+  expect(run.nodes.m).toMatchObject({ status: "held", envCheckFailures: 1, lastCheckClass: "environment" });
+  expect(run.nodes.m.checkFailures ?? 0).toBe(0);
   expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({
     reason: "check-failed", text: expect.stringContaining("user denied running it on the host"),
   });

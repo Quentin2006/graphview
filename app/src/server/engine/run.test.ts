@@ -627,6 +627,22 @@ setTimeout(() => process.exit(0), 500);
     expect(continuation?.text).toMatch(/repair/is);
   }, 120_000);
 
+  it("classifies an environment check failure: it does not spend raiseAfter, two in a row hold", async () => {
+    setRunSettings({ maxAttempts: 1, raiseAfter: 1 });
+    await setup({ name: "g", goal: "environment check", version: 1,
+      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT; SUBMIT ON RETRY", ["src/a.ts"], "definitely-not-a-real-command")], edges: [] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const held = await waitDone("g");
+    expect(held.nodes.a.status).toBe("held");
+    // The code counter stays at zero (raiseAfter is 1, yet the first failure did not hold);
+    // the environment counter holds the node on the second.
+    expect(held.nodes.a.checkFailures ?? 0).toBe(0);
+    expect(held.nodes.a.envCheckFailures).toBe(2);
+    expect(held.nodes.a.lastCheckClass).toBe("environment");
+    expect(held.nodes.a.failure).toMatch(/environment/i);
+    expect(held.inbox.some((i) => i.kind === "raise" && i.node === "a" && /^Environment:/.test(i.text.split("\n").at(-1) ?? ""))).toBe(true);
+  }, 120_000);
+
   it("fails a node whose literal output is missing", async () => {
     await setup({ name: "g", goal: "validation demo", version: 1, 
       nodes: [one(node("a", "A", "SUBMIT", ["src/missing.ts"]))], edges: [] });

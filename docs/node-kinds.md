@@ -149,6 +149,8 @@ When a back edge is taken:
 
 Any agent, join or milestone may declare `output.check` — a shell command evaluated in the node's workspace before `submit_output` is accepted. A milestone check runs in an ephemeral networkless container over a fresh worktree of the reviewed head; the host checkout's installed `node_modules` are linked into that worktree and mounted read-only, so ordinary dependency-using checks (e.g. `npm test`) work without installing anything. Installing new dependencies and commands that need `.git` metadata are not available there.
 - Non-zero exit → engine **re-prompts the same node** with check output appended. Same attempt; no new attempt counted.
+- The failure is **classified**: `environment` (container runtime unavailable, the command never ran: exit 124/125/126/127/137, killed or timed out, missing tool or module, network, disk or memory) or `code`. Environment failures do **not** spend the `raiseAfter` budget; **two in a row hold the node**. The failure text says which class it is.
+- On a container-isolated node a failed check is **rerun once in a fresh ephemeral container** over the same workspace. If the rerun passes the check is flaky: the submission is accepted, `flakyChecks` is recorded and a run note is written. If the rerun also fails, both outputs are reported.
 - Node tracks a **check-failure counter** separate from loop counter.
 - Counter reaching `raiseAfter` (and every multiple) triggers raising. This limit applies to check failures only; loops use `loopBudget` instead.
 

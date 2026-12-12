@@ -134,6 +134,12 @@ export interface LiveNode {
   lastCheckFailSha?: string | null;
   /** Consecutive check failures whose submission made no file changes since the previous failed check. */
   noProgressChecks?: number;
+  /** Class of the latest failed check: an environment problem or the node's code. */
+  lastCheckClass?: "environment" | "code";
+  /** Consecutive environment-class check failures; they do not count toward the code raiseAfter limit. */
+  envCheckFailures?: number;
+  /** Checks that failed once and passed on a fresh-container rerun (flaky); their submissions were accepted. */
+  flakyChecks?: number;
   /** Effective isolation of this node's execution ("container" by default). */
   isolation?: NodeIsolation;
   /** Lane id and container used by this node (container nodes). */

@@ -186,12 +186,20 @@ export function GraphOutline({ graph, statuses = {}, attention, selectedId, onSe
     if (focusedKey && !byKey.has(focusedKey)) setFocusedKey(flat[0]?.key ?? "");
   }, [focusedKey, byKey, flat]);
 
-  // Selection made elsewhere (canvas, sidebar, palette) moves the roving row to match.
+  // Selection made elsewhere (canvas, sidebar, palette) moves the roving row to match —
+  // but only when the selected key itself changes. A data refresh (the 5s status poll
+  // rebuilds `byKey`) with the same selection must never steal the roving row from the
+  // focused item. The key is only marked synced once its row exists, so a selection
+  // that arrives before its row (graph reload) still syncs when the row appears.
+  const syncedSelected = useRef<string | null | undefined>(undefined);
   useEffect(() => {
+    if (selectedId === syncedSelected.current) return;
     if (!selectedId || !byKey.has(selectedId)) return;
-    const cur = byKey.get(focusedKey);
-    if (cur && cur.rootId !== selectedId) setFocusedKey(selectedId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    syncedSelected.current = selectedId;
+    setFocusedKey((prev) => {
+      const cur = byKey.get(prev);
+      return cur && cur.rootId !== selectedId ? selectedId : prev;
+    });
   }, [selectedId, byKey]);
 
   // Visible focus follows keyboard navigation (never on mount or external selection).
@@ -241,8 +249,8 @@ export function GraphOutline({ graph, statuses = {}, attention, selectedId, onSe
       aria-expanded={n.children.length ? expanded.has(n.key) : undefined}
       aria-label={n.label}
       className={"go-item" + (n.key === selectedId ? " go-sel" : "")}
-      onFocus={() => setFocusedKey(n.key)}
-      onClick={(e) => { e.currentTarget.focus({ preventScroll: true }); onSelect(n.rootId); }}>
+      onFocus={(e) => { if (e.target === e.currentTarget) setFocusedKey(n.key); }}
+      onClick={(e) => { e.stopPropagation(); e.currentTarget.focus({ preventScroll: true }); onSelect(n.rootId); }}>
       <span className="go-row" style={{ paddingLeft: `${n.level * 18}px` }}>
         <i className={"dot " + n.status} aria-hidden="true" style={{ background: ST[n.status]?.color }} />
         <span className="go-title">{n.title}</span>

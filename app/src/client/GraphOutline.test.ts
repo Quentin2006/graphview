@@ -183,6 +183,41 @@ describe("GraphOutline component", () => {
     expect(onSelect).toHaveBeenCalledWith("sub");
   });
 
+  it("ArrowRight into a child leaves DOM focus and the roving tabindex on the child, not the parent", async () => {
+    await render();
+    row("sub").focus();
+    await keyDown("ArrowRight");
+    expect(document.activeElement).toBe(row("sub--leaf-a"));
+    expect(row("sub--leaf-a").tabIndex).toBe(0);
+    expect(row("sub").tabIndex).toBe(-1);
+  });
+
+  it("clicking a nested child calls onSelect exactly once", async () => {
+    const onSelect = await render();
+    await act(async () => { row("sub--leaf-b").click(); });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith("sub");
+  });
+
+  it("a status poll (same selection, fresh data) does not move the roving row away from the focused item", async () => {
+    const onSelect = vi.fn();
+    root = createRoot(container!);
+    const el = (statuses: Record<string, string>, sel: string) =>
+      createElement(GraphOutline, { graph, statuses: statuses as never, selectedId: sel, onSelect });
+    await act(async () => { root!.render(el({ plan: "done" }, "build")); });
+    await act(async () => { row("review").focus(); });
+    expect(row("review").tabIndex).toBe(0);
+    // 5s poll shape: new statuses object, same selectedId.
+    await act(async () => { root!.render(el({ plan: "running", build: "done" }, "build")); });
+    expect(document.activeElement).toBe(row("review"));
+    expect(row("review").tabIndex).toBe(0);
+    expect(row("build").tabIndex).toBe(-1);
+    // But a genuine selection change still syncs the roving row.
+    await act(async () => { root!.render(el({ plan: "running", build: "done" }, "plan")); });
+    expect(row("plan").tabIndex).toBe(0);
+    expect(row("review").tabIndex).toBe(-1);
+  });
+
   it("status changes update the row text and announce through the live region", async () => {
     const onSelect = vi.fn();
     root = createRoot(container!);

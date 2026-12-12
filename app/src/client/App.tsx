@@ -1919,14 +1919,16 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [openGraph, paletteOpen, projects, query, settingsOpen, mergedGraphs]);
 
-  // Ctrl/Cmd+O toggles the text outline (only with a graph open; ⌘K's contenteditable-only guard).
+  // Ctrl/Cmd+O toggles the text outline (only with a graph open). Unlike ⌘K it must
+  // also skip input/textarea/select targets: there Ctrl+O is the browser's own
+  // shortcut, so don't preventDefault or toggle while the user is typing.
   const hasGraph = !!graph;
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "o") return;
       if (!hasGraph || settingsOpen || paletteOpen || libraryOpen || shortcutsOpen || connectOpen) return;
       const t = e.target as HTMLElement | null;
-      if (t?.isContentEditable) return;
+      if (t?.isContentEditable || t?.closest?.("input, textarea, select")) return;
       e.preventDefault();
       setOutlineOpen((v) => !v);
     };

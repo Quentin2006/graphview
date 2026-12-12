@@ -139,11 +139,13 @@ async function revParse(ref: string, cwd: string, runner: GitRunner, lane = fals
  */
 export async function ensureGraphBranch(args: {
   hostRepo: string; graph: string; runner?: GitRunner;
+  /** Start the graph branch at this commit instead of HEAD (a branch or PR head chosen by the user). */
+  base?: { sha: string; label: string };
 }): Promise<
   | { ok: true; branch: string; head: string; created: boolean; dirty: boolean }
   | ErrorResult
 > {
-  const { hostRepo, graph, runner = systemGitRunner } = args;
+  const { hostRepo, graph, runner = systemGitRunner, base } = args;
   const branch = `gv/${cleanRef(graph)}/main`;
   const inside = await runner(["rev-parse", "--is-inside-work-tree"], hostRepo);
   if (!inside.ok || inside.stdout.trim() !== "true") {
@@ -152,6 +154,8 @@ export async function ensureGraphBranch(args: {
 
   const head = await revParse("HEAD", hostRepo, runner);
   if (!head) return fail("The project has no commits yet: commit something before starting a graph.");
+  if (base && !/^[0-9a-f]{40,64}$/.test(base.sha)) return fail("the base commit is not a valid commit id");
+  if (base && !(await revParse(base.sha, hostRepo, runner))) return fail(`Cannot resolve ${base.label} (${base.sha}).`);
 
   const status = await runner(["status", "--porcelain"], hostRepo);
   if (!status.ok) return fail(gitError(["status", "--porcelain"], hostRepo, status));
@@ -159,17 +163,20 @@ export async function ensureGraphBranch(args: {
 
   if (await refExists(branch, hostRepo, runner)) {
     const existing = await revParse(branch, hostRepo, runner);
+    if (base && existing && existing !== base.sha)
+      return fail(`Graph branch ${branch} already exists at ${existing}; reset the graph before starting from ${base.label}.`);
     return { ok: true, branch, head: existing ?? head, created: false, dirty };
   }
-  const created = await runner(["branch", branch, head], hostRepo);
+  const start = base ? base.sha : head;
+  const created = await runner(["branch", branch, start], hostRepo);
   if (!created.ok) {
     // Two Run starts can race between the check above and this create; losing the
     // race is fine as long as the other starter's branch is now there.
     const existing = await revParse(branch, hostRepo, runner);
     if (existing) return { ok: true, branch, head: existing, created: false, dirty };
-    return fail(gitError(["branch", branch, head], hostRepo, created));
+    return fail(gitError(["branch", branch, start], hostRepo, created));
   }
-  return { ok: true, branch, head, created: true, dirty };
+  return { ok: true, branch, head: start, created: true, dirty };
 }
 
 /** Create or reset a child graph's lane branch at an accepted source tip. */

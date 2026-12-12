@@ -1163,6 +1163,19 @@ function ContainersTab({ settings, onSettings }: {
             </select>
           </div>
         </div>
+        <div className="set-row">
+          <div className="set-row-label">
+            <div className="set-row-name">PR babysitter</div>
+            <div className="set-help">When on, new review comments and CI failures on the open graph PR are sent to the milestone node automatically. Off by default.</div>
+          </div>
+          <div className="set-row-ctl">
+            <label>
+              <input type="checkbox" aria-label="PR babysitter" checked={settings.prBabysitter ?? false}
+                disabled={!!saving} onChange={(e) => void save({ prBabysitter: e.target.checked })} />
+              {" "}Route PR feedback into the graph
+            </label>
+          </div>
+        </div>
       </>}
       {errors && <div className="errors">{errors}</div>}
     </section>

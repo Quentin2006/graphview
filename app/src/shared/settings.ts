@@ -85,6 +85,8 @@ export const HOST_REVIEWS: readonly HostReview[] = ["ask", "auto"];
 export interface IsolationSettings {
   prBackend: PrBackend;
   hostReview: HostReview;
+  /** PR babysitter: route new graph-PR review comments and CI failures into the owning milestone node. Off by default. */
+  prBabysitter: boolean;
 }
 
 /** One remote worker machine (a dumb per-lane executor reached over ssh). */

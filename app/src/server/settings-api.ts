@@ -258,7 +258,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object");
     const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> & {
-      prBackend?: string; hostReview?: string; workers?: unknown; run?: Record<string, unknown>;
+      prBackend?: string; hostReview?: string; prBabysitter?: unknown; workers?: unknown; run?: Record<string, unknown>;
     } = {};
     const errors: string[] = [];
     for (const role of MODEL_ROLES) {
@@ -276,6 +276,10 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       if (typeof b.hostReview !== "string" || !(HOST_REVIEWS as readonly string[]).includes(b.hostReview))
         errors.push("hostReview must be ask or auto");
       else patch.hostReview = b.hostReview as import("../shared/settings.ts").HostReview;
+    }
+    if (b.prBabysitter !== undefined) {
+      if (typeof b.prBabysitter !== "boolean") errors.push("prBabysitter must be true or false");
+      else patch.prBabysitter = b.prBabysitter;
     }
     if (b.run !== undefined) {
       const checked = checkRunPatch(b.run);

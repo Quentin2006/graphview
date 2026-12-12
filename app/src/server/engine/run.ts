@@ -1479,17 +1479,43 @@ export function handoffEntry(args: {
     edge?.route?.trim() ? `route: ${edge.route.trim()}` : "",
     edge?.label?.trim() ? `label: ${edge.label.trim()}` : "",
   ].filter(Boolean);
-  const text = summary ?? "(none)";
-  // A multi-line summary keeps its own headings: indent it so it stays inside this entry.
-  const summaryLines = text.includes("\n")
-    ? ["  summary:", ...text.split("\n").map((line) => `    ${line}`)]
-    : [`  summary: ${text}`];
-  return [
+  // One handoff entry per line: a condition's reason is free text and may span lines.
+  const reason = routeReason?.trim().replace(/\s*\r?\n\s*/g, " ");
+  const text = summary ?? "";
+  const lines = [
     `- Node "${node.id}" (${node.title})${via.length ? ` via ${via.join("; ")}` : ""}`,
-    routeReason?.trim() ? `  route reason: ${routeReason.trim()}` : "",
-    ...summaryLines,
-    `  files: ${(files ?? node.output.files).join(", ")}`,
-  ].filter(Boolean).join("\n");
+    reason ? `  route reason: ${reason}` : "",
+  ];
+  // A multi-line summary keeps its own headings: indent it so it stays inside this entry.
+  if (text.includes("\n")) lines.push("  summary:", ...text.split("\n").map((line) => `    ${line}`));
+  else if (text) lines.push(`  summary: ${text}`);
+  else if (!reason) lines.push("  summary: (none)");
+  lines.push(`  files: ${(files ?? node.output.files).join(", ")}`);
+  return lines.filter(Boolean).join("\n");
+}
+
+/** Handoff entries for every DONE upstream node, from the edge that actually delivered it.
+ *  One entry per upstream node (parallel edges collapse) and skipped parents are named separately. */
+export function upstreamHandoffEntries(graph: Graph, nodeId: string, doc: RunDocState | undefined): { handoffs: string[]; skipped: string[] } {
+  const incoming = withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)
+    .filter((e) => e.route === undefined || doc?.nodes[e.from]?.route === e.route || doc?.nodes[e.from]?.status === "skipped");
+  const handoffs: string[] = [];
+  const skipped: string[] = [];
+  const seen = new Set<string>();
+  for (const edge of incoming) {
+    if (seen.has(edge.from)) continue;
+    seen.add(edge.from);
+    const u = graph.nodes.find((n) => n.id === edge.from);
+    if (!u) continue;
+    const r = doc?.nodes[u.id];
+    const status = r?.status ?? "waiting";
+    if (status === "done") {
+      const reason = r?.routeReason ?? null;
+      // A condition's summary is its route reason: hand it over once.
+      handoffs.push(handoffEntry({ node: u, edge, routeReason: reason, summary: r?.summary === reason ? null : r?.summary, files: r?.outputFiles ?? u.output.files }));
+    } else if (status === "skipped") skipped.push(`${u.id} (${u.title})`);
+  }
+  return { handoffs, skipped };
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
@@ -3908,24 +3934,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   /** Handoff text of every DONE upstream node, from the edge that actually delivered it.
    *  Skipped parents are named separately in the first message. */
   async function upstreamHandoffs(graph: Graph, nodeId: string): Promise<{ handoffs: string[]; skipped: string[] }> {
-    const docNow = await readRun(graph.name);
-    const incoming = withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)
-      .filter((e) => e.route === undefined || docNow?.nodes[e.from]?.route === e.route || docNow?.nodes[e.from]?.status === "skipped");
-    const handoffs: string[] = [];
-    const skipped: string[] = [];
-    const seen = new Set<string>();
-    for (const edge of incoming) {
-      if (seen.has(edge.from)) continue;
-      seen.add(edge.from);
-      const u = nodeOf(graph, edge.from);
-      if (!u) continue;
-      const status = docNow?.nodes[u.id]?.status ?? "waiting";
-      if (status === "done") {
-        const r = docNow?.nodes[u.id];
-        handoffs.push(handoffEntry({ node: u, edge, routeReason: r?.routeReason, summary: r?.summary, files: r?.outputFiles ?? u.output.files }));
-      } else if (status === "skipped") skipped.push(`${u.id} (${u.title})`);
-    }
-    return { handoffs, skipped };
+    return upstreamHandoffEntries(graph, nodeId, await readRun(graph.name));
   }
 
   /**

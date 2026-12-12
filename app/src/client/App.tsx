@@ -900,7 +900,9 @@ export function App() {
       const wantProject = link?.project ?? saved?.projectId;
       const savedProject = wantProject ? list.find((p) => p.id === wantProject && !p.missing) : undefined;
       const pick = savedProject ?? list.find((p) => p.isDefault && !p.missing) ?? list.find((p) => !p.missing) ?? list[0];
-      const restoreName = link ? link.graph ?? null : saved && typeof saved.name === "string" ? saved.name : null;
+      // A graphless launch link (e.g. the /p/<project> URL this app writes when no graph
+      // is open) must not discard the saved graph of that same project on reload.
+      const restoreName = link?.graph ?? (saved && saved.projectId === wantProject && typeof saved.name === "string" ? saved.name : null);
       // A saved graph that no longer exists is handled by the 404 path of the graph loader.
       if (pick) setCurrent((cur) => (cur && list.some((p) => p.id === cur.projectId) ? cur : { projectId: pick.id, name: savedProject || !wantProject ? restoreName : null }));
       else setError("no projects available");
@@ -1626,7 +1628,7 @@ export function App() {
       else if (st === "done") doneRows.push(row("done", ""));
     }
   }
-  const skillCount = data?.skillProposals?.length ?? 0;
+  const skillCount = (data?.skillProposals?.length ?? 0) + (data?.knowledgeProposals?.length ?? 0);
   const proposalWarnings = graphDiff ? graphAccessFlags(graphDiff).filter((f) => f.severity === "warning").length : 0;
   const proposalRows: ActivityRow[] = graph && proposal ? [{
     key: "proposal", group: "proposal", title: `Architect proposal v${proposal.graph.version}`,
@@ -1634,7 +1636,7 @@ export function App() {
     selected: sel.type === "architect", onClick: () => { select({ type: "architect" }); if (graphDiff) setCanvasMode("proposed"); },
   }] : [];
   if (skillCount) proposalRows.push({
-    key: "skill-proposals", group: "proposal", title: "Skill proposals",
+    key: "skill-proposals", group: "proposal", title: "Skill and knowledge proposals",
     text: `${skillCount} waiting on you: review in Architect`, badge: skillCount,
     selected: sel.type === "architect", onClick: () => select({ type: "architect" }),
   });
@@ -1657,7 +1659,7 @@ export function App() {
           maxAttemptRaises: g.legacy || data.legacy ? [] : maxAttemptRaiseIds(live),
           userItems: g.legacy || data.legacy ? [] : live.inbox.filter(needsUser).map((i) => ({ id: i.id, node: i.node, reason: i.reason, text: i.text })),
           actions: (live.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning })),
-          needYou: g.legacy || data.legacy ? 0 : countRunAttention(live) + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0),
+          needYou: g.legacy || data.legacy ? 0 : countRunAttention(live) + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0) + (data.knowledgeProposals?.length ?? 0),
         };
       });
     }
@@ -2250,6 +2252,7 @@ export function App() {
             graphKey={curKey ?? undefined} hidden={activeTab !== "chat"}
             actions={effLive?.actions ?? []} raises={inbox.filter((i) => i.kind === "raise" && i.to === "architect")}
             skillProposals={data.skillProposals ?? []}
+            knowledgeProposals={data.knowledgeProposals ?? []}
             hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
             referencedNodes={referencedIds.flatMap((id) => { const n = graph.nodes.find((x) => x.id === id); return n ? [{ id: n.id, title: n.title }] : []; })}
             onRemoveReferenced={(id) => setRefsState((prev) => ({ ...prev, ids: prev.ids.filter((x) => x !== id) }))}

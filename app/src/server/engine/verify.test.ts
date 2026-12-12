@@ -230,7 +230,7 @@ describe("lockOrigin", () => {
   });
 
   it("tunnels CONNECT only to the target origin", async () => {
-    const echo = createTcpServer((socket) => socket.pipe(socket));
+    const echo = createTcpServer((socket) => { socket.on("error", () => {}); socket.pipe(socket); });
     const echoPort = await listen(echo);
     const lock = await lockOrigin(`http://127.0.0.1:${echoPort}`);
     try {
@@ -255,6 +255,50 @@ describe("lockOrigin", () => {
     } finally {
       await lock.close();
       await close(echo);
+    }
+  });
+
+  it("survives a client reset while a CONNECT is refused", async () => {
+    const lock = await lockOrigin("http://127.0.0.1:3000");
+    const uncaught: Error[] = [];
+    const onUncaught = (error: Error) => { uncaught.push(error); };
+    process.on("uncaughtException", onUncaught);
+    try {
+      const proxy = new URL(lock.proxyUrl);
+      const socket = netConnect(Number(proxy.port), proxy.hostname);
+      socket.on("error", () => {});
+      await new Promise<void>((ready) => socket.once("connect", ready));
+      socket.write("CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n");
+      await new Promise<void>((done) => socket.once("data", () => done()));
+      socket.resetAndDestroy();
+      await new Promise((done) => setTimeout(done, 50));
+      expect(uncaught).toEqual([]);
+      // The proxy is still serving other requests.
+      expect((await requestThrough(lock.proxyUrl, "http://127.0.0.1:3001/other")).status).toBe(204);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      await lock.close();
+    }
+  });
+
+  it("drops the upstream request when the client resets", async () => {
+    let upstreamClosed: () => void = () => {};
+    const gone = new Promise<void>((done) => { upstreamClosed = done; });
+    const target = createServer((req) => { req.socket.once("close", upstreamClosed); });
+    const port = await listen(target);
+    const lock = await lockOrigin(`http://127.0.0.1:${port}`);
+    try {
+      const proxy = new URL(lock.proxyUrl);
+      const req = httpRequest({ hostname: proxy.hostname, port: proxy.port, path: `http://127.0.0.1:${port}/slow`, headers: { "sec-fetch-mode": "no-cors" } });
+      req.on("error", () => {});
+      req.end();
+      await new Promise((done) => setTimeout(done, 50));
+      req.destroy();
+      await Promise.race([gone, new Promise((_, fail) => setTimeout(() => fail(new Error("the upstream request stayed open")), 1000))]);
+    } finally {
+      await lock.close();
+      target.closeAllConnections();
+      await close(target);
     }
   });
 
@@ -482,7 +526,7 @@ describe("real browser smoke", () => {
   // can record it. It must count as a blocked navigation with a clean reason, not a raw net:: tunnel error.
   it.skipIf(!realChromium)("records an https redirect hop refused at CONNECT as a blocked navigation", async () => {
     const hits: string[] = [];
-    const elsewhere = createTcpServer((socket) => { hits.push("connected"); socket.destroy(); });
+    const elsewhere = createTcpServer((socket) => { hits.push("connected"); socket.on("error", () => {}); socket.destroy(); });
     await new Promise<void>((ready) => elsewhere.listen(0, "127.0.0.1", ready));
     const elsewherePort = (elsewhere.address() as AddressInfo).port;
     const target = createServer((req, res) => {

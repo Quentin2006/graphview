@@ -22,6 +22,11 @@ describe("args", () => {
     expect(args.values.wait).toBe(true);
   });
 
+  it("recognizes the no-key demo entry point", () => {
+    const args = parseCliArgs(["--demo"]);
+    expect(args.values.demo).toBe(true);
+  });
+
   it("treats the first positional after token as the subcommand", () => {
     const args = parseCliArgs(["token", "create", "--scope", "read", "--scope", "run"]);
     expect(args.subcommand).toBe("create");

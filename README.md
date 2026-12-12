@@ -85,6 +85,11 @@ The old v1 — with per-node worktrees, the app's own git workflow, checkpoints,
 
 ## Setup
 
+Try Graphview without configuring a model or API key with `graphview --demo`. This starts a clearly
+labelled demo server with a scripted faux model and a sample welcome-page graph. Describe a goal in
+the Architect chat, review and apply its proposal, then run the graph. The demo uses a temporary
+project, configuration and run-data directory; these are removed when the demo server exits.
+
 ```sh
 cd app && npm install && npm run build && npm start
 ```

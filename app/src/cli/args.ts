@@ -34,6 +34,7 @@ const OPTIONS = {
   scope: { type: "string", multiple: true },
   expires: { type: "string" },
   port: { type: "string" },
+  demo: { type: "boolean" },
   help: { type: "boolean", short: "h" },
 } as const;
 
@@ -94,6 +95,7 @@ export function parseGoal(text: string, maxBytes = 1024 * 1024): GoalInput {
 export const HELP = `graphview - headless CLI for a Graphview server
 
 Usage:
+  graphview --demo                 Start an isolated, no-key demo server
   graphview run <goal.md|graph.json|-> [--name N] [--model p/id] [--wait] [--json]
                 [--approve-proposal] [--allow-host] [--timeout 45m] [--proposal-timeout 10m] [--project DIR]
   graphview run --graph <name> [--wait] [--json]

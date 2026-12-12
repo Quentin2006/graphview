@@ -13,13 +13,36 @@ import { initializeModelsRefreshedAt, refreshAllModels } from "./engine/model-re
 import { createProjects } from "./projects.ts";
 import { loadRemoteConfig, phoneUrl } from "./remote.ts";
 import { TokenStore } from "./api-tokens.ts";
+import { directiveModels } from "./engine/directive-model.ts";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 // The default project: PROJECT_DIR if set, otherwise the directory Graphview was started in.
 const projectDir = process.env.PROJECT_DIR ? resolve(process.env.PROJECT_DIR) : process.cwd();
 
 // The server starts even with no provider configured, so the user can open Settings and log in.
+const demoMode = process.env.GRAPHVIEW_DEMO === "1";
+const demo = demoMode ? directiveModels((ctx: { messages: Message[] }) => {
+  const system = ctx.messages.find((m) => m.role === "system");
+  const sysText = system ? getSystemMessageText(system as any) : "";
+  const toolResults = ctx.messages.filter((m) => m.role === "toolResult");
+  const lastResult = toolResults.at(-1);
+  if (lastResult && JSON.stringify(lastResult).includes("proposal shown to the user")) {
+    return fauxAssistantMessage("The demo graph is ready to review.");
+  }
+  const userContent = ctx.messages.findLast((m) => m.role === "user")?.content;
+  const goal = typeof userContent === "string" ? userContent : Array.isArray(userContent)
+    ? userContent.map((part: any) => part?.type === "text" ? part.text : "").join("") : "Create a small welcome page";
+  const name = /working on the graph named \"([^\"]+)\"/i.exec(sysText)?.[1] ?? "demo-sample";
+  return fauxAssistantMessage(fauxToolCall("propose_graph", { graph: {
+    name, goal, version: 1,
+    nodes: [{ id: "welcome", title: "Write the welcome page", prompt: "DIRECTIVE: WRITE index.html|<!doctype html>\\n<html><head><title>Graphview demo</title></head><body><h1>Hello from Graphview</h1><p>This page was created by the runnable demo.</p></body></html>\\n; SUBMIT", input: { files: [] }, output: { files: ["index.html"], summary: true }, isolation: "host" }],
+    edges: [],
+  } }), { stopReason: "toolUse" });
+}) : undefined;
 const { models, store, settings, modelsStore } = createGraphviewModels();
+if (demo) for (const provider of demo.models.getProviders()) models.setProvider(provider);
 const defaultModel = await settings.resolveArchitectModel().catch(() => undefined);
 if (!defaultModel) console.log("[graphview] no model configured yet: open Settings in the browser to sign in");
 const skills = new SkillStore();
@@ -88,6 +111,7 @@ const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port }, (info) =
     const restored = await models.refresh({ allowNetwork: false, signal: AbortSignal.timeout(30_000) });
     for (const id of restored.errors.keys()) console.warn(`[graphview] model refresh failed for ${id}`);
     if (checked !== undefined && Date.now() - checked < 6 * 60 * 60_000) return;
+    if (demoMode) return;
     const result = await refreshAllModels({ models, store, settings, modelsStore });
     for (const provider of result.providers) if (provider.status === "error") console.warn(`[graphview] model refresh failed for ${provider.id}`);
   })().catch(() => {

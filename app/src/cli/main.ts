@@ -1,5 +1,8 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { realpathSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -354,14 +357,29 @@ async function commandToken(args: CliArgs): Promise<number> {
 async function commandServe(args: CliArgs): Promise<number> {
   const entry = fileURLToPath(new URL("../server/index.ts", import.meta.url));
   const port = typeof args.values.port === "string" ? args.values.port : undefined;
-  const child = spawn(process.execPath, [entry], { stdio: "inherit", env: { ...process.env, ...(port ? { PORT: port } : {}) } });
-  return await new Promise<number>((resolveExit) => {
-    child.on("exit", (code) => resolveExit(code ?? 1));
-    child.on("error", (e) => { err(`graphview: could not start the server: ${e.message}`); resolveExit(1); });
-  });
+  const demo = args.values.demo === true;
+  const isolated = demo ? await mkdtemp(join(tmpdir(), "graphview-demo-")) : undefined;
+  const configDir = isolated ? join(isolated, "config") : undefined;
+  try {
+    if (configDir) {
+      await mkdir(configDir, { recursive: true });
+      await writeFile(join(configDir, "settings.json"), JSON.stringify({ architectModel: "faux/faux-1", defaultNodeModel: "faux/faux-1", customEndpoints: [] }, null, 2) + "\n");
+      const initialized = spawnSync("git", ["init", "--quiet", isolated!], { stdio: "ignore" });
+      if (initialized.status !== 0) throw new Error("could not initialize the temporary demo project");
+      const committed = spawnSync("git", ["-C", isolated!, "-c", "user.name=Graphview Demo", "-c", "user.email=demo@example.invalid", "commit", "--allow-empty", "-m", "Initialize demo project"], { stdio: "ignore" });
+      if (committed.status !== 0) throw new Error("could not prepare the temporary demo project");
+      out("Graphview DEMO mode: faux model, no API key; all project and run data is temporary.");
+    }
+    const child = spawn(process.execPath, [entry], { stdio: "inherit", env: { ...process.env, ...(port ? { PORT: port } : {}), ...(isolated ? { PROJECT_DIR: isolated, GRAPHVIEW_DATA_DIR: join(isolated, "data"), GRAPHVIEW_CONFIG_DIR: configDir!, GRAPHVIEW_DEMO: "1", GRAPHVIEW_TAILSCALE: "0" } : {}) } });
+    return await new Promise<number>((resolveExit) => {
+      child.on("exit", (code) => resolveExit(code ?? 1));
+      child.on("error", (e) => { err(`graphview: could not start the server: ${e.message}`); resolveExit(1); });
+    });
+  } finally { if (isolated) await rm(isolated, { recursive: true, force: true }); }
 }
 
 async function dispatch(args: CliArgs): Promise<number> {
+  if (args.values.demo === true) return commandServe(args);
   if (args.values.help === true || args.command === "help") { out(HELP); return EXIT.ok; }
   switch (args.command) {
     case "run": return commandRun(args);

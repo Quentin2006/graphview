@@ -1247,6 +1247,8 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   const isCondition = nodeKind(node) === "condition";
   const kind = nodeKind(node);
   const usage = usageLabel(live);
+  const compactions = live?.compactions ?? [];
+  const compacted = compactions.filter((c) => c.status === "done").length;
   const legacyCommand = readOnly && isLegacyCommand(node);
   const legacyTimeout = readOnly ? (node as { timeoutSec?: number }).timeoutSec : undefined;
   const hasSession = !!live?.conversationId;
@@ -1546,6 +1548,9 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           {kind === "milestone" && <span className="kindmode metapart">{milestoneSpecLabel(node)}</span>}
           {kind === "condition" && <span className="kindmode metapart">{conditionRoutesLabel(node, true)}</span>}
           {usage && <span className={"kindusage metapart" + (live?.budget === "warn" ? " warn" : live?.budget === "stop" ? " stop" : "")} title={usageTitle(live?.usage)}>{usage}</span>}
+          {compactions.length > 0 && <span className="metapart" title={compactions.map((c) => `${c.at}: ${c.status}${c.handoffFile ? ` → ${c.handoffFile}` : c.error ? ` (${c.error})` : ""}`).join("\n")}>
+            {compacted ? `compacted ×${compacted}${compactions.length > compacted ? ` (${compactions.length - compacted} failed)` : ""}` : `${compactions.length} compaction${compactions.length === 1 ? "" : "s"} failed`}
+          </span>}
           {live?.workspace && live.workspace !== "main" && <span className="kindws metapart">{live.workspace}</span>}
           {legacyTimeout !== undefined && <span className="metapart">timeout {legacyTimeout}s</span>}
           {!node.model && modelEditable && graph.defaultModel && <span className="metapart">default {modelShort(graph.defaultModel, models)}</span>}

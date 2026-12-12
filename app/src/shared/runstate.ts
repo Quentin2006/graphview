@@ -82,6 +82,24 @@ export type NodeEvidence = {
   verified: boolean;
 }
 
+/** One proactive context compaction of a node conversation: the old transcript was replaced by a handoff. */
+export type NodeCompaction = {
+  /** Stable id: `<seq>.<ordinal>`; the handoff request id derives from it, so a restart reuses it. */
+  id: string;
+  /** ISO time the compaction was recorded. */
+  at: string;
+  /** Node seq and attempt it belonged to (the cap is per attempt). */
+  seq: number;
+  attempt: number;
+  /** Estimated context tokens at the trigger, and the model's window. */
+  tokens: number;
+  contextWindow: number;
+  status: "running" | "done" | "failed";
+  /** Lane-relative handoff file. The handoff text itself stays in that file, never in the run record. */
+  handoffFile?: string;
+  error?: string;
+};
+
 export interface LiveNode {
   status: NodeStatus;
   /** The node's Pi conversation, null before it starts. */
@@ -153,6 +171,8 @@ export interface LiveNode {
   workerLabel?: string;
   /** Mirrored token usage (archived conversations folded in). Absent on old runs / never-started nodes. */
   usage?: NodeUsage;
+  /** Proactive context compactions of this node, oldest first. Absent when none happened. */
+  compactions?: NodeCompaction[];
   /** "warn" when this node's totalTokens passed the tokenWarnAt run setting. Stop is graph-level only. */
   budget?: "warn" | "stop";
   /** View-only rollup for an inline child graph. */

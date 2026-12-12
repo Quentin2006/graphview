@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, ensureGraphBranch, fetchToHost,
+import { attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, ensureGraphBranch, ensureGraphBranchAt, fetchToHost,
   listRunRefs, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, systemGitRunner, type GitRunner } from "./gitflow.ts";
 
 const run = promisify(execFile);
@@ -42,6 +42,14 @@ const refExists = async (dir: string, ref: string) => {
 };
 
 describe("ensureGraphBranch", () => {
+  it("creates a child graph branch at the accepted source tip and rejects malformed shas", async () => {
+    const accepted = await head(host);
+    const created = await ensureGraphBranchAt({ hostRepo: host, graph: "child", sha: accepted });
+    expect(created).toEqual({ ok: true, branch: "gv/child/main" });
+    expect(await head(host, "gv/child/main")).toBe(accepted);
+    expect(await ensureGraphBranchAt({ hostRepo: host, graph: "bad", sha: "not-a-sha" })).toMatchObject({ ok: false });
+  });
+
   it("creates gv/<graph> from HEAD and reports clean status", async () => {
     const beforeHead = await head(host);
     const result = await ensureGraphBranch({ hostRepo: host, graph: "demo" });

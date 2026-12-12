@@ -9,6 +9,7 @@ import {
 } from "../../shared/settings.ts";
 import { checkEndpointConfig, checkEndpointId, registerEndpoint, unregisterEndpoint, isBuiltinProvider } from "./providers.ts";
 import { settingsPath } from "./paths.ts";
+import { checkMcpServers, type McpServerConfig, type McpServerSettings } from "../../shared/mcp.ts";
 
 export interface ModelRef { provider: string; modelId: string }
 
@@ -81,6 +82,8 @@ export interface Settings {
   hostReview?: HostReview;
   /** Remote worker machines; absent/empty = local only (today's behaviour). */
   workers?: WorkerConfig[];
+  mcpServers?: McpServerConfig[];
+  mcpServer?: McpServerSettings;
   /** Overrides of the global run settings; a missing key means the default. */
   run?: Partial<RunSettings>;
 }
@@ -172,6 +175,14 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
     if (!checked.ok) console.warn(`[graphview] ignoring workers in settings.json: ${checked.errors.join("; ")}`);
     else if (checked.value.length) settings.workers = checked.value;
   }
+  if (raw.mcpServers !== undefined) {
+    const checked = checkMcpServers(raw.mcpServers);
+    if (!checked.ok) console.warn(`[graphview] ignoring invalid MCP servers in settings.json: ${checked.errors.join("; ")}`);
+    else if (checked.value.length) settings.mcpServers = checked.value;
+  }
+  if (typeof raw.mcpServer === "object" && raw.mcpServer !== null && !Array.isArray(raw.mcpServer) && typeof (raw.mcpServer as Record<string, unknown>).enabled === "boolean")
+    settings.mcpServer = { enabled: (raw.mcpServer as { enabled: boolean }).enabled };
+  else if (raw.mcpServer !== undefined) console.warn("[graphview] ignoring invalid mcpServer in settings.json");
   // reviewRounds and reviewModel were removed: silently ignored (and not written back).
   if (typeof raw.run === "object" && raw.run !== null && !Array.isArray(raw.run)) {
     const run: Record<string, unknown> = {};

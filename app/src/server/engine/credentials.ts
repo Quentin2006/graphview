@@ -119,3 +119,17 @@ export async function writeNotifyWebhookUrl(store: Pick<CredentialStore, "modify
 	if (url === null) await store.delete(NOTIFY_WEBHOOK_URL_KEY);
 	else await store.modify(NOTIFY_WEBHOOK_URL_KEY, async () => ({ type: "api_key", key: url }));
 }
+
+/** MCP bearer token, stored as an API-key credential and never returned through settings. */
+export const MCP_SERVER_TOKEN_KEY = "mcpServerToken";
+export const mcpCredentialKey = (serverId: string): string => `mcp:${serverId}`;
+
+export async function readMcpServerToken(store: Pick<CredentialStore, "read">): Promise<string | undefined> {
+	const cred = await store.read(MCP_SERVER_TOKEN_KEY).catch(() => undefined);
+	return cred?.type === "api_key" && cred.key ? cred.key : undefined;
+}
+
+export async function writeMcpServerToken(store: Pick<CredentialStore, "modify" | "delete">, token: string | null): Promise<void> {
+	if (token === null) await store.delete(MCP_SERVER_TOKEN_KEY);
+	else await store.modify(MCP_SERVER_TOKEN_KEY, async () => ({ type: "api_key", key: token }));
+}

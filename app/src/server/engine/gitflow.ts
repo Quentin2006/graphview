@@ -172,6 +172,17 @@ export async function ensureGraphBranch(args: {
   return { ok: true, branch, head, created: true, dirty };
 }
 
+/** Create or reset a child graph's lane branch at an accepted source tip. */
+export async function ensureGraphBranchAt(args: {
+  hostRepo: string; graph: string; sha: string; runner?: GitRunner;
+}): Promise<{ ok: true; branch: string } | ErrorResult> {
+  const { hostRepo, graph, sha, runner = systemGitRunner } = args;
+  if (!/^[0-9a-f]{40,64}$/.test(sha)) return fail("branch tip is not a valid commit id");
+  const branch = `gv/${cleanRef(graph)}/main`;
+  const result = await runner(["branch", "--force", branch, sha], hostRepo);
+  return result.ok ? { ok: true, branch } : fail(gitError(["branch", "--force", branch, sha], hostRepo, result));
+}
+
 /** Base commit and branch name a graph started from, for the graph PR / run state. */
 export async function repoRefs(hostRepo: string, runner: GitRunner = systemGitRunner): Promise<RepoRefs | ErrorResult> {
   const head = await revParse("HEAD", hostRepo, runner);

@@ -5849,7 +5849,7 @@ Do the work now.`;
             if (!d.nodes[node].loopPending || d.nodes[node].seq !== rec.seq) return;
             clearedResolvers = resetLoop(d, graph, node, backs);
             d.providerCooldowns = clearProviderCooldowns(d.providerCooldowns, [d.nodes[node]?.conversationModel]);
-            if (d.status !== "paused") d.status = "running";
+            if (d.status !== "paused") { beginLifetime(d); d.status = "running"; }
           }, ctx);
           for (const c of clearedResolvers) await discardClearedResolver(name, c);
           if (doc.status !== "paused") await wakeRun(name);

@@ -225,8 +225,10 @@ describe("run history", () => {
       await lane.open();
       await lane.start();
       const done = await lane.done();
-      // The natural terminal commit seals the lifetime, before any reset.
-      expect(await lane.engine.run.runHistory("delivery")).toHaveLength(1);
+      // The natural terminal commit seals the lifetime in a follow-up commit, so wait for the
+      // record instead of racing it (dispose could close the session mid-seal).
+      await until("the terminal lifetime to be sealed", async () =>
+        (await lane.engine.run.runHistory("delivery")).length === 1);
 
       expect((await lane.post("/run/reset", { force: true })).status).toBe(200);
       const history = await lane.engine.run.runHistory("delivery");
@@ -271,7 +273,8 @@ describe("run history", () => {
       await expect(lane.engine.run.finishGraph("delivery", true)).rejects.toThrow(/test crash/);
       delete process.env.GV_TEST_CRASH_AT;
       // The done lifetime was already sealed; the crashed finish has not replaced it yet.
-      expect(await lane.engine.run.runHistory("delivery")).toHaveLength(1);
+      await until("the terminal lifetime to be sealed", async () =>
+        (await lane.engine.run.runHistory("delivery")).length === 1);
 
       await lane.close();
       await lane.open();
@@ -313,7 +316,9 @@ describe("run history", () => {
       await lane.start();
       await lane.done();
       // The natural terminal commit seals the run, so the forgot run has history to purge.
-      expect(await lane.engine.run.runHistory("delivery")).toHaveLength(1);
+      // Wait for the record instead of racing the seal commit.
+      await until("the terminal lifetime to be sealed", async () =>
+        (await lane.engine.run.runHistory("delivery")).length === 1);
 
       process.env.GV_TEST_CRASH_AT = "after-cleanup";
       await expect(lane.engine.run.forgetGraph("delivery")).rejects.toThrow(/test crash/);
@@ -354,7 +359,8 @@ describe("run history", () => {
       await lane.open();
       await lane.start();
       const first = await lane.done();
-      expect(await lane.engine.run.runHistory("delivery")).toHaveLength(1);
+      await until("the terminal lifetime to be sealed", async () =>
+        (await lane.engine.run.runHistory("delivery")).length === 1);
 
       expect(await lane.engine.run.retryNode("delivery", "a")).toMatchObject({ ok: true });
       const second = await lane.done();

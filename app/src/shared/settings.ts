@@ -217,6 +217,8 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   replanOnDone: boolean;
   /** Agent nodes may propose new nodes (the Architect still adopts them). */
   allowNodeProposals: boolean;
+  /** The Architect learns lessons from finished runs and uses them when planning. */
+  lessonsEnabled: boolean;
   /** Admit new nodes through the server-wide scheduler. Off preserves legacy per-graph admission. */
   globalSchedulerEnabled: boolean;
   /** Delay before each automatic resume after a crash or rate limit; its length is the number of resumes. */
@@ -227,7 +229,7 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   serviceSidecars: boolean;
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "lessonsEnabled", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
@@ -235,6 +237,7 @@ export function defaultRunSettings(): RunSettings {
   out.mergeNeedsApproval = true;
   out.replanOnDone = false;
   out.allowNodeProposals = false;
+  out.lessonsEnabled = true;
   out.globalSchedulerEnabled = false;
   out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
   out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
@@ -243,7 +246,7 @@ export function defaultRunSettings(): RunSettings {
 }
 
 /** Run settings whose value is a boolean. */
-export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled"];
+export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "lessonsEnabled", "globalSchedulerEnabled"];
 
 /** Why `value` is not a valid value of run setting `key`, or null. */
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {

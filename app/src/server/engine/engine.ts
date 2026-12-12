@@ -22,12 +22,13 @@ import { capReport, formatNodeDetail, formatRunOverview, formatUnknownNode } fro
 import { checkSkillInput, findSkillMentions, SKILL_NAME_RE, type SkillScope } from "../../shared/skills.ts";
 import type { SkillStore } from "../skills.ts";
 import type { LibraryStore } from "../library.ts";
+import type { LessonsStore } from "../lessons.ts";
 import type { LibraryKind } from "../../shared/library.ts";
 import type { EditGraphResult } from "../architect.ts";
 import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
 import { flattenGraph, loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
-import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
+import { formatModel, runSettings, type ModelRef, type SettingsService } from "./settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -60,6 +61,8 @@ export interface EngineOptions {
   skills?: Pick<SkillStore, "defaults" | "resolve" | "resolveWithUnknown" | "list" | "listScopeSummaries" | "get" | "listSkillProposals" | "architectSkills">;
   /** Library store for the Architect's read-only template/part tools and prompt catalog. Optional (tests). */
   library?: Pick<LibraryStore, "list" | "get" | "listEntries">;
+  /** Lessons store for the Architect's prompt section and read-only lesson tools. Optional (tests). */
+  lessons?: Pick<LessonsStore, "list" | "get">;
   /** Graph owned by an Architect conversation, for inspect_run's scope check. Optional (tests without Architects). */
   graphOfConversation?(conversationId: number): Promise<string | null>;
   /** The Architect conversation of a graph: where raises are queued. Without it nothing is routed to an Architect. */
@@ -421,6 +424,41 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
   });
   const loadTemplateTool = loadLibraryTool("template", "load_template");
   const loadPartTool = loadLibraryTool("part", "load_part");
+  /** Lesson tools are read-only and dark when the store is absent or the setting is off (checked at use time). */
+  const lessonsOff = (): string | undefined => {
+    if (!opts.lessons) return "No lessons store is configured.";
+    if (!runSettings().lessonsEnabled) return "Lessons are turned off in Settings.";
+    return undefined;
+  };
+  const listLessonsTool = defineTool({
+    name: "list_lessons",
+    description: "Read-only: list the lessons learned from past runs in this project (id, kind, title, support, status, last seen). Use load_lesson to read one in full.",
+    parameters: obj({}),
+    replay: "safe",
+    execute: guarded(async () => {
+      const off = lessonsOff();
+      if (off) return off;
+      const lessons = await opts.lessons!.list();
+      if (!lessons.length) return "No lessons have been learned in this project yet.";
+      return capReport(lessons.map((l) => `- ${l.id} [${l.kind}${l.status === "dismissed" ? ", dismissed" : ""}] ${l.title} (support ${l.support}, last seen ${l.lastSeenAt})`).join("\n"));
+    }),
+  });
+  const loadLessonTool = defineTool({
+    name: "load_lesson",
+    description: "Read-only: load one lesson in full by id, including its evidence. Call list_lessons to see the ids.",
+    parameters: obj({ id: str({ description: "Lesson id (16 hex characters)" }) }),
+    replay: "safe",
+    execute: guarded(async (a: any) => {
+      const off = lessonsOff();
+      if (off) return off;
+      const lesson = await opts.lessons!.get(String(a.id));
+      if (!lesson) {
+        const ids = (await opts.lessons!.list()).map((l) => l.id);
+        throw new Error(`no lesson with id "${a.id}". Available ids: ${ids.length ? ids.join(", ") : "(none)"}`);
+      }
+      return JSON.stringify(lesson, null, 2);
+    }),
+  });
   const proposeSkillTool = defineTool({
     name: "propose_skill",
     description: "Suggest a new or improved skill. The app validates it and shows a pending proposal to the user; it is saved only if they approve. The Architect never writes skills directly.",
@@ -587,7 +625,7 @@ Do not write a chat reply for the user unless you need to say something that not
 
   const registry = createRegistry();
   // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
-  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
+  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool, listLessonsTool, loadLessonTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
     ...(opts.skills ? { skills: opts.skills } : {}),
@@ -688,11 +726,12 @@ Do not write a chat reply for the user unless you need to say something that not
       const skills = opts.skills ? await opts.skills.list(opts.projectDir).catch(() => []) : [];
       const architectSkills = opts.skills ? await opts.skills.architectSkills(opts.projectDir).catch(() => []) : [];
       const library = opts.library ? await opts.library.list(opts.projectDir).catch(() => []) : [];
+      const lessons = opts.lessons && runSettings().lessonsEnabled ? await opts.lessons.list().catch(() => []) : [];
       const c = await harness.createConversation(
         {
           ownership: { kind: "ownerless" },
           agent: {
-            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library, subgraph), cwd: opts.projectDir,
+            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library, lessons, subgraph), cwd: opts.projectDir,
             // pi-durable: an unset maxTurns means unlimited (generation.js checks it before ending a run).
             // Architect tools only — never the node extension's bash/submit_output.
             extensions: [architectExtension] as any,

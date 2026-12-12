@@ -30,8 +30,8 @@
     "modelChain": {
       "description": "A model ref, or an ordered fallback chain [primary, fallback1, ...] (at most 8). On a retryable provider error the run moves to the next entry.",
       "anyOf": [
-        { "type": "string" },
-        { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 8 }
+        { "type": "string", "pattern": "^\\s*\\S+\\s*/\\s*\\S+\\s*$" },
+        { "type": "array", "items": { "type": "string", "pattern": "^\\s*\\S+\\s*/\\s*\\S+\\s*$" }, "minItems": 1, "maxItems": 8 }
       ]
     },
     "globalOnlyField": {

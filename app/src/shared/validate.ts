@@ -494,9 +494,19 @@ function checkNoRunSettings(o: Record<string, unknown>, where: string, errors: s
       errors.push(`${where}: "${k}" is a global Run setting and cannot be set here (set it in Settings → Run)`);
 }
 
+/** A well-formed "provider/modelId" ref, mirroring parseModel (engine/settings.ts): both parts non-empty, no inner whitespace. */
+const isModelRef = (v: unknown): v is string => {
+  if (typeof v !== "string") return false;
+  const i = v.indexOf("/");
+  if (i < 0) return false;
+  const provider = v.slice(0, i).trim();
+  const modelId = v.slice(i + 1).trim();
+  return !!provider && !!modelId && !/\s/.test(provider) && !/\s/.test(modelId);
+};
+
 /** A model ref, or an ordered fallback chain of 1-8 refs (A3). Mirrored in graph.schema.json. */
 export const isModelChain = (v: unknown): v is string | string[] =>
-  typeof v === "string" || (Array.isArray(v) && v.length >= 1 && v.length <= 8 && v.every((s) => typeof s === "string"));
+  isModelRef(v) || (Array.isArray(v) && v.length >= 1 && v.length <= 8 && v.every((s) => isModelRef(s)));
 
 export function checkShape(g: unknown, errors: string[], opts: ValidateOptions = {}): g is Graph {
   if (!isObj(g)) {

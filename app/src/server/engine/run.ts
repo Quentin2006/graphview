@@ -4113,7 +4113,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     // A3: after a fallback switch the conversation already runs on chain[modelChainIndex] (configured
     // in place at settle time); a fresh conversation is created on that same entry.
     const chain = await resolveModelChainFor(node, graph);
-    const model: ModelRef | string = typeof chain === "string" ? chain
+    let model: ModelRef | string = typeof chain === "string" ? chain
       : chain[Math.min(rec.modelChainIndex ?? 0, chain.length - 1)]!;
     if (typeof model === "string") {
       // A model problem on a resumed node is fatal: make the next attempt start fresh.
@@ -4138,6 +4138,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (convId !== null && rec.freshNext) {
       const outgoing = convId;
       convId = null;
+      if (typeof model !== "string") model = chain[0]!; // a fresh conversation starts on the primary
       const folded = await foldedArchivedUsage(name, nodeId, outgoing);
       await harness.commit(async (tx) => {
         const r = (await runDoc(tx, name)).nodes[nodeId];
@@ -4145,6 +4146,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.usageArchived = folded;
         r.usage = folded;
         r.conversationId = null;
+        r.modelChainIndex = 0;
       }, ctx);
       await releaseIfDiscarded(name, nodeId, outgoing);
     }
@@ -4152,6 +4154,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       // The node's resolved model changed: a new conversation is required (old records say "unknown model" -> resume).
       const outgoing = convId;
       convId = null;
+      model = chain[0]!; // the replacement conversation starts on the primary, not a stale chain index
       const folded = await foldedArchivedUsage(name, nodeId, outgoing);
       await harness.commit(async (tx) => {
         const r = (await runDoc(tx, name)).nodes[nodeId];
@@ -4159,6 +4162,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.usageArchived = folded;
         r.usage = folded;
         r.conversationId = null;
+        r.modelChainIndex = 0;
       }, ctx);
       await releaseIfDiscarded(name, nodeId, outgoing);
     }
@@ -4200,6 +4204,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.conversationId = convId;
         r.conversationStarted = false;
         r.conversationModel = typeof model === "string" ? null : formatModel(model);
+        r.modelChainIndex = Array.isArray(chain) ? Math.max(0, chain.indexOf(model as ModelRef)) : 0;
         r.freshNext = false;
         const idx = await tx.doc(NodeIndex, String(convId), String(convId));
         idx.graph = name;
@@ -5134,30 +5139,56 @@ Do the work now.`;
       if (chain && next) {
         const from = formatModel(chain[idx]!);
         const to = formatModel(next);
-        let switched = false;
-        try {
-          const conv = await harness.conversation(rec.conversationId as never, ctx);
-          if (conv) { await (conv as any).configure({ model: next }, ctx); switched = true; }
-        } catch (e) {
-          console.warn(`[graphview] graph "${name}": fallback switch ${from} -> ${to} for node "${id}" could not configure the conversation: ${(e as Error).message}`);
-        }
-        if (switched) {
+        // Commit first: only an applied commit may configure the live conversation, so a concurrent
+        // Pause/Retry (guard fails) never leaves the conversation on the fallback under a stale record.
+        const applied = await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          const r = d.nodes[id];
+          if (!r || r.status !== "running" || r.notifyKey !== rec.notifyKey) return false;
+          r.modelChainIndex = idx + 1;
+          r.modelSwitches = [...(r.modelSwitches ?? []), { from, to, reason: failure.text, at: new Date().toISOString() }];
+          r.conversationModel = to;
+          r.quotaParked = false;
+          r.resumeAt = new Date().toISOString();
+          r.lastModelError = failure.text;
+          r.submitted = false;
+          r.resumeNote = `[Graphview] The ${from} model call failed (${failure.text}), so this node switched to ${to} (fallback chain). Your work so far is intact: continue exactly where you left off and finish with ${finishTool(r.kind)}.`;
+          return true;
+        }, ctx);
+        if (applied) {
+          // Test-only: hold the post-commit window open so a test can land a Pause inside it.
+          if (testMode() && process.env.GV_TEST_SWITCH_HOLD_MS) await nap(Number(process.env.GV_TEST_SWITCH_HOLD_MS) || 0);
+          let configured = false;
+          try {
+            const live = await readRun(name);
+            const lr = live?.nodes[id];
+            if (live?.status === "running" && lr?.status === "running" && lr.notifyKey === rec.notifyKey && lr.conversationId === rec.conversationId) {
+              const conv = await harness.conversation(rec.conversationId as never, ctx);
+              if (conv) { await (conv as any).configure({ model: next }, ctx); configured = true; }
+            }
+          } catch (e) {
+            console.warn(`[graphview] graph "${name}": fallback switch ${from} -> ${to} for node "${id}" could not configure the conversation: ${(e as Error).message}`);
+          }
+          if (configured) {
+            await armResumes(name);
+            await wakeRun(name);
+            return true;
+          }
+          // Not configured (lost the race or configure failed): roll the switch back off the record and
+          // fall through to the normal failure path, so record and conversation agree on the old model.
           await harness.commit(async (tx) => {
             const d = await runDoc(tx, name);
             const r = d.nodes[id];
-            if (!r || r.status !== "running" || r.notifyKey !== rec.notifyKey) return;
-            r.modelChainIndex = idx + 1;
-            r.modelSwitches = [...(r.modelSwitches ?? []), { from, to, reason: failure.text, at: new Date().toISOString() }];
-            r.conversationModel = to;
-            r.quotaParked = false;
-            r.resumeAt = new Date().toISOString();
-            r.lastModelError = failure.text;
-            r.submitted = false;
-            r.resumeNote = `[Graphview] The ${from} model call failed (${failure.text}), so this node switched to ${to} (fallback chain). Your work so far is intact: continue exactly where you left off and finish with ${finishTool(r.kind)}.`;
+            if (!r || r.conversationModel !== to || r.modelChainIndex !== idx + 1) return;
+            r.modelChainIndex = idx;
+            r.conversationModel = from;
+            r.resumeAt = null;
+            r.resumeNote = null;
+            const switches = [...(r.modelSwitches ?? [])];
+            const last = switches[switches.length - 1];
+            if (last?.from === from && last?.to === to) switches.pop();
+            r.modelSwitches = switches;
           }, ctx);
-          await armResumes(name);
-          await wakeRun(name);
-          return true;
         }
       }
     }
@@ -5599,8 +5630,8 @@ Do the work now.`;
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
-              // A fresh (re)start begins on the chain primary again (A3); the switch history stays.
-              modelChainIndex: 0,
+              // A fresh (re)start begins on the chain primary again (A3); a kept conversation keeps its switched model.
+              modelChainIndex: prev.conversationId === null ? 0 : (prev.modelChainIndex ?? 0),
               lastModelError: null,
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
@@ -6508,6 +6539,7 @@ Do the work now.`;
       const notes = rec.nextNotes ?? repairNotes(rec.failure ?? "", rec.kind);
       const graphNode = graph && nodeOf(graph, node);
       const model = graphNode && graph ? await resolveModelFor(graphNode, graph) : null;
+      const modelChain = graphNode && graph ? await resolveModelChainFor(graphNode, graph) : null;
       let conv = rec.conversationId;
       if (conv !== null) {
         const idx = await harness.snapshot(NodeIndex, String(conv), ctx);
@@ -6515,7 +6547,13 @@ Do the work now.`;
         if (!idx || idx.graph !== name || idx.node !== node || !exists) conv = null;
       }
       if (typeof model === "string") conv = null;
-      else if (conv !== null && model && rec.conversationModel !== null && rec.conversationModel !== formatModel(model)) conv = null;
+      else if (conv !== null && model && rec.conversationModel !== null && rec.conversationModel !== formatModel(model)) {
+        // After a fallback switch the kept conversation runs on chain[modelChainIndex], not the primary:
+        // only a conversation on some other model than its chain entry is dropped.
+        const atIndex = modelChain && typeof modelChain !== "string"
+          ? modelChain[Math.min(rec.modelChainIndex ?? 0, modelChain.length - 1)] : undefined;
+        if (!atIndex || rec.conversationModel !== formatModel(atIndex)) conv = null;
+      }
       const fresh = opts?.fresh === true || rec.kind === "milestone";
       // Fold the outgoing conversation into the archive whenever this retry discards it (fresh, model
       // change, or a gone conversation), and likewise for reset condition children below.
@@ -6609,7 +6647,8 @@ Do the work now.`;
         r.quotaParkedMs = 0;
         r.quotaParked = false;
         r.lastModelError = null;
-        r.modelChainIndex = 0;
+        // A kept conversation keeps its switched-to chain entry; only a dropped one restarts on the primary.
+        r.modelChainIndex = r.conversationId === null ? 0 : (r.modelChainIndex ?? 0);
         // A manual Retry grants one more attempt beyond the automatic budget.
         if (!(rec.status === "held" && rec.nextNotes && !opts?.fresh)) {
           r.attempt = (r.attempt ?? 0) + 1;

@@ -227,7 +227,7 @@ describe("JSON schemas vs code", () => {
     };
     expect(schemaErrs(graphSchema, chained)).toEqual([]);
     expect(validateGraph(chained).ok).toBe(true);
-    for (const bad of [[], [42], ["a", "b", "c", "d", "e", "f", "g", "h", "i"], 42]) {
+    for (const bad of [[], [42], ["a", "b", "c", "d", "e", "f", "g", "h", "i"], 42, [""], ["   "], ["prov/ok", ""], ["prov/ok", "   "], ["/model"], ["prov/"], ["no-slash"], ["pro v/model"], ["prov/mo del"], "", "   "]) {
       const g = { ...chained, defaultModel: bad };
       expect(schemaErrs(graphSchema, g).length, JSON.stringify(bad)).toBeGreaterThan(0);
       expect(validateGraph(g).ok, JSON.stringify(bad)).toBe(false);

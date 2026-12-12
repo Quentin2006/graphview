@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createProposeHandler, discardProposal, MAX_PROPOSAL_HISTORY, readProposalHistory, writeArchitect } from "./architect.ts";
+import { createApp } from "./app.ts";
 import { architectPrompt } from "./engine/prompt.ts";
 import { projectDataDir } from "./engine/paths.ts";
 import { validGraph } from "./testing/faux.ts";
@@ -54,6 +55,25 @@ describe("proposal history", () => {
     expect(history).toHaveLength(MAX_PROPOSAL_HISTORY);
     expect(history[0]!.graph.goal).toBe("p3");
     expect(history.at(-1)!.graph.goal).toBe(`p${MAX_PROPOSAL_HISTORY + 2}`);
+  });
+
+  it("drops shape-corrupt entries (a graph object with no nodes/edges) instead of handing them to the client", async () => {
+    const path = join(projectDataDir(dir), "graphs", "g", "proposal-history.json");
+    const good = { graph: validGraph("g"), diff: [], createdAt: "2026-01-01T00:00:00.000Z", base: { version: 1, sha256: null } };
+    writeFileSync(path, JSON.stringify({ history: [{ graph: {} }, { graph: { nodes: "nope", edges: [], version: 1 } }, good] }));
+    const history = await readProposalHistory(dir, "g");
+    expect(history).toHaveLength(1);
+    expect(history[0]!.graph.goal).toBe("Build the thing");
+  });
+
+  it("serves GET /graphs/:name/proposal/history newest first, refusing a bad name and an unknown graph", async () => {
+    const app = createApp({ projectDir: dir });
+    expect((await app.request("/api/graphs/bad%20name/proposal/history")).status).toBe(400);
+    expect((await app.request("/api/graphs/nope/proposal/history")).status).toBe(404);
+    expect((await createProposeHandler(dir)(7, { ...validGraph("g"), goal: "first" })).ok).toBe(true);
+    expect((await createProposeHandler(dir)(7, { ...validGraph("g"), goal: "second" })).ok).toBe(true);
+    const body = await (await app.request("/api/graphs/g/proposal/history")).json() as { history: Array<{ graph: { goal: string } }> };
+    expect(body.history.map((p) => p.graph.goal)).toEqual(["second", "first"]);
   });
 });
 

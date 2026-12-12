@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import { NODE_W } from "./layout.ts";
-import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
+import { maxAttemptRaiseIds, needsUser, type LiveInboxItem, type LiveRunState } from "../shared/runstate.ts";
 import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { backEdges, validateGraph } from "../shared/validate.ts";
@@ -29,7 +29,7 @@ import { useEscapeClose } from "./modalEscape.ts";
 import { useModels } from "./settingsApi.ts";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
 import { Palette, type PaletteAction } from "./Palette.tsx";
-import { panelInbox, usageAmountLabel, usageTitle } from "./kinds.ts";
+import { ownerNodeId, panelInbox, usageAmountLabel, usageTitle } from "./kinds.ts";
 import { isNeverRunGraph, pruneProjectLists, searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
 import type { LibrarySummary, PartEntry } from "../shared/library.ts";
 import type { Graph } from "../shared/types.ts";
@@ -91,8 +91,8 @@ function countRunAttention(run: LiveRunState | null): number {
   const open = run.inbox.filter((i) => !i.resolved);
   // A raise the Architect is still handling does not need the user yet.
   const represented = new Set(open.map((i) => i.node));
-  // Subgraph rollups mirror their children: counting them would double the attention badge.
-  return open.filter(needsUser).length + Object.entries(run.nodes).filter(([id, n]) => !n.subgraph && isHeldStatus(n.status) && !represented.has(id)).length;
+  // Subgraph and race rollups mirror their children: counting them would double the attention badge.
+  return open.filter(needsUser).length + Object.entries(run.nodes).filter(([id, n]) => !n.subgraph && !n.race && isHeldStatus(n.status) && !represented.has(id)).length;
 }
 
 const NO_STATUSES: Record<string, RunNodeStatus> = {};
@@ -1602,9 +1602,17 @@ export function App() {
     : statuses;
   const inbox = effLive?.inbox.filter((i) => !i.resolved) ?? [];
   const nodeById = (id: string) => graph?.nodes.find((n) => n.id === id);
+  // Race attempts and the race join run under synthetic ids; every UI surface is keyed by design ids.
+  const ownerOf = (id: string): string => (graph ? ownerNodeId(graph, id) : undefined) ?? id;
+  const inboxByOwner = new Map<string, LiveInboxItem[]>();
+  for (const it of inbox) {
+    const owner = ownerOf(it.node);
+    const list = inboxByOwner.get(owner);
+    if (list) list.push(it); else inboxByOwner.set(owner, [it]);
+  }
   /** Nodes waiting on the user: an unresolved question or held command (failures are shown as failed). */
   const attention: Record<string, boolean> = {};
-  for (const it of inbox) if (it.kind !== "failed") attention[it.node] = true;
+  for (const it of inbox) if (it.kind !== "failed") attention[ownerOf(it.node)] = true;
 
   const failedRows: ActivityRow[] = [];
   const attentionRows: ActivityRow[] = [];
@@ -1617,11 +1625,12 @@ export function App() {
         key: n.id, group, title: n.title, text,
         selected: sel.type === "node" && sel.id === n.id, onClick: () => select({ type: "node", id: n.id }),
       });
+      const items = inboxByOwner.get(n.id) ?? [];
       if (st === "failed") {
-        const why = effLive?.nodes[n.id]?.failure ?? inbox.find((i) => i.node === n.id && i.kind === "failed")?.text ?? "";
+        const why = effLive?.nodes[n.id]?.failure ?? items.find((i) => i.kind === "failed")?.text ?? "";
         failedRows.push(row("failed", why.slice(0, 120)));
       } else if (attention[n.id] || isHeldStatus(st)) {
-        const it = inbox.find((i) => i.node === n.id && i.kind !== "failed");
+        const it = items.find((i) => i.kind !== "failed");
         const prefix = it && it.kind === "held" ? (it.reason === "graph PR merge" ? "Held merge: " : "Held command: ") : "";
         attentionRows.push(row("attention", it ? prefix + it.text.slice(0, 120) : ST[st]?.label ?? ""));
       } else if (st === "running") runningRows.push(row("running", ""));
@@ -1657,7 +1666,7 @@ export function App() {
           ...g, status: g.status === "finished" || live.status === "finished" ? g.status : live.status,
           counts: Object.keys(counts).length ? counts : g.counts,
           maxAttemptRaises: g.legacy || data.legacy ? [] : maxAttemptRaiseIds(live),
-          userItems: g.legacy || data.legacy ? [] : live.inbox.filter(needsUser).map((i) => ({ id: i.id, node: i.node, reason: i.reason, text: i.text })),
+          userItems: g.legacy || data.legacy ? [] : live.inbox.filter(needsUser).map((i) => ({ id: i.id, node: ownerOf(i.node), reason: i.reason, text: i.text })),
           actions: (live.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning })),
           needYou: g.legacy || data.legacy ? 0 : countRunAttention(live) + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0) + (data.knowledgeProposals?.length ?? 0),
         };
@@ -2043,7 +2052,7 @@ export function App() {
     const itemNode = pf.item
       ? (effLive?.inbox.find((i) => i.id === pf.item) ?? data.live?.inbox.find((i) => i.id === pf.item))?.node
       : undefined;
-    const named = byId(itemNode) ?? byId(pf.node);
+    const named = byId(itemNode ? ownerOf(itemNode) : undefined) ?? byId(pf.node ? ownerOf(pf.node) : undefined);
     // A stale link opens the graph home (Architect) instead of some unrelated attention item.
     const target = named ?? (pf.node || pf.item
       ? undefined

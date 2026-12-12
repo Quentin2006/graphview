@@ -172,6 +172,8 @@ export interface LiveNode {
   staleReasons?: string[];
   /** Set when this node's result was seeded from a continued run or a grafted donor. */
   origin?: NodeOrigin;
+  /** Race nodes only: every attempt, and the winner once picked. */
+  race?: { attempts: RaceAttemptInfo[]; picked?: string };
 }
 
 export type LiveInboxKind = "question" | "held" | "failed" | "raise";
@@ -204,6 +206,22 @@ export interface LiveInboxItem {
    * "user" once the Architect could not fix it (notify_user, or its turn ended) or no Architect exists. Absent on old runs.
    */
   to?: "architect" | "user";
+}
+
+/** One race attempt on a `race` node, as recorded for the rollup view. */
+export interface RaceAttemptInfo {
+  /** Synthetic attempt node id, e.g. "work--r2". */
+  id: string;
+  status: NodeStatus;
+  /** True when the attempt was accepted (its output.check, if any, passed). */
+  checkPassed: boolean;
+  summary?: string;
+  failure?: string;
+  model?: string;
+  outputFiles?: string[];
+  /** Lane id and clone directory of the attempt (for diff links); gone after cleanup. */
+  lane?: string;
+  workspaceDir?: string;
 }
 
 /** One run-control action the Architect took on the running graph (action log). */
@@ -267,8 +285,28 @@ export interface LiveRunState {
 /** Raise items still waiting for the user (not for the Architect). */
 export const needsUser = (item: LiveInboxItem): boolean => !item.resolved && !(item.kind === "raise" && item.to === "architect");
 
+/** Rollup/design id owning a synthetic race attempt (`<id>--rN`) or join id (`<id>--racejoin`) in the live view. */
+export function raceOwnerId(nodes: Readonly<Record<string, LiveNode | undefined>> | undefined, id: string): string | undefined {
+  if (!nodes) return undefined;
+  // The live view keeps the synthetic attempt/join entries next to the rollup, so an existing
+  // nodes[id] is no proof that id is a real design node: match the rollup's race mapping first.
+  for (const [owner, n] of Object.entries(nodes)) {
+    if (n?.race && (id === `${owner}--racejoin` || n.race.attempts.some((a) => a.id === id))) return owner;
+  }
+  return undefined;
+}
+
 /** Identify newly stopped nodes even if another inbox item was resolved between client polls. */
 export function maxAttemptRaiseIds(run: LiveRunState | null | undefined): string[] {
-  return run?.inbox.filter((i) => !i.resolved && i.kind === "raise" && i.reason === "max-attempts" && i.to !== "architect" &&
-    run.nodes[i.node]?.status === "needs-user").map((i) => i.id) ?? [];
+  if (!run) return [];
+  // Live nodes are rollup-keyed: a race attempt's status lives on the rollup's race.attempts,
+  // and a race join's status is the rollup's own.
+  const nodeStatus = (id: string): NodeStatus | undefined => {
+    const owner = raceOwnerId(run.nodes, id);
+    if (!owner) return run.nodes[id]?.status;
+    const rollup = run.nodes[owner]!;
+    return rollup.race?.attempts.find((a) => a.id === id)?.status ?? rollup.status;
+  };
+  return run.inbox.filter((i) => !i.resolved && i.kind === "raise" && i.reason === "max-attempts" && i.to !== "architect" &&
+    nodeStatus(i.node) === "needs-user").map((i) => i.id);
 }

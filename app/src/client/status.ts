@@ -1,4 +1,4 @@
-import type { NodeStatus } from "../shared/runstate.ts";
+import { raceOwnerId, type LiveNode, type NodeStatus } from "../shared/runstate.ts";
 
 export const ST: Record<string, { color: string; label: string; short: string }> = {
   waiting: { color: "var(--waiting)", label: "waiting for inputs", short: "Waiting" },
@@ -37,9 +37,10 @@ export function finishedCount(counts: Record<string, number | undefined>): numbe
   return (counts.done ?? 0) + (counts.skipped ?? 0);
 }
 
-/** Nodes held while the Architect handles their raise (inbox items with `to: "architect"`). */
-export function heldByArchitect(inbox: ReadonlyArray<{ node: string; kind: string; to?: string; resolved?: boolean }> | undefined): Set<string> {
-  return new Set((inbox ?? []).filter((i) => !i.resolved && i.kind === "raise" && i.to === "architect").map((i) => i.node));
+/** Nodes held while the Architect handles their raise (inbox items with `to: "architect"`).
+ *  With live nodes, synthetic race attempt/join ids resolve to their design (rollup) id, which is what the canvas checks. */
+export function heldByArchitect(inbox: ReadonlyArray<{ node: string; kind: string; to?: string; resolved?: boolean }> | undefined, nodes?: Readonly<Record<string, LiveNode | undefined>>): Set<string> {
+  return new Set((inbox ?? []).filter((i) => !i.resolved && i.kind === "raise" && i.to === "architect").map((i) => raceOwnerId(nodes, i.node) ?? i.node));
 }
 
 /** Short status text on a canvas card: "held · Architect" for a node the Architect is fixing, else the usual word. */

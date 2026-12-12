@@ -1470,6 +1470,33 @@ describe("subgraph nodes", () => {
       .toMatch(/subgraph "sub": exit "ghost" does not name a node in the part/);
   });
 
+  it("applies race placement rules inside a subgraph child", () => {
+    const work = { ...node("work", ["a.md"], ["out.md"]), race: 2 };
+    const gate = condN("gate", { routes: [{ name: "again", description: "d" }, { name: "done", description: "d" }] }, ["out.md"]);
+    const looping: Graph = {
+      name: "t", goal: "g", version: 1,
+      nodes: [node("up", [], ["a.md"]), work, gate, node("sink", ["out.md"], ["sink.md"])],
+      edges: [
+        { from: "up", to: "work", label: "x" }, { from: "work", to: "gate", label: "x" },
+        { from: "gate", to: "work", label: "again", route: "again" }, { from: "gate", to: "sink", label: "done", route: "done" },
+      ],
+    };
+    expect(errs(base([sg("sub", looping, ["sink"])], [])).join("\n"))
+      .toMatch(/subgraph "sub": node "work": race is not allowed on a loop target/);
+
+    const forking: Graph = {
+      name: "t", goal: "g", version: 1,
+      nodes: [node("up", [], ["a.md"]), work, node("b1", ["out.md"], ["b1.md"]), node("b2", ["out.md"], ["b2.md"]), mkJoin("j", ["b1.md", "b2.md"])],
+      edges: [
+        { from: "up", to: "work", label: "x" },
+        { from: "work", to: "b1", label: "x", fork: true }, { from: "work", to: "b2", label: "x", fork: true },
+        { from: "b1", to: "j", label: "x" }, { from: "b2", to: "j", label: "x" },
+      ],
+    };
+    expect(errs(base([sg("sub", forking, ["j"])], [])).join("\n"))
+      .toMatch(/subgraph "sub": node "work": race is not allowed on a node with fork edges leaving it/);
+  });
+
   it("checks the contract bridge in both directions", () => {
     const needsInput = child([node("leaf", ["needed.md"], ["x.md"])]);
     expect(errs(base([sg("sub", needsInput, ["leaf"], { output: { files: ["x.md"], summary: true } })], [])).join("\n"))

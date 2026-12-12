@@ -419,7 +419,9 @@ export async function fetchToHost(args: {
   const ref = `refs/graphview/${cleanRef(branch)}`;
   // Keep the durable fetch and the pushable branch in sync, even if Git rejects either update.
   const head = `refs/heads/${cleanRef(branch)}`;
-  const argv = ["fetch", "--atomic", laneDir, `${head}:${ref}`, `${head}:${head}`];
+  // The mirror ref is a mirror: it must follow a rewritten lane tip even after a discarded
+  // attempt left it at an unrelated commit (the pushable branch stays non-forced).
+  const argv = ["fetch", "--atomic", laneDir, `+${head}:${ref}`, `${head}:${head}`];
   const fetched = await runner(argv, hostRepo, undefined, { timeoutMs: 300_000 });
   if (!fetched.ok) return fail(gitError(argv, hostRepo, fetched));
   const sha = await revParse(ref, hostRepo, runner);

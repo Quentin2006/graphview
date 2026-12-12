@@ -143,6 +143,8 @@ const MAX_STEER_CHARS = 20_000;
 const MAX_REFERENCED_NODES = 20;
 /** Character cap of a lane diff response (the chat diff budget in engine/diff.ts); past it, `truncated` is set. */
 const MAX_LANE_DIFF_CHARS = 40_000;
+/** Queued SSE events at which a replayed burst pauses until the sender drains (half its 256-event cap). */
+const SSE_REPLAY_HIGH_WATER = 128;
 
 type AppEnv = { Variables: { apiToken: TokenPrincipal | null } };
 
@@ -1012,8 +1014,11 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const meta = await readArchitect(projectDir, name);
       if (!meta) return c.json({ errors: ["no such graph"] }, 404);
       if (!(await engine.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
+      if (!engine.canWatch(meta.conversationId)) return c.json({ errors: ["too many open streams for this conversation"] }, 503);
+      const lastEventId = c.req.header("last-event-id");
       c.header("cache-control", "no-cache");
-      return streamSSE(c, async (stream) => {
+      try {
+        return streamSSE(c, async (stream) => {
         const signal = c.req.raw.signal;
         const closed = new Promise<void>((resolve) => {
           stream.onAbort(() => resolve());
@@ -1032,18 +1037,28 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         };
         const sender = createSseSender({
           write: (m) => stream.writeSSE(m),
+          retry: 3000,
+          stallMs: 30_000,
           onError: () => void cleanup(),
         });
         stop = await engine.watch(meta.conversationId, (e) => {
-          sender.send(e.type, JSON.stringify(e));
+          sender.send(e.type, JSON.stringify(e), `${engine.epoch}:${e.seq}`);
           if (stream.aborted) void cleanup();
-        });
+          // A replay burst: pause at the high-water mark until the sender has written its queue.
+          return sender.pending > SSE_REPLAY_HIGH_WATER ? sender.drained() : undefined;
+        }, lastEventId);
+        // onError may have run cleanup while the watch was still starting; release the watch now that we have it.
+        if (done) { await stop().catch(() => {}); return; }
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
           sender.send("heartbeat", new Date().toISOString());
         }, 15_000);
         try { await closed; } finally { await cleanup(); }
-      });
+        });
+      } catch (e) {
+        engine.releaseWatch(meta.conversationId);
+        throw e;
+      }
     });
 
     // The CLI's proposal wait: is the Architect still working, and what is the newest chat item?
@@ -1329,7 +1344,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     });
 
-    const openStream = (c: Context, attach: (emit: (event: string, data: unknown) => void) => Promise<() => Promise<void>>) => {
+    const openStream = (c: Context, attach: (emit: (event: string, data: unknown, id?: string) => void | Promise<void>) => Promise<() => Promise<void>>) => {
       c.header("cache-control", "no-cache");
       return streamSSE(c, async (stream) => {
         const signal = c.req.raw.signal;
@@ -1348,14 +1363,22 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           await stop().catch(() => {});
           await stream.close().catch(() => {});
         };
-        // Serialized + bounded: a slow client coalesces `state` to its newest
-        // snapshot instead of accumulating one queued payload per publication.
+        // Serialized + bounded: a slow client coalesces transcript frames instead of accumulating
+        // one queued payload per publication; a dead one is dropped after a stalled write.
         const sender = createSseSender({
           write: (m) => stream.writeSSE(m),
+          retry: 3000,
+          stallMs: 30_000,
           onError: () => void cleanup(),
         });
-        const emit = (event: string, data: unknown) => { sender.send(event, JSON.stringify(data)); };
+        const emit = (event: string, data: unknown, id?: string) => {
+          sender.send(event, JSON.stringify(data), id);
+          // A replay burst: pause at the high-water mark until the sender has written its queue.
+          return sender.pending > SSE_REPLAY_HIGH_WATER ? sender.drained() : undefined;
+        };
         stop = await attach(emit);
+        // onError may have run cleanup while attach was still starting; release the subscription now that we have it.
+        if (done) { await stop().catch(() => {}); return; }
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
           sender.send("heartbeat", new Date().toISOString());
@@ -1783,7 +1806,14 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
       const conversationId = await engine.run.nodeConversation(name, node);
       if (conversationId === null) return c.json({ errors: ["this node has no session yet"] }, 404);
-      return openStream(c, async (emit) => engine.watch(conversationId, (e) => emit(e.type, e)));
+      if (!engine.canWatch(conversationId)) return c.json({ errors: ["too many open streams for this conversation"] }, 503);
+      const lastEventId = c.req.header("last-event-id");
+      try {
+        return openStream(c, async (emit) => engine.watch(conversationId, (e) => emit(e.type, e, `${engine.epoch}:${e.seq}`), lastEventId));
+      } catch (e) {
+        engine.releaseWatch(conversationId);
+        throw e;
+      }
     });
 
   return api;

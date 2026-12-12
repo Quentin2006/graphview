@@ -1,10 +1,10 @@
 // Turns Pi Durable transcript entries (+ the live partial answer) into the flat items the UI shows.
-import type { ArchDiff, ArchItem, StreamEvent, ToolKind } from "../../shared/arch.ts";
+import type { ArchDiff, ArchItem, StreamDiff, ToolKind } from "../../shared/arch.ts";
 import { editDiff, splitLines, writeDiff } from "./diff.ts";
 import { UPLOAD_ID_RE } from "../uploads.ts";
 import { runSettings } from "./settings.ts";
 
-export type { ArchDiff, ArchItem, StreamEvent, ToolKind } from "../../shared/arch.ts";
+export type { ArchDiff, ArchItem, StreamDiff, StreamEvent, ToolKind } from "../../shared/arch.ts";
 
 const textOf = (content: unknown): string =>
   typeof content === "string"
@@ -342,12 +342,29 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
 }
 
 /**
+ * One incremental batch, transactionally: `seen` and `state` are committed only when the build succeeds, so a
+ * throwing entry leaves the caller's tracking untouched and the same entries are retried on the next tick.
+ */
+export function buildItemsAtomic(
+  seen: ReadonlySet<number>,
+  state: ItemBuildState,
+  entries: readonly EntryLike[],
+  live: any,
+  inbox?: InboxLike | null,
+): { items: ArchItem[]; seen: Set<number>; state: ItemBuildState } {
+  const nextSeen = new Set(seen);
+  const nextState: ItemBuildState = { items: [...state.items], toolAt: new Map(state.toolAt) };
+  const items = buildItems(takeNewEntries(nextSeen, entries), live, inbox, nextState);
+  return { items, seen: nextSeen, state: nextState };
+}
+
+/**
  * Events that take a client from `prev` to `next`: append/replace by id, text deltas, removals. The client appends
  * an unknown id at the END of its list, so when `next` has a new item in front of one the client already holds (a
  * message that was queued at the end), the later items are removed and appended again to restore the order.
  */
-export function diffItems(prev: ArchItem[], next: ArchItem[]): StreamEvent[] {
-  const events: StreamEvent[] = [];
+export function diffItems(prev: ArchItem[], next: ArchItem[]): StreamDiff[] {
+  const events: StreamDiff[] = [];
   const old = new Map(prev.map((i) => [i.id, i]));
   const keep = new Set(next.map((i) => i.id));
   for (const p of prev) if (!keep.has(p.id)) events.push({ type: "remove", id: p.id });

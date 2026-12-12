@@ -28,6 +28,7 @@ import { ArtifactViewer } from "./ArtifactViewer.tsx";
 import { HtmlPreview } from "./HtmlPreview.tsx";
 import { containerShortName, effectiveIsolation } from "./container.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
+import { applyStreamEvent, initialConversationStreamState } from "./conversationStream.ts";
 import { latestOpenInterview, stripPlanningBlock } from "../shared/planning.ts";
 import { PlanningInterviewForm, ProposalHistory } from "./Planning.tsx";
 
@@ -110,56 +111,66 @@ export function panelStreamUrl(url: string, hidden: boolean): string {
   return hidden ? "" : url;
 }
 
-/** Live transcript over SSE: snapshot first, then item/delta/remove/busy. */
+/** Live transcript over SSE: snapshot first, then item/delta/remove/busy, reduced by sequence number. */
 export function useConversationStream(url: string, onSettled: () => void, conversationId?: number | null) {
-  const [items, setItems] = useState<ArchItem[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [state, setState] = useState(initialConversationStreamState);
   const [connected, setConnected] = useState(true);
+  // A sequence hole reopens the stream; the server then answers with reset + snapshot.
+  const [generation, setGeneration] = useState(0);
   const settled = useRef(onSettled);
   settled.current = onSettled;
+  const latest = useRef(state);
+  const pending = useRef<StreamEvent[]>([]);
+  const frame = useRef<number | null>(null);
+
+  // A different conversation starts from scratch; a reconnect keeps the state until the snapshot replaces it.
+  useEffect(() => {
+    latest.current = initialConversationStreamState();
+    setState(latest.current);
+  }, [url, conversationId]);
 
   useEffect(() => {
-    setItems([]);
-    setBusy(false);
     if (!url) return;
     const es = new EventSource(url);
+    const queue = (ev: StreamEvent) => {
+      pending.current.push(ev);
+      if (frame.current === null) frame.current = requestAnimationFrame(flush);
+    };
+    // One state update per animation frame, however many events arrived.
+    function flush() {
+      frame.current = null;
+      const events = pending.current;
+      pending.current = [];
+      for (const ev of events) {
+        if ((ev.type === "snapshot" || ev.type === "busy") && !ev.busy) settled.current();
+        else if (ev.type === "item" && ev.item.kind === "tool" && ev.item.name === "propose_graph" && ev.item.status !== "running") settled.current();
+      }
+      const wasStale = latest.current.stale;
+      let next = latest.current;
+      for (const ev of events) next = applyStreamEvent(next, ev);
+      latest.current = next;
+      setState(next);
+      if (next.stale && !wasStale) setGeneration((g) => g + 1);
+    }
     const data = <T,>(e: MessageEvent): T => JSON.parse(e.data) as T;
-    const upsert = (item: ArchItem) =>
-      setItems((prev) => {
-        const i = prev.findIndex((p) => p.id === item.id);
-        return i < 0 ? [...prev, item] : prev.map((p) => (p.id === item.id ? item : p));
-      });
-    es.addEventListener("snapshot", (e) => {
-      const x = data<Extract<StreamEvent, { type: "snapshot" }>>(e);
-      setItems(x.items);
-      setBusy(x.busy);
-      if (!x.busy) settled.current();
-    });
-    es.addEventListener("item", (e) => {
-      const x = data<Extract<StreamEvent, { type: "item" }>>(e);
-      upsert(x.item);
-      if (x.item.kind === "tool" && x.item.name === "propose_graph" && x.item.status !== "running") settled.current();
-    });
-    es.addEventListener("delta", (e) => {
-      const x = data<Extract<StreamEvent, { type: "delta" }>>(e);
-      setItems((prev) => prev.map((p) => (p.id === x.id && p.kind === "ai" ? { ...p, text: p.text + x.text } : p)));
-    });
-    es.addEventListener("remove", (e) => {
-      const x = data<Extract<StreamEvent, { type: "remove" }>>(e);
-      setItems((prev) => prev.filter((p) => p.id !== x.id));
-    });
-    es.addEventListener("busy", (e) => {
-      const x = data<Extract<StreamEvent, { type: "busy" }>>(e);
-      setBusy(x.busy);
-      if (!x.busy) settled.current();
-    });
+    es.addEventListener("snapshot", (e) => queue(data(e)));
+    es.addEventListener("item", (e) => queue(data(e)));
+    es.addEventListener("delta", (e) => queue(data(e)));
+    es.addEventListener("remove", (e) => queue(data(e)));
+    es.addEventListener("busy", (e) => queue(data(e)));
+    es.addEventListener("reset", (e) => queue(data(e)));
     // Snapshot-after-subscribe: refresh once on (re)connect — events may have fired between the graph snapshot and subscribing.
     es.onopen = () => { setConnected(true); settled.current(); };
     es.onerror = () => setConnected(false);
-    return () => es.close();
-  }, [url, conversationId]);
+    return () => {
+      es.close();
+      if (frame.current !== null) cancelAnimationFrame(frame.current);
+      frame.current = null;
+      pending.current = [];
+    };
+  }, [url, conversationId, generation]);
 
-  return { items, busy, connected };
+  return { items: state.items, busy: state.busy, connected };
 }
 
 const I = {

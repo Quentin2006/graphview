@@ -319,11 +319,11 @@ describe("sending screenshots to the Architect", () => {
       { id: jpegId, mime: "image/jpeg", name: "shot-2.jpg" },
     ]);
 
-    // a fresh watcher (snapshot) is small and base64-free too
+    // a fresh watcher (reset + snapshot) is small and base64-free too
     const events: any[] = [];
     const stop = await engine.watch(meta.conversationId, (e) => events.push(e));
     await stop();
-    expect(events[0].type).toBe("snapshot");
+    expect(events.map((e) => e.type)).toEqual(["reset", "snapshot"]);
     expect(JSON.stringify(events)).not.toContain(PNG_B64);
   });
 

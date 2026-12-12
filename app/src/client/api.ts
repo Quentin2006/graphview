@@ -234,6 +234,11 @@ function makeProjectApi(projectId: string) {
       const rel = relpath.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
       return `${graphPath(graphName)}/files/${rel}${nodeId ? `?node=${encodeURIComponent(nodeId)}` : ""}`;
     },
+    /** URL of a node-scoped output artifact (the server enforces the node's output contract). */
+    artifactUrl: (graphName: string, nodeId: string, relpath: string) => {
+      const rel = relpath.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
+      return `${nodePath(graphName, nodeId)}/outputs/${rel}`;
+    },
     architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
     /** Past proposals for this graph, newest first (the pending one included when present). */
     proposalHistory: (name: string) =>

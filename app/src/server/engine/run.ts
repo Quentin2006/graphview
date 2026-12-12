@@ -1602,13 +1602,16 @@ function safeFile(root: string, rel: string): boolean {
   } catch { return false; }
 }
 
+/** Entries that are never node outputs: VCS data, Graphview state and dependencies. */
+export const EXCLUDED_OUTPUT_NAMES: ReadonlySet<string> = new Set([".git", ".graph", "node_modules"]);
+
 /** Walk the project without following symlinks; only ordinary files are candidates for glob outputs. */
 async function projectFiles(root: string, limit = runSettings().walkMaxFiles): Promise<string[]> {
   const out: string[] = [];
   const walk = async (dir: string): Promise<void> => {
     for (const e of await readdir(dir, { withFileTypes: true })) {
       if (out.length >= limit) return;
-      if (e.isSymbolicLink() || [".git", ".graph", "node_modules"].includes(e.name)) continue;
+      if (e.isSymbolicLink() || EXCLUDED_OUTPUT_NAMES.has(e.name)) continue;
       const full = join(dir, e.name);
       if (e.isDirectory()) await walk(full);
       else if (e.isFile()) out.push(normalizePath(full.slice(resolve(root).length + 1)));

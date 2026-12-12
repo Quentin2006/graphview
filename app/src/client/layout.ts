@@ -145,6 +145,37 @@ export function layoutGraph(graph: Graph, detailRows?: ReadonlyMap<string, numbe
 }
 
 /**
+ * Incremental layout: keep every node that was already placed exactly where it
+ * was, and slot newly added nodes below their first placed parent (or at their
+ * fresh dagre position when they have none), sliding down until they clear the
+ * cards already placed. Removing a node therefore never moves the others.
+ */
+export function stableLayout(next: Record<string, { x: number; y: number }>,
+  previous: Readonly<Record<string, { x: number; y: number }>>,
+  graph: Graph, detailRows?: ReadonlyMap<string, number>): Record<string, { x: number; y: number }> {
+  const height: Record<string, number> = {};
+  for (const n of graph.nodes) height[n.id] = estimateNodeHeight(n.title, detailRows?.get(n.id) ?? Number(hasExtraCardLine(n)), n);
+  const out: Record<string, { x: number; y: number }> = {};
+  for (const n of graph.nodes) if (previous[n.id]) out[n.id] = { ...previous[n.id]! };
+  const parents = new Map<string, string[]>(graph.nodes.map((n) => [n.id, []]));
+  for (const e of withoutBackEdges(graph).edges) parents.get(e.to)?.push(e.from);
+  const overlaps = (p: { x: number; y: number }, h: number): boolean =>
+    Object.entries(out).some(([id, q]) => Math.abs(q.x - p.x) < NODE_W && p.y < q.y + height[id]! && q.y < p.y + h);
+  for (const n of graph.nodes) {
+    if (out[n.id]) continue;
+    const parent = (parents.get(n.id) ?? []).find((id) => out[id] !== undefined);
+    const base = parent !== undefined ? out[parent] : undefined;
+    const candidate = base
+      ? { x: base.x, y: base.y + height[parent!]! + ROW_GAP }
+      : { ...(next[n.id] ?? { x: 20, y: 20 }) };
+    let guard = 0;
+    while (overlaps(candidate, height[n.id]!) && guard++ < 1000) candidate.y += height[n.id]! + ROW_GAP;
+    out[n.id] = candidate;
+  }
+  return out;
+}
+
+/**
  * First node per non-"main" workspace in topo order (the lane roots that carry
  * the workspace card line). Set-backed Kahn pass: O(V+E) including the cyclic
  * overlay fallback, which appends unvisited nodes in declaration order.

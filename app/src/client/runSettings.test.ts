@@ -40,6 +40,9 @@ describe("run settings form", () => {
     expect(runFieldInfo("checkTimeoutSec").label).toBe("Check commands time out after (seconds)");
     expect(runFieldInfo("tokenWarnAt").label).toBe("Warn at (tokens, 0 = off)");
     expect(runFieldInfo("tokenStopAt").label).toBe("Stop run at (tokens, 0 = off)");
+    expect(runFieldInfo("costWarnAt").label).toBe("Warn at (USD, 0 = off)");
+    expect(runFieldInfo("costStopAt").label).toBe("Stop run at (USD, 0 = off)");
+    expect(runFieldInfo("costWarnAt").help).toContain("whole graph");
     expect(runFieldInfo("resumeDelaysMs").label).toBe("Resume delays after crash / rate limit");
     expect(runFieldInfo("publishedPorts").label).toBe("Preview ports published from containers");
     expect(runFieldInfo("readMaxBytes").label).toBe("Max bytes per call");
@@ -56,6 +59,9 @@ describe("run settings form", () => {
     expect(runSettingProblem("maxAttempts", parseRunInput("maxAttempts", ""))).not.toBeNull();
     expect(runSettingProblem("resumeDelaysMs", parseRunInput("resumeDelaysMs", "0, 1000,"))).not.toBeNull();
     expect(parseRunInput("resumeDelaysMs", "0, 1000")).toEqual([0, 1000]);
+    expect(parseRunInput("costStopAt", "12.5")).toBe(12.5);
+    expect(parseRunInput("costStopAt", "12.5.5")).toBeNaN();
+    expect(parseRunInput("maxAttempts", "2.5")).toBeNaN();
   });
   it("keeps a newer save when an overlapping save's older full response resolves last", () => {
     const base = defaultRunSettings();

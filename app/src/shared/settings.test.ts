@@ -10,6 +10,10 @@ describe("run settings defaults and bounds", () => {
     expect(RUN_NUMBER_SPECS.loopBudget).toEqual({ default: 10, min: 1, max: 100, label: "Stop a loop after N passes" });
     expect(RUN_NUMBER_SPECS.parallelCap.max).toBe(256);
     expect(RUN_NUMBER_SPECS.globalParallelCap).toMatchObject({ default: 200, min: 1, max: 1000 });
+    expect(d.costWarnAt).toBe(0);
+    expect(d.costStopAt).toBe(0);
+    expect(runSettingProblem("costStopAt", 2.75)).toBeNull();
+    expect(runSettingProblem("costStopAt", -1)).not.toBeNull();
     expect(d.resumeDelaysMs).toEqual([10000, 30000, 60000, 120000, 300000]);
     expect(d.publishedPorts).toEqual([3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888]);
     expect(d.serviceSidecars).toBe(false);
@@ -33,7 +37,8 @@ describe("run settings defaults and bounds", () => {
       expect(runSettingProblem(key, spec.max), key).toBeNull();
       expect(runSettingProblem(key, spec.min - 1), key).not.toBeNull();
       expect(runSettingProblem(key, spec.max + 1), key).not.toBeNull();
-      expect(runSettingProblem(key, spec.default + 0.5), key).not.toBeNull();
+      if ((spec as { decimal?: boolean }).decimal) expect(runSettingProblem(key, spec.default + 0.5), key).toBeNull();
+      else expect(runSettingProblem(key, spec.default + 0.5), key).not.toBeNull();
       expect(runSettingProblem(key, String(spec.default)), key).not.toBeNull();
     }
   });

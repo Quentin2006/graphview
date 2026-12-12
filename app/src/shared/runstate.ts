@@ -143,7 +143,7 @@ export interface LiveNode {
   workerLabel?: string;
   /** Mirrored token usage (archived conversations folded in). Absent on old runs / never-started nodes. */
   usage?: NodeUsage;
-  /** "warn" when this node's totalTokens passed the tokenWarnAt run setting. Stop is graph-level only. */
+  /** "warn" when this node's tokens or cost passed the matching warn setting. Stop is graph-level only. */
   budget?: "warn" | "stop";
   /** View-only rollup for an inline child graph. */
   subgraph?: { depth: number; counts: Record<string, number> };
@@ -244,7 +244,7 @@ export interface LiveRunState {
   actions?: ArchitectAction[];
   /** Token usage summed across all nodes (Architect conversations are not counted in v1). */
   usage?: NodeUsage;
-  /** Graph token budget: warn past tokenWarnAt, stop past tokenStopAt (both 0 = off). */
+  /** Graph budget: warn past tokenWarnAt/costWarnAt, stop past tokenStopAt/costStopAt (0 = off). */
   budget?: "warn" | "stop";
   /** Auto-replan summary; the queued batch and proposal text stay in the run doc. */
   replan?: { pending: number; active: boolean; plans: number; added: number };

@@ -1043,7 +1043,7 @@ function RunField({ setting, value, onSaved, onDraft, warning }: {
     <div className="set-row-ctl set-run-ctl">
       {typeof value === "boolean" ? <input id={id} type="checkbox" checked={value} aria-describedby={describedBy} aria-invalid={!!error}
         disabled={status === "saving"} onChange={(e) => void save(e.currentTarget.checked)} />
-        : <input id={id} className="txt" inputMode={setting in RUN_NUMBER_SPECS ? "numeric" : "text"}
+        : <input id={id} className="txt" inputMode={setting === "costWarnAt" || setting === "costStopAt" ? "decimal" : setting in RUN_NUMBER_SPECS ? "numeric" : "text"}
           value={draft ?? shown} placeholder={(setting === "tokenWarnAt" || setting === "tokenStopAt") ? "Off" : undefined}
           spellCheck={false} aria-describedby={describedBy} aria-invalid={!!error}
           readOnly={status === "saving"}

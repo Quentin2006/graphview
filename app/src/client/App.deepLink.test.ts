@@ -55,6 +55,9 @@ async function mountApp() {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 }
 
+const panelNodeTitle = () => container!.querySelector("#panel-node h2")?.textContent;
+const nodeTabSelected = () => container!.querySelector("#panel-tab-node")?.getAttribute("aria-selected");
+
 describe("App deep-link history", () => {
   it("keeps the canvas rendered when Back changes node selection within the same graph", async () => {
     await mountApp();
@@ -66,6 +69,42 @@ describe("App deep-link history", () => {
 
     expect(container!.querySelectorAll(".react-flow__node").length).toBeGreaterThan(0);
     expect(window.location.pathname).toBe("/p/p1/g/alpha/n/b");
+    // The popped selection itself, not just the URL/canvas: node b's panel on the Node tab.
+    expect(panelNodeTitle()).toBe("Node b");
+    expect(nodeTabSelected()).toBe("true");
+    expect(container!.querySelector("#panel-node")?.hasAttribute("hidden")).toBe(false);
+  });
+
+  it("does not re-apply a popped same-graph selection after the user picks another node and data reloads", async () => {
+    await mountApp();
+    window.history.pushState(null, "", "/p/p1/g/alpha/n/b?tab=node");
+    await act(async () => { window.dispatchEvent(new PopStateEvent("popstate")); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(panelNodeTitle()).toBe("Node b");
+
+    // User selects node a on the canvas (Enter on the focused React Flow node).
+    const nodeA = [...container!.querySelectorAll<HTMLElement>(".react-flow__node")].find((el) => el.dataset.id === "a");
+    expect(nodeA, container!.innerHTML.slice(0, 500)).toBeTruthy();
+    await act(async () => { nodeA!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(panelNodeTitle()).toBe("Node a");
+    expect(nodeTabSelected()).toBe("true");
+
+    // Reopening alpha reloads its data, which re-runs the selection-restore effect.
+    const clickRow = async (label: string) => {
+      const row = [...container!.querySelectorAll<HTMLElement>(".trow")].find((el) => el.textContent?.toLowerCase().includes(label));
+      expect(row, container!.textContent ?? "").toBeTruthy();
+      await act(async () => { row!.click(); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    };
+    await clickRow("beta");
+    await clickRow("alpha");
+
+    // Still the user's newer selection (saved for alpha), not the popped node b.
+    expect(container!.querySelectorAll(".react-flow__node").length).toBeGreaterThan(0);
+    expect(panelNodeTitle()).toBe("Node a");
+    expect(nodeTabSelected()).toBe("true");
+    expect(window.location.pathname).toBe("/p/p1/g/alpha/n/a");
   });
 
   it("creates one history entry when opening a graph with a saved node selection", async () => {

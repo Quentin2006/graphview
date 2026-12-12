@@ -889,14 +889,20 @@ export function App() {
       const project = hasProject ? link.project : projects.find((p) => p.isDefault && !p.missing)?.id ?? projects.find((p) => !p.missing)?.id;
       if (!project) return;
       if (!hasProject) window.history.replaceState(null, "", serializeViewUrl({ project, graph: null, tab: "chat" }));
-      historyViewRef.current = link;
       const targetKey = project && link.project === project && link.graph ? `${project}/${link.graph}` : null;
       const sameGraph = targetKey === curKeyRef.current;
       setDraft(null);
       setCurrent({ projectId: project, name: link.project === project ? link.graph ?? null : null });
       if (!sameGraph) { setData(null); setLive(null); setLiveStale(false); setLoadError(""); }
-      setSel(link.node ? { type: "node", id: link.node } : { type: "architect" });
-      setPanelTab(link.tab ?? (link.node ? "node" : "chat"));
+      // Same graph already loaded: apply the popped selection now (validated against
+      // the loaded data) and queue nothing, so a later data refresh cannot re-apply
+      // it over a newer selection. Only queue the pop while its graph is still
+      // loading; the restore effect consumes and clears it exactly once on arrival.
+      const loaded = sameGraph && dataRef.current?.graph.name === link.graph ? dataRef.current : null;
+      const validNode = loaded ? (link.node && (loaded.graph.nodes.some((n) => n.id === link.node) || loaded.proposal?.graph.nodes.some((n) => n.id === link.node)) ? link.node : null) : link.node;
+      historyViewRef.current = loaded || !link.graph ? null : link;
+      setSel(validNode ? { type: "node", id: validNode } : { type: "architect" });
+      setPanelTab(link.tab ?? (validNode ? "node" : "chat"));
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -1242,6 +1248,7 @@ export function App() {
   }, [data, sel]);
 
   const select = (s: Selection) => {
+    historyViewRef.current = null; // a user pick supersedes any queued pop view
     userViewNavigation.current = true;
     setSel(s);
     setPanelTab(s.type === "node" ? "node" : "chat");
@@ -1303,6 +1310,7 @@ export function App() {
     setPanelTab(r.selection.type === "node" ? "node" : "chat");
   }, []);
   const openGraph = (pid: string, graphName: string | null) => {
+    historyViewRef.current = null; // a user navigation supersedes any queued pop view
     setDraft(null);
     setDrawerOpen(false);
     setPhoneView("canvas");

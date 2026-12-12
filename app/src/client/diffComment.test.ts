@@ -43,6 +43,23 @@ describe("parseUnifiedDiff", () => {
     expect(infos[14].hunk).not.toContain("new line");
   });
 
+  it("treats added/removed lines whose content starts with ++/-- as body, not file headers", () => {
+    const infos = parseUnifiedDiff([
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,2 +1,3 @@",
+      " one",
+      "+++ other.ts",
+      "--- gone",
+      "+two",
+    ].join("\n"));
+    // Raw "+++ other.ts" is an added line (content "++ other.ts"), not a header for other.ts.
+    expect(infos[5]).toMatchObject({ file: "src/a.ts", newLine: 2, oldLine: null });
+    expect(infos[6]).toMatchObject({ file: "src/a.ts", newLine: null, oldLine: 2 });
+    expect(infos[7]).toMatchObject({ file: "src/a.ts", newLine: 3, oldLine: null });
+  });
+
   it("handles a trailing newline and an empty diff", () => {
     expect(parseUnifiedDiff("")).toEqual([]);
     expect(parseUnifiedDiff(DIFF + "\n")).toHaveLength(15);

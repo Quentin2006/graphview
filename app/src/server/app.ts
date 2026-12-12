@@ -1465,7 +1465,15 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (!targetId) {
           if (nodeKind(routeNode) !== "milestone") targetId = node;
           else {
-            const candidates = graph.nodes.filter((n) => n.id !== node && n.output.files.some((f) => covers(f, file))).map((n) => n.id);
+            // Only the milestone's upstream ancestors can have put the file into this diff; a
+            // later-finishing node on a parallel branch must not win the tie-break below.
+            const ancestors = new Set<string>();
+            const stack = [node];
+            while (stack.length) {
+              const cur = stack.pop()!;
+              for (const e of graph.edges) if (e.to === cur && !ancestors.has(e.from)) { ancestors.add(e.from); stack.push(e.from); }
+            }
+            const candidates = graph.nodes.filter((n) => n.id !== node && ancestors.has(n.id) && n.output.files.some((f) => covers(f, file))).map((n) => n.id);
             if (candidates.length === 1) targetId = candidates[0];
             else {
               const live = await liveOf(name);

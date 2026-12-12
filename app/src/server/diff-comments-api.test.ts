@@ -11,6 +11,8 @@ const graph = {
   nodes: [
     { id: "a", title: "A", prompt: "work", input: { files: [] }, output: { files: ["src/a.ts"], summary: true } },
     { id: "b", title: "B", prompt: "work", input: { files: [] }, output: { files: ["src/**"], summary: true } },
+    // c is on a parallel branch: it covers src/** too and finishes latest, but is NOT an ancestor of m.
+    { id: "c", title: "C", prompt: "work", input: { files: [] }, output: { files: ["src/**"], summary: true } },
     { id: "m", title: "M", kind: "milestone", prompt: "review", input: { files: [] }, output: { files: [], summary: true } },
   ],
   edges: [{ from: "a", to: "m", label: "src/a.ts" }, { from: "b", to: "m", label: "src/b.ts" }],
@@ -34,6 +36,7 @@ beforeEach(async () => {
       nodes: {
         a: { status: "running", finishedAt: "2026-01-01T00:00:00.000Z" },
         b: { status: "done", finishedAt: "2026-01-02T00:00:00.000Z" },
+        c: { status: "done", finishedAt: "2026-01-04T00:00:00.000Z" },
         m: { status: "done", finishedAt: "2026-01-03T00:00:00.000Z" },
       },
     }),
@@ -82,9 +85,9 @@ describe("diff comments (D4)", () => {
     expect(retries[0].note).toContain("rename this");
   });
 
-  it("on a milestone diff, routes to the latest-finishing node whose outputs cover the file", async () => {
-    running = new Set(["a", "b"]);
-    const res = await post("m", COMMENT); // src/a.ts is covered by both a and b; b finished later
+  it("on a milestone diff, routes to the latest-finishing ancestor whose outputs cover the file, ignoring a later parallel-branch node", async () => {
+    running = new Set(["a", "b", "c"]);
+    const res = await post("m", COMMENT); // src/a.ts is covered by ancestors a and b (b later) and non-ancestor c (latest of all)
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ ok: true, node: "b", delivered: "steered" });
     expect(sent[0].node).toBe("b");

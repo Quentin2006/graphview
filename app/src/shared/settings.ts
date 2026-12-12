@@ -225,9 +225,11 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   publishedPorts: number[];
   /** Run Postgres/Redis sidecars for graphs that declare services. Default false in PR1. */
   serviceSidecars: boolean;
+  /** Reuse an unchanged downstream result instead of re-running it after an upstream re-run. */
+  incrementalRerun: boolean;
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars", "incrementalRerun"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
@@ -239,11 +241,12 @@ export function defaultRunSettings(): RunSettings {
   out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
   out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
   out.serviceSidecars = false;
+  out.incrementalRerun = false;
   return out as unknown as RunSettings;
 }
 
 /** Run settings whose value is a boolean. */
-export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled"];
+export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "incrementalRerun"];
 
 /** Why `value` is not a valid value of run setting `key`, or null. */
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {

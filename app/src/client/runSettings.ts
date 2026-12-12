@@ -34,6 +34,8 @@ export const RUN_ADVANCED_GROUPS: ReadonlyArray<{ title: string; help: string; k
     keys: ["workerLossMaxRequeues"] },
   { title: "Browser verify", help: "Bound how long a browser verification may capture and how much evidence it keeps per node.",
     keys: ["verifyTimeoutSec", "verifyKeepPerNode"] },
+  { title: "Re-runs", help: "Reuse work after a re-run. Off by default.",
+    keys: ["incrementalRerun"] },
 ];
 
 /** Deliberately not rendered: kept in RUN_NUMBER_SPECS/server defaults, never PUT by the UI. */
@@ -57,6 +59,7 @@ export function runFieldInfo(key: Key): { label: string; help: string } {
   if (key === "resumeDelaysMs") return { label: "Resume delays after crash / rate limit", help: "Comma-separated milliseconds. Each entry is one resume after a crash or rate limit." };
   if (key === "publishedPorts") return { label: "Preview ports published from containers", help: "Comma-separated, distinct ports. Leave empty to publish none." };
   if (key === "serviceSidecars") return { label: "Service sidecars", help: "Run Postgres/Redis sidecars for graphs that declare services." };
+  if (key === "incrementalRerun") return { label: "Reuse unchanged results on re-run", help: "After a re-run, a downstream step whose inputs did not change is reused instead of run again. Off by default." };
   const spec: NumberSpec = RUN_NUMBER_SPECS[key];
   const range = `${spec.min.toLocaleString()}–${spec.max.toLocaleString()}${spec.unit ? ` ${spec.unit}` : ""}.`;
   if (key === "maxAttempts") return { label: spec.label, help: `Retry a failed step up to this many times. ${range}` };

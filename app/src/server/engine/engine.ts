@@ -577,9 +577,10 @@ Do not write a chat reply for the user unless you need to say something that not
       const r = await opts.onEditGraph(g, a.graph);
       if (!r.ok) return { error: r.text };
       const synced = await run.api.syncGraph(g);
-      const parts = [...synced.removed.map((id) => `Removed node ${id}`), ...synced.added.map((id) => `Added node ${id}`)];
+      const stale = synced.stale ?? [];
+      const parts = [...synced.removed.map((id) => `Removed node ${id}`), ...synced.added.map((id) => `Added node ${id}`), ...stale.map((id) => `Marked node ${id} stale`)];
       const title = parts.length ? parts.join("; ") : `Edited the graph${r.diff?.[0] ? `: ${r.diff[0]}` : ""}`;
-      const note = [synced.removed.length ? `cancelled/removed: ${synced.removed.join(", ")}` : "", synced.added.length ? `scheduled: ${synced.added.join(", ")}` : ""].filter(Boolean).join("; ");
+      const note = [synced.removed.length ? `cancelled/removed: ${synced.removed.join(", ")}` : "", synced.added.length ? `scheduled: ${synced.added.join(", ")}` : "", stale.length ? `stale (re-run reuses them if inputs match): ${stale.join(", ")}` : ""].filter(Boolean).join("; ");
       return { title, details: (r.diff ?? []).join("\n"), reply: `${r.text}${note ? `; ${note}` : ""}` };
     }, "parent");
   const restartNodeTool = controlTool("restart_node",

@@ -543,6 +543,40 @@ export async function pruneRunRefs(args: {
   return warnings.length ? fail(warnings.join("\n")) : { ok: true, deleted };
 }
 
+/** Cache pins live under refs/graphview/cache/<graph>/... and die with the run (Finish/Reset/Forget). */
+export const cacheRefPrefix = (graph: string): string => `refs/graphview/cache/${cleanRef(graph)}/`;
+
+/** Pin one accepted commit under the input fingerprint it satisfied (a ref, never a new object). */
+export async function pinCacheRef(args: {
+  hostRepo: string; graph: string; node: string; inputFp: string; sha: string; runner?: GitRunner;
+}): Promise<{ ok: true; ref: string } | ErrorResult> {
+  const { hostRepo, graph, node, inputFp, sha, runner = systemGitRunner } = args;
+  if (!/^[0-9a-f]{40,64}$/.test(sha)) return fail(`pinCacheRef: sha ${JSON.stringify(sha)} is not a hex commit id`);
+  if (!/^[0-9a-f]{16}$/.test(inputFp.slice(0, 16))) return fail("pinCacheRef: input fingerprint is not a hex digest");
+  const ref = `${cacheRefPrefix(graph)}${cleanRef(node)}/${inputFp.slice(0, 16)}`;
+  const set = await runner(["update-ref", ref, sha], hostRepo);
+  if (!set.ok) return fail(gitError(["update-ref", ref], hostRepo, set));
+  return { ok: true, ref };
+}
+
+/** Delete every cache pin of one graph. */
+export async function pruneCacheRefs(args: {
+  hostRepo: string; graph: string; runner?: GitRunner;
+}): Promise<{ ok: true; deleted: string[] } | ErrorResult> {
+  const { hostRepo, graph, runner = systemGitRunner } = args;
+  const prefix = cacheRefPrefix(graph);
+  const listed = await runner(["for-each-ref", "--format=%(refname)", prefix], hostRepo);
+  if (!listed.ok) return fail(gitError(["for-each-ref"], hostRepo, listed));
+  const deleted: string[] = [];
+  const warnings: string[] = [];
+  for (const ref of listed.stdout.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const removed = await runner(["update-ref", "-d", ref], hostRepo);
+    if (removed.ok) deleted.push(ref);
+    else warnings.push(`Kept ${ref}: ${removed.stderr.trim() || removed.stdout.trim()}`);
+  }
+  return warnings.length ? fail(warnings.join("\n")) : { ok: true, deleted };
+}
+
 /** Delete all graph-owned refs (branches and durable fetch refs) on the host. */
 export async function deleteGraphBranches(args: {
   hostRepo: string; graph: string; runner?: GitRunner;

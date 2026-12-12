@@ -118,11 +118,11 @@ describe("settings + models with nothing configured", () => {
     const s = await call<SettingsView>("GET", "/settings");
     expect(s.status).toBe(200);
     expect(s.body).toEqual({
-      architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null,
+      architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null, verifyModel: null,
       modelsRefreshedAt: null,
       prBackend: "auto", hostReview: "ask", workers: [], run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
-      effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null }, ready: false, customEndpoints: [],
+      effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null, verifyModel: null }, ready: false, customEndpoints: [],
     });
     expect((await call<ModelOption[]>("GET", "/models")).body).toEqual([]);
     const providers = (await call<ProviderStatus[]>("GET", "/providers")).body;
@@ -576,6 +576,31 @@ describe("POST /endpoints/probe", () => {
 
     expect((await call("POST", "/endpoints/probe", { baseUrl: "ftp://x" })).status).toBe(400);
     expect((await call("POST", "/endpoints/probe", {})).status).toBe(400);
+  });
+
+  it("rejects an oversized model list from content-length before reading the body", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) { c.enqueue(new TextEncoder().encode("{}")); c.close(); },
+    });
+    const doFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(body, { headers: { "content-length": "6000000" } }));
+    mount({ fetch: doFetch });
+    const r = await call("POST", "/endpoints/probe", { baseUrl: "https://example.com/v1" });
+    expect(r.status).toBe(502);
+    expect(r.body.errors[0]).toContain("too large");
+  });
+
+  it("stops reading an endless model list once it exceeds the cap", async () => {
+    let cancelled = false;
+    const chunk = new Uint8Array(1_000_000).fill(32);
+    const doFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(new ReadableStream<Uint8Array>({
+      pull(c) { c.enqueue(chunk.slice()); },
+      cancel() { cancelled = true; },
+    })));
+    mount({ fetch: doFetch, probeTimeoutMs: 200 });
+    const r = await call("POST", "/endpoints/probe", { baseUrl: "https://example.com/v1" });
+    expect(r.status).toBe(502);
+    expect(r.body.errors[0]).toContain("too large");
+    expect(cancelled).toBe(true);
   });
 });
 

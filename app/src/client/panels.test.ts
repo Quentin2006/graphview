@@ -17,6 +17,23 @@ const noop = () => {};
 const client = projectApi("test");
 
 describe("node and Architect controls", () => {
+  it("renders evidence as unverified when missing, corrupt or carrying failed reports", () => {
+    const agent: GraphNode = { id: "build", title: "Build", kind: "agent", prompt: "Build it", input: { files: [] }, output: { files: ["dist.txt"], summary: true } };
+    const graphWithAgent: Graph = { ...graph, nodes: [agent] };
+    const render = (evidence?: NonNullable<import("../shared/runstate.ts").LiveNode["evidence"]>) => renderToStaticMarkup(createElement(NodePanel, {
+      client, graph: graphWithAgent, node: agent, status: "done",
+      live: { status: "done", conversationId: null, outputFiles: ["dist.txt"], evidence },
+      inbox: [], onAction: noop, onBack: noop,
+    }));
+    const output = { path: "dist.txt", sha256: "a".repeat(64) };
+    expect(render()).toContain("unverified");
+    expect(render({ checks: [], outputs: [output], reports: [], verified: true })).toContain("verified</span>");
+    expect(render({ checks: [], outputs: [{ ...output, sha256: "not-a-hash" }], reports: [], verified: true })).toContain("unverified");
+    const failedReport = render({ checks: [], outputs: [output], reports: [{ path: "r.json", kind: "vitest", tests: 4, passed: 3, failed: 1 }], verified: true });
+    expect(failedReport).toContain("unverified");
+    expect(failedReport).toContain("1 failed");
+  });
+
   it("shows a running condition agent's conversation and Start fresh control", () => {
     const html = renderToStaticMarkup(createElement(NodePanel, {
       client, graph, node, status: "running", live: { status: "running", conversationId: 42 },

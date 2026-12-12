@@ -9,6 +9,10 @@ export function shouldRenderDigestBanner(eventCount: number, dismissed: boolean)
   return eventCount > 0 && !dismissed;
 }
 
+export function persistDigestDismissal(key: string, write: (value: string) => void): void {
+  write(key);
+}
+
 export type ReturnDigestTracker = { check(now: number, visible: boolean): void };
 
 /** Keeps activity in memory, persists at most once per minute, and deduplicates StrictMode effect replay. */

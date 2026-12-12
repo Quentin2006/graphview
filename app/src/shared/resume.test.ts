@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createReturnDigestTracker, RETURN_DIGEST_GAP_MS, shouldRenderDigestBanner, shouldShowReturnDigest } from "./resume.ts";
+import { createReturnDigestTracker, persistDigestDismissal, RETURN_DIGEST_GAP_MS, shouldRenderDigestBanner, shouldShowReturnDigest } from "./resume.ts";
 
 describe("return digest trigger", () => {
   it("shows after 30 minutes away, but not before or without a saved activity time", () => {
@@ -39,14 +39,17 @@ describe("return digest trigger", () => {
 
   it("does not request a digest for a dismissed return window", () => {
     const previous = 1_000_000_000;
+    let dismissedKey: string | null = null;
+    persistDigestDismissal(String(previous), (key) => { dismissedKey = key; });
     let requested = false;
     const tracker = createReturnDigestTracker({
       readLastActive: () => String(previous),
       writeLastActive: () => {},
-      isDismissed: (key) => key === String(previous),
+      isDismissed: (key) => key === dismissedKey,
       request: async () => { requested = true; },
     });
     tracker.check(previous + RETURN_DIGEST_GAP_MS, true);
+    expect(dismissedKey).toBe(String(previous));
     expect(requested).toBe(false);
   });
 });

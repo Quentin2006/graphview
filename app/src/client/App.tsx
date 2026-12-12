@@ -32,7 +32,7 @@ import { isNeverRunGraph, pruneProjectLists, searchGraphs, splitFlatGraphs } fro
 import type { LibrarySummary, PartEntry } from "../shared/library.ts";
 import type { Graph } from "../shared/types.ts";
 import type { DigestEvent } from "../shared/digest.ts";
-import { createReturnDigestTracker, shouldRenderDigestBanner } from "../shared/resume.ts";
+import { createReturnDigestTracker, persistDigestDismissal, shouldRenderDigestBanner } from "../shared/resume.ts";
 
 const LS_CURRENT = "graphview:current";
 const LS_PANEL_W = "graphview:panel-w";
@@ -1972,7 +1972,7 @@ export function App() {
         <ul>{digestEvents?.slice(0, 8).map((event) => <li key={event.id}>{event.title}</li>)}</ul>
         {(digestEvents?.length ?? 0) > 8 && <span>and {(digestEvents?.length ?? 0) - 8} more…</span>}
         <button type="button" className="iconbtn" aria-label="Dismiss since you left" title="Dismiss"
-          onClick={() => { setDigestDismissed(true); lsSet(LS_DIGEST_DISMISSED, digestKey); }}>×</button>
+          onClick={() => { setDigestDismissed(true); persistDigestDismissal(digestKey, (key) => lsSet(LS_DIGEST_DISMISSED, key)); }}>×</button>
       </div>}
       {!missingDismissed && projects.filter((p) => p.missing).map((p) => (
         <div className="missing-banner" role="alert" key={p.id}>

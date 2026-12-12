@@ -83,7 +83,7 @@ afterEach(async () => {
   engine = undefined;
   app = undefined;
   vi.restoreAllMocks();
-  for (const k of ["GV_TEST_HOST_ISOLATION", "GV_TEST_FAKE_PODMAN", "GRAPHVIEW_DATA_DIR"]) delete process.env[k];
+  for (const k of ["GV_TEST_HOST_ISOLATION", "GV_TEST_FAKE_PODMAN", "GV_TEST_RETRY_HOLD_MS", "GRAPHVIEW_DATA_DIR"]) delete process.env[k];
 });
 
 const json = async (path: string, init?: RequestInit) => {
@@ -112,7 +112,98 @@ const editStoredRun = (name: string, mutate: (doc: any) => void) => withStoredRu
   await harness.commit(async (tx) => { mutate(await tx.doc(RunDoc, name, name)); }, BACKGROUND_CONTEXT);
 });
 
+describe("continue seeding", () => {
+  it("merges every seed tip into the graph branch, so parallel sibling work is kept", async () => {
+    await setup({ name: "child", goal: "continue", version: 1, edges: [], nodes: [
+      node("x", "SUBMIT", ["x.txt"]), node("y", "SUBMIT", ["y.txt"]),
+    ] });
+    // Two divergent accepted tips, as parallel branches of a source run leave them.
+    writeFileSync(join(dir, "x.txt"), "x\n");
+    git(["add", "-A"]); git(["commit", "-qm", "x"]);
+    const xTip = git(["rev-parse", "HEAD"]);
+    git(["checkout", "-q", "-b", "side", "HEAD~1"]);
+    writeFileSync(join(dir, "y.txt"), "y\n");
+    git(["add", "-A"]); git(["commit", "-qm", "y"]);
+    const yTip = git(["rev-parse", "HEAD"]);
+    git(["checkout", "-q", "main"]);
+    const seeded = await engine!.run.seedRecords("child", [
+      { node: "x", summary: "x", outputFiles: ["x.txt"], route: null, routeReason: null, sha: xTip, defHash: "h" },
+      { node: "y", summary: "y", outputFiles: ["y.txt"], route: null, routeReason: null, sha: yTip, defHash: "h" },
+    ], { parent: { graph: "source", runId: "run-1" } });
+    expect(seeded).toEqual({ ok: true });
+    // Both tips are ancestors of gv/child/main, not only the last topological seed.
+    for (const tip of [xTip, yTip]) expect(() => git(["merge-base", "--is-ancestor", tip, "gv/child/main"])).not.toThrow();
+    expect(git(["ls-tree", "--name-only", "gv/child/main"]).split("\n")).toEqual(expect.arrayContaining(["x.txt", "y.txt"]));
+    expect((await storedRun("child"))!.nodes.x).toMatchObject({ status: "done", origin: { kind: "continued", graph: "source", node: "x", sha: xTip } });
+    expect(git(["branch", "--list", "gv/child/seed/*"]).split("\n").filter(Boolean)).toHaveLength(2);
+  }, 60_000);
+
+  it("leaves no seed refs behind when the graph branch cannot be seeded", async () => {
+    await setup({ name: "child", goal: "continue", version: 1, edges: [], nodes: [
+      node("x", "SUBMIT", ["x.txt"]), node("y", "SUBMIT", ["y.txt"]),
+    ] });
+    // Two tips that edit the same file differently: merging both into gv/child/main conflicts.
+    writeFileSync(join(dir, "shared.txt"), "one\n");
+    git(["add", "-A"]); git(["commit", "-qm", "x"]);
+    const xTip = git(["rev-parse", "HEAD"]);
+    git(["checkout", "-q", "-b", "side", "HEAD~1"]);
+    writeFileSync(join(dir, "shared.txt"), "two\n");
+    git(["add", "-A"]); git(["commit", "-qm", "y"]);
+    const yTip = git(["rev-parse", "HEAD"]);
+    git(["checkout", "-q", "main"]);
+    const failed = await engine!.run.seedRecords("child", [
+      { node: "x", summary: null, outputFiles: null, route: null, routeReason: null, sha: xTip, defHash: "h" },
+      { node: "y", summary: null, outputFiles: null, route: null, routeReason: null, sha: yTip, defHash: "h" },
+    ], { parent: { graph: "source", runId: "run-1" } });
+    expect(failed).toMatchObject({ ok: false });
+    // A later graph with the same name must not inherit the seed refs (or the graph branch) of the failure.
+    expect(git(["branch", "--list", "gv/child/*"])).toBe("");
+    // Nor a half-seeded run doc pointing at refs that were discarded.
+    expect(await storedRun("child")).toBeUndefined();
+  }, 60_000);
+});
+
 describe("lane engine", () => {
+  it("downgrades a seeded descendant when an ancestor's output contract no longer covers it", async () => {
+    await setup({ name: "g", goal: "downgrade", version: 1, edges: [{ from: "a", to: "b", label: "b" }], nodes: [
+      node("a", "SUBMIT", ["a/**"]), node("b", "SUBMIT", ["b/**"]),
+    ] });
+    const tip = git(["rev-parse", "HEAD"]);
+    expect(await engine!.run.seedRecords("g", [
+      { node: "a", summary: "a", outputFiles: ["a/one.txt"], route: null, routeReason: null, sha: tip, defHash: "h" },
+      { node: "b", summary: "b", outputFiles: ["b/two.txt"], route: null, routeReason: null, sha: tip, defHash: "h" },
+    ], { parent: { graph: "source", runId: "run-1" } })).toEqual({ ok: true });
+    // a's declared outputs shrink to a/only/**: its seeded file no longer fits, so b must not stay done.
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+    g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, output: { files: ["a/only/**"], summary: true } } : n);
+    writeFileSync(graphPath, JSON.stringify(g, null, 2));
+    await engine!.run.syncGraph("g");
+    const doc = (await storedRun("g"))!;
+    expect(doc.nodes.a).toMatchObject({ status: "waiting", origin: null });
+    expect(doc.nodes.b).toMatchObject({ status: "waiting", origin: null });
+  }, 60_000);
+
+  it("downgrades a seeded descendant listed before its ancestor", async () => {
+    // Author order [b, a] with edge a -> b: one pass would see b first and leave it done.
+    await setup({ name: "g", goal: "downgrade-order", version: 1, edges: [{ from: "a", to: "b", label: "b" }], nodes: [
+      node("b", "SUBMIT", ["b/**"]), node("a", "SUBMIT", ["a/**"]),
+    ] });
+    const tip = git(["rev-parse", "HEAD"]);
+    expect(await engine!.run.seedRecords("g", [
+      { node: "a", summary: "a", outputFiles: ["a/one.txt"], route: null, routeReason: null, sha: tip, defHash: "h" },
+      { node: "b", summary: "b", outputFiles: ["b/two.txt"], route: null, routeReason: null, sha: tip, defHash: "h" },
+    ], { parent: { graph: "source", runId: "run-1" } })).toEqual({ ok: true });
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+    g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, output: { files: ["a/only/**"], summary: true } } : n);
+    writeFileSync(graphPath, JSON.stringify(g, null, 2));
+    await engine!.run.syncGraph("g");
+    const doc = (await storedRun("g"))!;
+    expect(doc.nodes.a).toMatchObject({ status: "waiting", origin: null });
+    expect(doc.nodes.b).toMatchObject({ status: "waiting", origin: null });
+  }, 60_000);
+
   it("a chain gets lane clones, a shared lane branch and an auto-commit on gv/<graph>/main", async () => {
     const fake = await setup({ name: "g", goal: "chain", version: 1,  edges: [{ from: "a", to: "b", label: "b" }],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]), node("b", "WRITE src/b.ts|B; SUBMIT", ["src/b.ts"])] });
@@ -870,7 +961,7 @@ it("refuses to rewind a done node (downstream may have built on it)", async () =
   expect(git(["show", "gv/g/main:out.txt"])).toBe("modified");
 }, 90_000);
 
-it("a Run started during rewind's git ops aborts the rewind without discarding the node", async () => {
+it("a Run started during rewind's git ops does not lose the rewind or corrupt the lane", async () => {
   let armed = false;
   let gateUsed = false;
   let notifyGate!: () => void;
@@ -879,10 +970,10 @@ it("a Run started during rewind's git ops aborts the rewind without discarding t
   const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
   const realRunner = gitflow.systemGitRunner;
   vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
-    if (armed && !gateUsed && args[0] === "config" && args.includes("--get-regexp") && cwd.includes("lanes")) {
+    if (armed && !gateUsed && args[0] === "reset" && cwd.includes("lanes")) {
       gateUsed = true;
       notifyGate();
-      await gate; // held inside rewindLane's config scrub, before any reset
+      await gate; // held on rewindLane's reset --hard, after the claim commit
     }
     return realRunner(args, cwd, env, opts);
   });
@@ -899,33 +990,249 @@ it("a Run started during rewind's git ops aborts the rewind without discarding t
   expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
   const convAtPause = (await view("g"))!.nodes.b.conversationId;
   expect(convAtPause).not.toBeNull();
-  // Start the rewind, hold it inside its first git call, then start the run underneath it.
+  const laneDir = (await view("g"))!.nodes.b.workspaceDir!;
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("modified");
+  // Start the rewind, hold it on its reset, then start the run underneath it.
   armed = true;
   const rewindPromise = post("/api/graphs/g/nodes/b/rewind");
-  await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its git ops"); })]);
+  await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its reset"); })]);
   // Direct engine call, bypassing the HTTP route's per-graph key: the Architect's run tools reach
   // startRun this way, which is how a Run can start underneath an in-flight rewind.
   expect(await engine!.run.startRun("g")).toEqual({ ok: true });
-  // Wait until the resumed node has actually been started (running, parked on a question, or done).
-  await until("b started after resume", async () => {
-    const v = await view("g");
-    return v && (v.nodes.b?.status === "running" || v.nodes.b?.status === "done" ||
-      v.inbox.some((i) => i.kind === "question" && !i.resolved && i.node === "b")) ? v : null;
-  });
+  await until("graph running under rewind", async () => ((await view("g"))?.status === "running") ? true : null);
+  await sleep(300); // let scheduler passes run: b must stay parked on the rewind claim, not start
+  expect((await view("g"))!.nodes.b.status).toBe("waiting");
   releaseGate();
   const rewound = await rewindPromise;
-  expect(rewound.status).toBe(409);
-  expect(rewound.body.errors[0]).toMatch(/changed while rewinding|changed while rewind was starting/);
-  // The node the Run started was not discarded: its conversation survives and it reaches done.
-  const doneB = await until("b done after resume", async () => {
+  expect(rewound.status).toBe(200);
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("original");
+  expect((await view("g"))!.nodes.b.conversationId).toBeNull();
+  // The run that started underneath now starts b fresh on the rewound tree, and b completes.
+  const doneB = await until("b done after rewind", async () => {
     const v = await view("g");
     const q = v?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b");
     if (q) await post("/api/graphs/g/nodes/b/answer", { taskId: q.taskId, text: "go" });
     if (v?.nodes.b?.status === "done") return v;
-    if (v && v.nodes.b?.status !== "running" && !q) throw new Error(`b stuck: ${JSON.stringify({ b: v.nodes.b, inbox: v.inbox.map((i) => [i.kind, i.node, i.resolved]) })}`);
+    if (v && v.nodes.b?.status === "waiting" && v.status !== "running" && !q) throw new Error(`b stuck: ${JSON.stringify({ b: v.nodes.b, status: v.status })}`);
     return null;
+  }, 60_000);
+  expect(doneB.nodes.b.conversationId).not.toBe(convAtPause);
+  expect(git(["show", "gv/g/main:out.txt"])).toBe("modified");
+}, 90_000);
+
+it("a rewind whose git ops throw releases its claim so the node can be rewound again", async () => {
+  let armed = false;
+  const realRunner = gitflow.systemGitRunner;
+  vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+    if (armed && args[0] === "reset" && cwd.includes("lanes")) {
+      armed = false;
+      throw new Error("git reset exploded");
+    }
+    return realRunner(args, cwd, env, opts);
   });
-  expect(doneB.nodes.b.conversationId).toBe(convAtPause);
+  await setup({ name: "g", goal: "rewind throw", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  armed = true;
+  // The first rewind throws out of rewindLane; the route reports it, and the claim must be gone.
+  const failed = await app!.request("/api/graphs/g/nodes/b/rewind", { method: "POST" });
+  expect(failed.status).toBe(500);
+  // Without the finally/rollback this second rewind would be refused as still in flight.
+  const second = await post("/api/graphs/g/nodes/b/rewind");
+  expect(second.status).toBe(200);
+  expect(second.body.live.nodes.b.status).toBe("waiting");
+  expect(readFileSync(join((await view("g"))!.nodes.b.workspaceDir!, "out.txt"), "utf8")).toBe("original");
+}, 90_000);
+
+it("a throw after the lane was rewound restores the pre-rewind checkpoint instead of stranding the node", async () => {
+  await setup({ name: "g", goal: "rewind post-throw", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const before = (await view("g"))!.nodes.b;
+  const laneDir = before.workspaceDir!;
+  expect(before.conversationId).not.toBeNull();
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("modified");
+  // Let the real rewind run, then throw as a step after it returned: the lane is reset but the
+  // node's final commit never happened.
+  const realRewind = gitflow.rewindLane;
+  let threw = false;
+  vi.spyOn(gitflow, "rewindLane").mockImplementation(async (args) => {
+    const result = await realRewind(args);
+    if (!threw) {
+      threw = true;
+      throw new Error("post-rewind step exploded");
+    }
+    return result;
+  });
+  const failed = await app!.request("/api/graphs/g/nodes/b/rewind", { method: "POST" });
+  expect(failed.status).toBe(500);
+  expect(threw).toBe(true);
+  // The catch put the pre-rewind checkpoint back and kept the node's attempt: no half-rewound lane.
+  const after = (await view("g"))!.nodes.b;
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("modified");
+  expect(after.conversationId).toBe(before.conversationId);
+  expect(after.checkpointStartSha).toBe(before.checkpointStartSha);
+  const second = await post("/api/graphs/g/nodes/b/rewind");
+  expect(second.status).toBe(200);
+  expect(second.body.live.nodes.b.status).toBe("waiting");
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("original");
+}, 90_000);
+
+it("a rewind claim left by a crash is cleared on restart instead of blocking the node forever", async () => {
+  let armed = false;
+  let notifyGate!: () => void;
+  let releaseGate!: () => void;
+  const gateHit = new Promise<void>((resolve) => { notifyGate = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const realRunner = gitflow.systemGitRunner;
+  vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+    if (armed && args[0] === "reset" && cwd.includes("lanes")) {
+      armed = false;
+      notifyGate();
+      await gate; // held after the claim commit, before the lane is reset
+    }
+    return realRunner(args, cwd, env, opts);
+  });
+  await setup({ name: "g", goal: "rewind crash", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const before = (await engine!.run.nodeRecordForTests!("g", "b"))!;
+  armed = true;
+  const pending = post("/api/graphs/g/nodes/b/rewind").catch((e) => e);
+  await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its reset"); })]);
+  // Simulate a crash between the claim commit and the final commit: close the engine mid-rewind.
+  await engine!.close();
+  engine = undefined;
+  app = undefined;
+  releaseGate();
+  await pending;
+  // Restart on the same data dir: startup reconcile must clear the stale claim.
+  const { models } = nodeModels();
+  engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+  // The claim bumped seq/notifyKey; reconcile must restore them. Leaving the claim key would park a
+  // failed node forever on a SubmissionSettled signal that no submission ever emits.
+  const afterRestart = (await engine!.run.nodeRecordForTests!("g", "b"))!;
+  expect(afterRestart.seq).toBe(before.seq);
+  expect(afterRestart.notifyKey).toBe(before.notifyKey);
+  const rewound = await post("/api/graphs/g/nodes/b/rewind");
+  expect(rewound.status).toBe(200);
+  expect(rewound.body.live.nodes.b.status).toBe("waiting");
+}, 120_000);
+
+it("a retry that loses to a rewind claim drops its supersede mark", async () => {
+  let armed = false;
+  let notifyGate!: () => void;
+  let releaseGate!: () => void;
+  const gateHit = new Promise<void>((resolve) => { notifyGate = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const realRunner = gitflow.systemGitRunner;
+  vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+    if (armed && args[0] === "reset" && cwd.includes("lanes")) {
+      armed = false;
+      notifyGate();
+      await gate; // held after the claim commit, before the lane is reset
+    }
+    return realRunner(args, cwd, env, opts);
+  });
+  await setup({ name: "g", goal: "retry loses to rewind", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  // Call the engine directly: the HTTP routes serialize on the graph lock, but the scheduler and
+  // other callers can still race a retry with a rewind. Hold the retry between its supersede mark
+  // and its commit, then claim the node with a rewind.
+  process.env.GV_TEST_RETRY_HOLD_MS = "10000";
+  const retryPromise = engine!.run.retryNode("g", "b");
+  await sleep(1_500);
+  armed = true;
+  const rewindPromise = engine!.run.rewindNode("g", "b");
+  const outcome = await Promise.race([rewindPromise.then((r) => `rewind ${JSON.stringify(r)}`), gateHit.then(() => "gate"), sleep(10_000).then(() => "timeout")]);
+  if (outcome !== "gate") throw new Error(outcome);
+  const retried = await Promise.race([retryPromise, sleep(20_000).then(() => { throw new Error("retry did not finish"); })]);
+  expect(retried.ok).toBe(false);
+  if (!retried.ok) expect(retried.error).toMatch(/being rewound/);
+  // A stale mark would make the next submission at the rolled-back seq look superseded.
+  expect(engine!.run.cacheStatsForTests!().superseded).toBe(0);
+  releaseGate();
+  expect((await rewindPromise).ok).toBe(true);
+}, 60_000);
+
+it("a rewind that loses its final commit says what really happened to the tree", async () => {
+  let armed = false;
+  let notifyGate!: () => void;
+  let releaseGate!: () => void;
+  const gateHit = new Promise<void>((resolve) => { notifyGate = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const realRunner = gitflow.systemGitRunner;
+  vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+    if (armed && args[0] === "reset" && cwd.includes("lanes")) {
+      armed = false;
+      notifyGate();
+      await gate;
+    }
+    return realRunner(args, cwd, env, opts);
+  });
+  await setup({ name: "g", goal: "rewind lost commit", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const rec = (await view("g"))!.nodes.b as any;
+  // b changed no files, so the pause checkpoint is the attempt-start checkpoint: nothing to restore.
+  expect(rec.checkpointLastSha).toBe(rec.checkpointStartSha);
+  armed = true;
+  const rewindPromise = post("/api/graphs/g/nodes/b/rewind");
+  await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its reset"); })]);
+  // Delete b under the in-flight rewind: the guarded final commit loses.
+  const graphPath = join(dir, ".graph", "g", "graph.json");
+  const graph = JSON.parse(readFileSync(graphPath, "utf8"));
+  graph.nodes = graph.nodes.filter((n: { id: string }) => n.id !== "b");
+  graph.edges = [];
+  writeFileSync(graphPath, JSON.stringify(graph));
+  await engine!.run.syncGraph("g");
+  releaseGate();
+  const lost = await rewindPromise;
+  expect(lost.status).toBe(409);
+  expect(lost.body.errors[0]).toMatch(/no later checkpoint exists to restore/);
+  expect(lost.body.errors[0]).not.toMatch(/pre-rewind tree was restored/);
 }, 90_000);
 
 it("refuses to rewind a host node", async () => {

@@ -8,9 +8,11 @@ import { backEdges, validateGraph } from "../shared/validate.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
 import { subscribeRunStream } from "./runStream.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
-import { parseDeepLink, stripDeepLink, type DeepLink } from "./deepLink.ts";
-import { api, ApiError, humanError, isNetworkError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
+import { parseDeepLink, parseViewUrl, pushViewUrl, serializeViewUrl, stripDeepLink, type DeepLink } from "./deepLink.ts";
+import { api, ApiError, humanError, isNetworkError, projectApi, type FleetItem, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
+import { FleetInbox } from "./FleetInbox.tsx";
 import { Canvas, type CanvasMode, type FitPadding, type Selection } from "./Canvas.tsx";
+import { GraphOutline } from "./GraphOutline.tsx";
 import { buildPlanDiagramHtml } from "./PlanDiagram.tsx";
 import { graphAccessFlags } from "./proposalDiff.ts";
 import { diffGraph } from "../shared/graphdiff.ts";
@@ -38,6 +40,7 @@ const LS_SB_W = "graphview:sidebar-w";
 const LS_SIDEBAR = "graphview:sidebar-collapsed";
 const LS_MINIMAP = "graphview:minimap";
 const LS_EDGE_LABELS = "graphview:edgelabels";
+const LS_OUTLINE = "graphview:outline";
 type MinimapPref = "auto" | "on" | "off";
 type OnOff = "on" | "off";
 const HIDDEN_POLL_MS = 10_000;
@@ -70,12 +73,13 @@ function lsDraftJson<T>(key: string, fallback: T, valid: (v: unknown) => v is T)
   return fallback;
 }
 
-/** Notification deep link (?project=&graph=&node=&item=), captured once at boot and stripped from the URL. */
+/** Shareable view route, or legacy notification query, captured once at boot. */
 const bootLink = ((): DeepLink | null => {
   if (typeof window === "undefined") return null;
-  const link = parseDeepLink(window.location.search);
+  const pathLink = window.location.pathname.startsWith("/p/");
+  const link = pathLink ? parseViewUrl(window.location.href) : parseDeepLink(window.location.search);
   if (!link) return null;
-  try { window.history.replaceState(null, "", stripDeepLink(window.location.href)); } catch { /* keep the URL */ }
+  if (!pathLink) try { window.history.replaceState(null, "", stripDeepLink(window.location.href)); } catch { /* keep the URL */ }
   return link;
 })();
 
@@ -450,6 +454,7 @@ const SHORTCUT_GROUPS: Array<{ group: string; rows: Array<[string, string]> }> =
     ["⌘,", "Settings"],
     ["⌘N", "New graph"],
     ["⌘B", "Toggle sidebar"],
+    ["⌘O", "Toggle the text outline of the graph"],
     ["⌘1–9, ⌘0", "Jump to graph 1–9 in the sidebar (⌘0 = 10th)"],
     ["?", "This list"],
     ["Esc", "Close dialogs"],
@@ -460,6 +465,12 @@ const SHORTCUT_GROUPS: Array<{ group: string; rows: Array<[string, string]> }> =
     ["Tab / Shift+Tab", "Next / previous in the palette"],
     ["Home / End", "First / last in the palette"],
     ["Enter", "Open the selection (filter: first result)"],
+  ] },
+  { group: "Outline", rows: [
+    ["↑↓", "Move between nodes"],
+    ["→ / ←", "Expand a subgraph / collapse or jump to its parent"],
+    ["Home / End", "First / last node"],
+    ["Enter", "Open the focused node"],
   ] },
   { group: "Canvas", rows: [
     ["⌘/Ctrl+F", "Find node (canvas focused); Esc closes"],
@@ -597,6 +608,11 @@ export function App() {
   const [current, setCurrent] = useState<Current | null>(null);
   /** The launch deep link is consumed by the first projects load; later loads keep the current selection. */
   const bootLinkRef = useRef<DeepLink | null>(bootLink);
+  const initialViewRef = useRef<DeepLink | null>(bootLink);
+  const historyViewRef = useRef<DeepLink | null>(null);
+  const [historyReady, setHistoryReady] = useState(false);
+  const [selectionSettledKey, setSelectionSettledKey] = useState<string | null>(null);
+  const userViewNavigation = useRef(false);
   /** Identity of the New graph draft; null when not drafting. */
   const [draft, setDraft] = useState<{ projectId: string; n: number } | null>(null);
   const [query, setQuery] = useState("");
@@ -686,6 +702,17 @@ export function App() {
     if (!settingsOpen) focusGoalOrInvoker(); // still in Settings: closeSettings returns focus instead
   }, [connectOpen, models.length, noModel, settingsOpen, focusGoalOrInvoker]);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  /** F1 fleet "needs you" inbox (all projects), polled like the sidebar lists. */
+  const [fleetOpen, setFleetOpen] = useState(false);
+  const [fleetItems, setFleetItems] = useState<FleetItem[] | null>(null);
+  const fleetSeq = useRef(0);
+  const refreshFleet = useCallback(async () => {
+    const seq = ++fleetSeq.current;
+    try {
+      const items = (await api.inbox()).items;
+      if (seq === fleetSeq.current) setFleetItems(items); // drop stale overlapping responses
+    } catch { /* keep last items/count */ }
+  }, []);
   /** Missing-project banner dismissed for this session only (not persisted). */
   const [missingDismissed, setMissingDismissed] = useState(false);
   /** Bumped by the header crumb to ask the Sidebar to open its Projects popover. */
@@ -699,6 +726,15 @@ export function App() {
   const [sampleBusy, setSampleBusy] = useState(false);
   /** Canvas view when a proposal is pending. */
   const [canvasMode, setCanvasMode] = useState<CanvasMode>("current");
+  /** Text outline instead of the canvas (graphview:outline pref, ⌘O). */
+  const [outlineOpen, setOutlineOpenState] = useState(() => lsGet(LS_OUTLINE) === "on");
+  const setOutlineOpen = useCallback((v: boolean | ((prev: boolean) => boolean)) => {
+    setOutlineOpenState((prev) => {
+      const next = typeof v === "function" ? v(prev) : v;
+      lsSet(LS_OUTLINE, next ? "on" : "off");
+      return next;
+    });
+  }, []);
   const [seenProposalKey, setSeenProposalKey] = useState<string | null>(null);
   /** RF instance captured inside ReactFlowProvider (FlowCapture); null until the canvas mounts. */
   const flowRef = useRef<FlowInstance | null>(null);
@@ -873,6 +909,59 @@ export function App() {
   }, []);
   useEffect(() => { void loadProjects(); }, [loadProjects]);
 
+  // Direct links and browser history restore a view after projects are known. Unknown projects fall back
+  // to the normal project picker; graph and node misses are handled by the existing 404/selection guards.
+  useEffect(() => {
+    const onPopState = () => {
+      const link = parseViewUrl(window.location.href);
+      if (!link) return;
+      userViewNavigation.current = false;
+      const hasProject = !!link.project && projects.some((p) => p.id === link.project && !p.missing);
+      const project = hasProject ? link.project : projects.find((p) => p.isDefault && !p.missing)?.id ?? projects.find((p) => !p.missing)?.id;
+      if (!project) return;
+      if (!hasProject) window.history.replaceState(null, "", serializeViewUrl({ project, graph: null, tab: "chat" }));
+      const targetKey = project && link.project === project && link.graph ? `${project}/${link.graph}` : null;
+      const sameGraph = targetKey === curKeyRef.current;
+      setDraft(null);
+      setCurrent({ projectId: project, name: link.project === project ? link.graph ?? null : null });
+      if (!sameGraph) { setData(null); setLive(null); setLiveStale(false); setLoadError(""); }
+      // Same graph already loaded: apply the popped selection now (validated against
+      // the loaded data) and queue nothing, so a later data refresh cannot re-apply
+      // it over a newer selection. Only queue the pop while its graph is still
+      // loading; the restore effect consumes and clears it exactly once on arrival.
+      const loaded = sameGraph && dataRef.current?.graph.name === link.graph ? dataRef.current : null;
+      const validNode = loaded ? (link.node && (loaded.graph.nodes.some((n) => n.id === link.node) || loaded.proposal?.graph.nodes.some((n) => n.id === link.node)) ? link.node : null) : link.node;
+      historyViewRef.current = loaded || !link.graph ? null : link;
+      setSel(validNode ? { type: "node", id: validNode } : { type: "architect" });
+      setPanelTab(link.tab ?? (validNode ? "node" : "chat"));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [projects]);
+
+  useEffect(() => {
+    if (!projectsLoaded || name && (!data || data.graph.name !== name)) return;
+    if (initialViewRef.current?.project === projectId && initialViewRef.current.graph === name) return;
+    if (curKey && selectionSettledKey !== curKey) return;
+    if (sel.type === "node" && (!data || !data.graph.nodes.some((n) => n.id === sel.id)
+      && !data.proposal?.graph.nodes.some((n) => n.id === sel.id))) return;
+    if (!historyReady) {
+      const url = serializeViewUrl({ project: projectId, graph: name, node: sel.type === "node" ? sel.id : null, tab: panelTab });
+      try { window.history.replaceState(null, "", url); } catch { /* history unavailable */ }
+      setHistoryReady(true);
+      return;
+    }
+    const view = { project: projectId, graph: name, node: sel.type === "node" ? sel.id : null, tab: panelTab };
+    if (userViewNavigation.current) {
+      userViewNavigation.current = false;
+      pushViewUrl(window.history, window.location, view);
+    } else {
+      const url = serializeViewUrl(view);
+      if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== url)
+        window.history.replaceState(null, "", url);
+    }
+  }, [projectsLoaded, historyReady, projectId, name, data, sel, panelTab, curKey, selectionSettledKey]);
+
   // Header error strip is transient: auto-expire after 6s (persistent load failures live in loadError).
   useEffect(() => {
     if (!error) return;
@@ -996,6 +1085,16 @@ export function App() {
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", poll); };
   }, [pollKey, refreshProjectGraphs, refreshProjects, refresh]);
 
+  // Fleet aggregation is expensive (disk reads per project/graph): fetch it only while the
+  // dialog is open. Closed, the badge falls back to the sidebar needYou sums (polled above).
+  useEffect(() => {
+    if (!projectsLoaded || !fleetOpen) return;
+    const poll = () => { if (document.visibilityState !== "hidden") void refreshFleet(); };
+    poll();
+    const timer = setInterval(poll, 5000);
+    return () => clearInterval(timer);
+  }, [projectsLoaded, fleetOpen, refreshFleet]);
+
   // A missing folder (or a project removed in another tab) leaves the poll key, so its
   // graph list is never refreshed again: drop it, or its last needYou/failed counts stay
   // lit in the tab title and rail alert forever. Deleting the request token also drops
@@ -1074,6 +1173,9 @@ export function App() {
         // Deleted elsewhere: drop it from the (possibly stale) list so the first-graph effect cannot reopen it,
         // and blank like graphDeleted (no zombie canvas/panel for a graph that no longer exists).
         setGraphsByProject((m) => ({ ...m, [projectId]: m[projectId]?.filter((g) => g.name !== name) }));
+        initialViewRef.current = null;
+        historyViewRef.current = null;
+        window.history.replaceState(null, "", serializeViewUrl({ project: projectId, graph: null, tab: "chat" }));
         setCurrent({ projectId, name: null });
         setData(null); setLive(null); setSel({ type: "architect" }); setPanelTab("chat"); setLoadError("");
         void refreshProjectGraphs(projectId);
@@ -1134,13 +1236,33 @@ export function App() {
   }, [refsKey, referencedIds]);
   // Switching graphs or leaving the page inside the debounce window writes the pending refs instead of dropping them.
   useEffect(() => () => refsPersist.current!.flush(), [refsKey]);
-  // Selected node per graph: restore once this graph's data is in, persist on change
-  // (an explicit architect selection clears it). Same restored-for guard as above.
+  // Selected node per graph: explicit URL state wins over the saved selection. Same restored-for guard as above.
   const selRestoredFor = useRef<string | null>(null);
   useEffect(() => {
-    if (!curKey) { selRestoredFor.current = null; return; }
-    if (!data || !name || data.graph.name !== name || selRestoredFor.current === curKey) return;
+    if (!curKey) { selRestoredFor.current = null; setSelectionSettledKey(null); return; }
+    if (!data || !name || data.graph.name !== name) return;
+    const historyView = historyViewRef.current;
+    if (historyView?.project === projectId && historyView.graph === name) {
+      const validNode = historyView.node && (data.graph.nodes.some((n) => n.id === historyView.node) || data.proposal?.graph.nodes.some((n) => n.id === historyView.node));
+      setSel(validNode ? { type: "node", id: historyView.node! } : { type: "architect" });
+      setPanelTab(historyView.tab ?? (validNode ? "node" : "chat"));
+      historyViewRef.current = null;
+      selRestoredFor.current = curKey;
+      setSelectionSettledKey(curKey);
+      return;
+    }
+    if (selRestoredFor.current === curKey) return;
     selRestoredFor.current = curKey;
+    setSelectionSettledKey(curKey);
+    const launch = initialViewRef.current;
+    if (launch?.project === projectId && launch.graph === name) {
+      const validNode = launch.node && (data.graph.nodes.some((n) => n.id === launch.node) || data.proposal?.graph.nodes.some((n) => n.id === launch.node));
+      setSel(validNode ? { type: "node", id: launch.node! } : { type: "architect" });
+      setPanelTab(launch.tab ?? (validNode ? "node" : "chat"));
+      initialViewRef.current = null;
+      setHistoryReady(true);
+      return;
+    }
     const saved = lsDraftJson(draftKey("selected", curKey), null as { id: string } | null,
       (v): v is { id: string } => typeof v === "object" && v !== null && typeof (v as { id?: unknown }).id === "string");
     if (saved && data.graph.nodes.some((n) => n.id === saved.id)) {
@@ -1167,6 +1289,8 @@ export function App() {
   }, [data, sel]);
 
   const select = (s: Selection) => {
+    historyViewRef.current = null; // a user pick supersedes any queued pop view
+    userViewNavigation.current = true;
     setSel(s);
     setPanelTab(s.type === "node" ? "node" : "chat");
     setPhoneView((v) => phoneViewAfterSelect(v, s.type === "node"));
@@ -1227,10 +1351,13 @@ export function App() {
     setPanelTab(r.selection.type === "node" ? "node" : "chat");
   }, []);
   const openGraph = (pid: string, graphName: string | null) => {
+    historyViewRef.current = null; // a user navigation supersedes any queued pop view
     setDraft(null);
     setDrawerOpen(false);
     setPhoneView("canvas");
     const next = openGraphState(current, pid, graphName);
+    if (next.current?.projectId !== current?.projectId || next.current?.name !== current?.name)
+      userViewNavigation.current = true;
     if (next.reset) {
       // Stash the loaded graph so a failed switch can retain it (stale-while-error in the loader).
       if (data && curKey && projectId && name && data.graph.name === name)
@@ -1467,6 +1594,10 @@ export function App() {
   const statuses: Record<string, RunNodeStatus> = graph
     ? Object.fromEntries(graph.nodes.map((n) => [n.id, effLive?.nodes[n.id]?.status ?? "waiting"]))
     : NO_STATUSES;
+  // Outline statuses by qualified id, so subgraph children show their own run state (live.nodes keys them flattened).
+  const outlineStatuses: Record<string, RunNodeStatus> = effLive
+    ? { ...statuses, ...Object.fromEntries(Object.entries(effLive.nodes).map(([id, n]) => [id, n.status])) }
+    : statuses;
   const inbox = effLive?.inbox.filter((i) => !i.resolved) ?? [];
   const nodeById = (id: string) => graph?.nodes.find((n) => n.id === id);
   /** Nodes waiting on the user: an unresolved question or held command (failures are shown as failed). */
@@ -1691,6 +1822,11 @@ export function App() {
   paletteActions.push({ id: "library", label: "Open library", run: () => setLibraryOpen(true) });
   paletteActions.push({ id: "shortcuts", label: "Keyboard shortcuts", run: () => setShortcutsOpen(true) });
   paletteActions.push({ id: "toggle-sidebar", label: "Toggle sidebar", run: toggleCollapsed });
+  if (graph) paletteActions.push({
+    id: "toggle-outline", label: "Toggle text outline", hint: outlineOpen ? "outline on" : "canvas on",
+    keywords: "outline text accessible list tree keyboard screen reader",
+    run: () => setOutlineOpen((v) => !v),
+  });
   paletteActions.push({
     id: "toggle-minimap", label: "Toggle minimap", hint: `minimap ${minimapPref}`,
     run: () => setMinimapPref(minimapPref === "off" ? "on" : "off"),
@@ -1783,6 +1919,21 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [openGraph, paletteOpen, projects, query, settingsOpen, mergedGraphs]);
 
+  // Ctrl/Cmd+O toggles the text outline (only with a graph open; ⌘K's contenteditable-only guard).
+  const hasGraph = !!graph;
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "o") return;
+      if (!hasGraph || settingsOpen || paletteOpen || libraryOpen || shortcutsOpen || connectOpen) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.isContentEditable) return;
+      e.preventDefault();
+      setOutlineOpen((v) => !v);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [hasGraph, settingsOpen, paletteOpen, libraryOpen, shortcutsOpen, connectOpen, setOutlineOpen]);
+
   // "?" (or F1) opens the shortcuts dialog when not typing (guard editable targets, like ⌘B);
   // "/" focuses the sidebar filter (uncollapsing/opening the drawer first when needed).
   useEffect(() => {
@@ -1826,6 +1977,8 @@ export function App() {
       key: `${pid}/${g.name}`, name: graphTitle(g.name, g.title), status: g.status, needYou: g.needYou, failed: g.counts.failed ?? 0,
       maxAttemptRaises: g.maxAttemptRaises, userItems: g.userItems, actions: g.actions,
     }))), [mergedGraphs]);
+  /** Header badge total: sidebar needYou sums while closed; the fetched fleet count while open. */
+  const fleetCount = fleetOpen && fleetItems ? fleetItems.length : snapshots.reduce((sum, g) => sum + g.needYou, 0);
   useEffect(() => {
     const need = snapshots.reduce((sum, g) => sum + g.needYou, 0);
     const failed = snapshots.reduce((sum, g) => sum + g.failed, 0);
@@ -1849,6 +2002,31 @@ export function App() {
   }, [projectId, name]); // eslint-disable-line react-hooks/exhaustive-deps
   const openFromNotificationRef = useRef(openFromNotification);
   openFromNotificationRef.current = openFromNotification;
+  /** F1: open a fleet item's graph (and node) from another project, like a notification. */
+  const openFleetItem = (item: FleetItem) => {
+    setFleetOpen(false);
+    if (item.node) pendingFocus.current = { key: `${item.projectId}/${item.graph}`, node: item.node, ...(item.inboxId ? { item: item.inboxId } : {}) };
+    openGraph(item.projectId, item.graph);
+  };
+  const fleetActions = {
+    onAnswer: async (item: FleetItem, text: string) => { await projectApi(item.projectId).answer(item.graph, item.node!, item.taskId!, text); await refreshFleet(); },
+    onDecideHeld: async (item: FleetItem, allow: boolean) => { await projectApi(item.projectId).decideHeld(item.graph, item.node!, item.taskId!, allow); await refreshFleet(); },
+    onRetry: async (item: FleetItem) => { await projectApi(item.projectId).retryNode(item.graph, item.node!); await refreshFleet(); },
+    onApprove: async (item: FleetItem) => {
+      const c = projectApi(item.projectId);
+      if (item.kind === "skill-proposal") await c.approveSkillProposal(item.graph, item.proposalId!);
+      else await c.approve(item.graph);
+      await refreshFleet();
+    },
+    onDiscard: async (item: FleetItem) => {
+      const c = projectApi(item.projectId);
+      if (item.kind === "skill-proposal") await c.rejectSkillProposal(item.graph, item.proposalId!);
+      else await c.discard(item.graph);
+      await refreshFleet();
+    },
+    onOpen: openFleetItem,
+    onClose: () => setFleetOpen(false),
+  };
   useEffect(() => {
     if (bootFocus.current && curKey && data && !(data.live && !effLive)) {
       // Only the graph named by the link may take its focus; a stale link must not hit a same-id node elsewhere.
@@ -2055,7 +2233,10 @@ export function App() {
     } else {
       panel = (
         <div className="panelcol">
-          <PanelTabs tab={activeTab} hasNode={!!nodeForPanel} onChange={setPanelTab} />
+          <PanelTabs tab={activeTab} hasNode={!!nodeForPanel} onChange={(tab) => {
+            userViewNavigation.current = true;
+            setPanelTab(tab);
+          }} />
           {/* Both panels stay mounted (hidden when inactive) so composer/editor drafts
               and streams survive tab switches; LS drafts (#1) back this up across remounts. */}
           {nodeForPanel && (
@@ -2102,6 +2283,10 @@ export function App() {
             )}
           </div>
           <span className="spacer" />
+          <button type="button" className="sm" onClick={() => setFleetOpen(true)}
+            aria-label={`Needs you across all projects${fleetCount ? ` (${fleetCount} waiting)` : ""}`} title="Everything waiting on you, across all projects">
+            Needs you{fleetCount > 0 && <span className="fleet-badge">{fleetCount}</span>}
+          </button>
           {attentionPillText && firstFailed ? (
             <button type="button" className={"runstat " + effLive!.status} title="nodes run in the project folder; review with git diff"
               style={{ background: "none", border: "none", padding: 0, font: "inherit", cursor: "pointer" }}
@@ -2124,6 +2309,8 @@ export function App() {
                 </span>)}
             </span>
           )}
+          <button type="button" className="sm" aria-pressed={outlineOpen}
+            title="Text outline of the graph (⌘O)" onClick={() => setOutlineOpen((v) => !v)}>Outline</button>
           {isMobile && (
             <div className="segmented phone-switch" role="group" aria-label="Phone view">
               <button type="button" className={phoneView === "canvas" ? "active" : ""} aria-pressed={phoneView === "canvas"}
@@ -2175,7 +2362,11 @@ export function App() {
           </div>
         )}
         <Workspace phoneView={phoneView}
-          canvas={<ReactFlowProvider key={projectId + graph.name}>
+          canvas={outlineOpen ? (
+            <GraphOutline key={projectId + graph.name} graph={graph} statuses={outlineStatuses} attention={attention}
+              selectedId={sel.type === "node" ? sel.id : null}
+              onSelect={(id) => select({ type: "node", id })} />
+          ) : <ReactFlowProvider key={projectId + graph.name}>
             <FlowCapture target={flowRef} />
             <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select}
               referencedIds={referencedIds.filter((id) => graph.nodes.some((n) => n.id === id))} onToggleRef={toggleRef}
@@ -2210,6 +2401,7 @@ export function App() {
       {notifierReady && (
         <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
       )}
+      {fleetOpen && <FleetInbox items={fleetItems ?? []} actions={fleetActions} />}
       {settingsOpen && <SettingsDialog projectId={projectId} initialTab={settingsTab} invoker={settingsInvoker} focusAccount={settingsFocusAccount} scrollToId={settingsScrollTo} onClose={closeSettings}
         onViewPrefChange={(kind, value) => {
           if (kind === "minimap") setMinimapPref(value);

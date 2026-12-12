@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Graph } from "../shared/types.ts";
 import { diffGraph, lineDiff, type EdgeDiff } from "../shared/graphdiff.ts";
-import { accessFlags, collapseUnchanged, compactValue, diffBackEdges, diffCountsText, diffLegend, edgeDiffStatus, expandFieldChanges, fieldLabel, graphAccessFlags, isPromptField, listItems, mergeForDiff, mountSeverity, mountText, nodeDecoration } from "./proposalDiff.ts";
+import { accessFlags, collapseUnchanged, compactValue, diffBackEdges, diffCountsText, diffLegend, edgeDiffStatus, expandFieldChanges, fieldLabel, graphAccessFlags, isPromptField, listItems, mergeForDiff, mountSeverity, mountText, nodeDecoration, serviceFlags } from "./proposalDiff.ts";
 
 const node = (id: string, title = id, extra: Record<string, unknown> = {}) => ({
   id, title, prompt: `prompt for ${id}`, input: { files: [] }, output: { files: [], summary: true as const }, ...extra,
@@ -209,5 +209,25 @@ describe("proposal access changes", () => {
     expect(mountSeverity({ status: "added", path: "/a", after: { mode: "ro", why: "x" } })).toBe("quiet");
     expect(mountSeverity({ status: "removed", path: "/a", before: { mode: "rw", why: "x" } })).toBe("warning");
     expect(mountText({ status: "added", path: "/a", after: { mode: "ro", why: "x" } })).toBe("+ /a (ro) — x");
+  });
+});
+
+describe("service flags", () => {
+  it("words added, changed and removed services with their seed file", () => {
+    expect(serviceFlags(undefined, [{ kind: "postgres", seed: "db/seed.sql" }])[0]).toMatchObject({
+      id: "service:postgres", kind: "service", severity: "warning", text: "+ postgres service (seed: db/seed.sql)",
+    });
+    expect(serviceFlags([{ kind: "redis" }], [])[0]!.text).toBe("− redis service");
+    expect(serviceFlags([{ kind: "postgres", seed: "a.sql" }], [{ kind: "postgres", seed: "b.sql" }])[0]!.text)
+      .toBe("~ postgres service (seed: b.sql)");
+    expect(serviceFlags([{ kind: "redis" }], [{ kind: "redis" }])).toEqual([]);
+  });
+
+  it("includes service flags in the graph's access flags", () => {
+    const before = graph([node("a")]);
+    const after: Graph = { ...graph([node("a")]), services: [{ kind: "redis" }] };
+    expect(graphAccessFlags(diffGraph(before, after))).toEqual([
+      expect.objectContaining({ id: "service:redis", kind: "service", severity: "warning" }),
+    ]);
   });
 });

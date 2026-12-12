@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  MODEL_ROLES, RUN_NUMBER_KEYS, RUN_NUMBER_SPECS, RUN_SETTINGS_KEYS, checkRunPatch, checkWorkers, defaultRunSettings, runSettingProblem,
+  LOCAL_MODEL_PRESETS, MODEL_ROLES, RUN_NUMBER_KEYS, RUN_NUMBER_SPECS, RUN_SETTINGS_KEYS, checkRunPatch, checkWorkers, defaultRunSettings, runSettingProblem,
 } from "./settings.ts";
 
 describe("run settings defaults and bounds", () => {
@@ -68,6 +68,22 @@ describe("run settings defaults and bounds", () => {
   it("does not know reviewRounds or reviewModel any more", () => {
     expect(RUN_SETTINGS_KEYS).not.toContain("reviewRounds" as never);
     expect(RUN_SETTINGS_KEYS).not.toContain("reviewModel" as never);
+  });
+});
+
+describe("local model presets", () => {
+  it("covers the four local servers with their default OpenAI-compatible URLs", () => {
+    expect(LOCAL_MODEL_PRESETS.map((p) => [p.id, p.baseUrl])).toEqual([
+      ["ollama", "http://localhost:11434/v1"],
+      ["lm-studio", "http://localhost:1234/v1"],
+      ["llama-cpp", "http://localhost:8080/v1"],
+      ["vllm", "http://localhost:8000/v1"],
+    ]);
+    for (const p of LOCAL_MODEL_PRESETS) {
+      expect(p.api).toBe("openai-completions");
+      expect(p.keyless).toBe(true);
+      expect(p.name).not.toBe("");
+    }
   });
 });
 

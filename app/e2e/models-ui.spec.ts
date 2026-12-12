@@ -32,6 +32,14 @@ test("model role pickers preserve exact catalog refs and custom endpoints comple
 
   // Endpoints now live inside the Models tab (Local & custom servers section).
   await dialog.getByRole("button", { name: "Add endpoint" }).click();
+  // A typed key draft is cleared by a preset: local servers are keyless.
+  await dialog.getByLabel("API key").fill("sk-draft");
+  // A local server preset fills name, base URL and keyless mode in one click.
+  await dialog.getByRole("button", { name: "Ollama", exact: true }).click();
+  await expect(dialog.getByLabel("Name", { exact: true })).toHaveValue("Ollama");
+  await expect(dialog.getByLabel("Base URL")).toHaveValue("http://localhost:11434/v1");
+  await expect(dialog.getByLabel("No key needed (local server)")).toBeChecked();
+  await expect(dialog.getByLabel("API key")).toHaveValue("");
   await dialog.getByLabel("Name", { exact: true }).fill("Loopback Catalog");
   await dialog.getByLabel("Base URL").fill("http://127.0.0.1:9/v1");
   await dialog.getByLabel("No key needed (local server)").check();
@@ -48,6 +56,8 @@ test("model role pickers preserve exact catalog refs and custom endpoints comple
   await expect(dialog.getByText("Loopback Catalog", { exact: true })).toBeVisible();
 
   await dialog.getByRole("button", { name: "Edit", exact: true }).click();
+  // Editing an existing endpoint has no preset row: a preset would overwrite its name, URL and keyless state.
+  await expect(dialog.getByRole("button", { name: "Ollama", exact: true })).toHaveCount(0);
   await dialog.getByLabel("Name", { exact: true }).fill("Loopback Catalog Edited");
   await dialog.getByLabel("Model id").fill("local/beta");
   await dialog.getByLabel("Display name", { exact: true }).fill("Local Beta");

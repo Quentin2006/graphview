@@ -233,7 +233,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
           <div hidden={activeTab !== "skills"}><SkillsTab currentProject={projectId ?? null} /></div>
           {projectId && <div hidden={activeTab !== "automations"}><AutomationsTab projectId={projectId} projectName={projectName} /></div>}
           {activeTab === "appearance" && <AppearanceTab onViewPrefChange={onViewPrefChange} />}
-          <div hidden={activeTab !== "storage"}><StorageTab /></div>
+          {activeTab === "storage" && <StorageTab />}
         </div>
       </div>
     </div>

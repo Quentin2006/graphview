@@ -3,9 +3,11 @@
 // no URL credentials, no private/loopback/link-local hosts, strict key lengths, capped count.
 // Endpoints and keys are secrets: the API returns counts only and never logs them.
 
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { Hono, type Context } from "hono";
 import { isPrivateHost } from "./settings-api.ts";
-import { PushStore, PushStoreError, sendPushEvent, type PushKeys } from "./push.ts";
+import { PushStore, PushStoreError, checkPushEndpointShape, checkPushKeys, sendPushEvent } from "./push.ts";
 import type { PushEvent } from "../shared/push.ts";
 
 export interface PushApiDeps {
@@ -13,55 +15,46 @@ export interface PushApiDeps {
   /** Test seam: the actual push send (never hits a push service in unit tests). */
   sendEvent?: typeof sendPushEvent;
   now?: () => Date;
+  /** Test seam for the endpoint host lookup. */
+  resolve?: HostResolver;
 }
 
-const MAX_ENDPOINT_CHARS = 2048;
-const P256DH_BYTES = 65;
-const AUTH_BYTES = 16;
+/** Resolve a hostname to every address it can reach; injectable so tests never touch DNS. */
+export type HostResolver = (host: string) => Promise<string[]>;
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const defaultResolve: HostResolver = async (host) =>
+  (await lookup(host, { all: true, verbatim: true })).map((address) => address.address);
 
-const decodedLength = (value: string): number | null => {
-  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(value)) return null;
+export { checkPushKeys };
+
+/**
+ * Returns an error message, or null when the endpoint is acceptable. Beyond the structural check,
+ * the host is resolved: a public-looking name that resolves to a private address is rejected too.
+ * (The connection resolves again later, so this is best-effort against DNS rebinding.)
+ */
+export async function checkPushEndpoint(endpoint: unknown, resolve: HostResolver = defaultResolve): Promise<string | null> {
+  const shape = checkPushEndpointShape(endpoint);
+  if (shape) return shape;
+  const host = new URL(endpoint as string).hostname.replace(/^\[|\]$/g, "");
+  if (isIP(host)) return null;
+  let addresses: string[];
   try {
-    return Buffer.from(value, "base64url").length;
+    addresses = await resolve(host);
   } catch {
-    return null;
+    return "endpoint host could not be resolved";
   }
-};
-
-/** Returns an error message, or null when the endpoint is acceptable. */
-export function checkPushEndpoint(endpoint: unknown): string | null {
-  if (typeof endpoint !== "string" || !endpoint) return "endpoint must be a non-empty string";
-  if (endpoint.length > MAX_ENDPOINT_CHARS) return `endpoint is too long (max ${MAX_ENDPOINT_CHARS} characters)`;
-  let parsed: URL;
-  try {
-    parsed = new URL(endpoint);
-  } catch {
-    return "endpoint must be a valid https URL";
-  }
-  if (parsed.protocol !== "https:") return "endpoint must be a valid https URL";
-  if (parsed.username || parsed.password) return "endpoint must not carry URL credentials";
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (isPrivateHost(host)) return "endpoint must not point to a private, loopback or link-local address";
+  if (addresses.length === 0) return "endpoint host could not be resolved";
+  if (addresses.some(isPrivateHost)) return "endpoint must not point to a private, loopback or link-local address";
   return null;
 }
 
-/** Returns the checked keys, or an error message. p256dh is an uncompressed P-256 point, auth 16 bytes. */
-export function checkPushKeys(keys: unknown): PushKeys | string {
-  if (!isRecord(keys)) return "keys must be an object with p256dh and auth";
-  const { p256dh, auth } = keys;
-  if (typeof p256dh !== "string" || decodedLength(p256dh) !== P256DH_BYTES || Buffer.from(p256dh, "base64url")[0] !== 0x04)
-    return `keys.p256dh must be a ${P256DH_BYTES}-byte uncompressed P-256 public key`;
-  if (typeof auth !== "string" || decodedLength(auth) !== AUTH_BYTES)
-    return `keys.auth must be a ${AUTH_BYTES}-byte secret`;
-  return { p256dh, auth };
-}
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 export function createPushApi(deps: PushApiDeps = {}) {
   const api = new Hono();
   const store = deps.store ?? new PushStore();
   const sendEvent = deps.sendEvent ?? sendPushEvent;
+  const resolve = deps.resolve ?? defaultResolve;
 
   const bad = (c: Context, errors: string | string[], status: 400 | 409 = 400) =>
     c.json({ errors: Array.isArray(errors) ? errors : [errors] }, status);
@@ -83,7 +76,7 @@ export function createPushApi(deps: PushApiDeps = {}) {
   api.post("/push/subscriptions", async (c) => {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object like {\"endpoint\": \"https://...\", \"keys\": {...}}");
-    const endpointError = checkPushEndpoint(b.endpoint);
+    const endpointError = await checkPushEndpoint(b.endpoint, resolve);
     if (endpointError) return bad(c, endpointError);
     const keys = checkPushKeys(b.keys);
     if (typeof keys === "string") return bad(c, keys);
